@@ -706,6 +706,37 @@ describe("Outpost server end to end", () => {
       const changed = lines.filter((l) => l.type === "admin_workspace_updated").at(-1);
       expect(changed).toMatchObject({ before: { mcpServers: ["git"] }, after: { mcpServers: [] } });
     });
+
+    it("admins see every tool, in plain words, and which workspaces offer it", async () => {
+      expect((await api("GET", "/api/admin/tools", meena)).status).toBe(403);
+      const patch = (body: object) => api("PATCH", "/api/admin/workspaces/1", cookie, { confirmPassword: PASSWORD, ...body });
+      expect((await patch({ mcpServers: ["git"] })).status).toBe(200);
+
+      const res = await api("GET", "/api/admin/tools", cookie);
+      expect(res.status).toBe(200);
+      const cat = await res.json();
+      const tool = (name: string) => cat.tools.find((t: any) => t.name === name);
+      expect(cat.sources.map((s: any) => s.id)).toEqual(["files", "git"]);
+      expect(cat.workspaces.find((w: any) => w.id === 1)).toMatchObject({ mode: "write", available: true });
+
+      expect(tool("write_file")).toMatchObject({ title: "Write a file", source: "files", kind: "change", approval: true, offeredIn: [1] });
+      expect(tool("write_file").size).toBeGreaterThan(100);
+      expect(tool("read_text_file")).toMatchObject({ kind: "read", approval: false });
+      // Delete is offered exactly where an instruction would get it: write workspaces with undo.
+      const ws1 = cat.workspaces.find((w: any) => w.id === 1);
+      expect(tool("delete_path")).toMatchObject({ kind: "delete", offeredIn: ws1.undo ? [1] : [] });
+      const git = tool("git_status");
+      expect(git).toMatchObject({ source: "git", kind: "read", title: "Status" });
+      const gitInstalled = cat.sources.find((s: any) => s.id === "git").installed;
+      expect(git.offeredIn).toEqual(gitInstalled ? [1] : []);
+      // Never a server path or a program's command.
+      expect(JSON.stringify(cat)).not.toContain(root);
+      expect(JSON.stringify(cat)).not.toMatch(/python|venv|GIT_CONFIG/);
+
+      expect((await patch({ mcpServers: [] })).status).toBe(200);
+      const after = await (await api("GET", "/api/admin/tools", cookie)).json();
+      expect(after.tools.find((t: any) => t.name === "git_status").offeredIn).toEqual([]);
+    });
   });
 
   describe("two-factor sign-in", () => {

@@ -106,3 +106,27 @@ export const SearchIcon = ({ size = 18 }: P) =>
       <path d="m20 20-3.5-3.5" />
     </>,
   );
+export const ChevronIcon = ({ size = 14 }: P) => svg(size, <path d="m6 9 6 6 6-6" />, 2);
+export const CheckIcon = ({ size = 16 }: P) => svg(size, <path d="m5 12 5 5 9-10" />, 2);
+export const WrenchIcon = ({ size = 18 }: P) =>
+  svg(size, <path d="M14.7 6.3a4 4 0 0 0 5 5L21 13l-8 8-3-3 6.3-6.3a4 4 0 0 1-5-5L13 5z M4 20l5-5" />);
+export const GitIcon = ({ size = 18 }: P) =>
+  svg(
+    size,
+    <>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="6" cy="18" r="2.5" />
+      <circle cx="18" cy="8" r="2.5" />
+      <path d="M6 8.5v7M18 10.5c0 4-6 3.5-10.5 6" />
+    </>,
+  );
+export const EyeIcon = ({ size = 16 }: P) =>
+  svg(
+    size,
+    <>
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
+      <circle cx="12" cy="12" r="3" />
+    </>,
+  );
+export const PencilIcon = ({ size = 16 }: P) => svg(size, <path d="M16 3l5 5L8 21H3v-5z M13 6l5 5" />);
+export const TrashIcon = ({ size = 16 }: P) => svg(size, <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />);

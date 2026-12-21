@@ -1,9 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import { ChatIcon, CloseIcon, FolderIcon, Logo, MenuIcon, PlusIcon, ShieldIcon, SignOutIcon, SlidersIcon } from "./icons";
+import { ChatIcon, CloseIcon, FolderIcon, Logo, MenuIcon, PlusIcon, ShieldIcon, SignOutIcon, SlidersIcon, WrenchIcon } from "./icons";
 
-export type NavPage = "chat" | "files" | "account" | "admin";
+export type NavPage = "chat" | "files" | "account" | "admin" | "tools";
 
 /** The left column on every signed-in page: new instruction, the pages, page-specific content (conversations), and who is signed in. */
 export function Nav({
@@ -73,6 +73,11 @@ export function Nav({
         {role === "admin" && (
           <a className={item("admin")} href="/admin/" aria-current={current("admin")}>
             <SlidersIcon /> Admin
+          </a>
+        )}
+        {role === "admin" && (
+          <a className={item("tools")} href="/admin/tools/" aria-current={current("tools")}>
+            <WrenchIcon /> Tools
           </a>
         )}
       </nav>

@@ -11,7 +11,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Body, Controller, Get, HttpCode, HttpException, Param, Patch, Post, Put, Req } from "@nestjs/common";
-import { isProtectedName } from "@outpost/agent";
+import { DEFAULT_DELETE_MAX_FILES, deleteTool, isProtectedName, type AgentTool } from "@outpost/agent";
 import { MODEL_NAMES } from "@outpost/shared";
 import type { FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -24,7 +24,9 @@ import { hashPassword } from "../auth/password.js";
 import { Store } from "../db/store.js";
 import { USERNAME_RE, type User } from "../db/users.js";
 import type { Workspace } from "../db/workspaces.js";
+import { SnapshotsService } from "../snapshots/snapshots.service.js";
 import { WorkspaceError, WorkspacesService } from "../workspaces/workspaces.service.js";
+import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WsServer } from "../ws/ws.server.js";
 
 const Confirm = { confirmPassword: z.string().min(1).max(200), confirmCode: z.string().max(40).optional() };
@@ -93,6 +95,7 @@ export class AdminController {
     private readonly conversations: ConversationsService,
     private readonly gatewayStatus: GatewayStatusService,
     private readonly workspaces: WorkspacesService,
+    private readonly snapshots: SnapshotsService,
   ) {}
 
   /** Admin role, a valid body, and the admin's password typed again. */
@@ -212,6 +215,57 @@ export class AdminController {
       items,
       suggestions: suggestions.slice(0, 200),
     };
+  }
+
+  /**
+   * Every tool the AI can be given, and which workspaces offer it now. Read from each
+   * workspace's own tools (starting its MCP servers if idle; they stop again when idle),
+   * so it matches what an instruction would get. Archived workspaces are left out.
+   */
+  @Get("tools")
+  async tools(@Req() req: FastifyRequest) {
+    requireAdmin(this.auth, req);
+    const servers = this.workspaces.mcpServers;
+    const sources: CatalogSource[] = [
+      {
+        id: "files",
+        label: "Files",
+        description: "Outpost's own file tools. They work only inside the workspace folder, never on protected files such as .env.",
+        installed: true,
+        readOnly: false,
+      },
+      ...servers.map((m) => ({ id: m.id, label: m.label, description: m.description, installed: m.installed, readOnly: true })),
+    ];
+    const workspaces = [];
+    for (const w of (await this.workspaces.adminList()).filter((w) => !w.archived)) {
+      const tools: AgentTool[] = [];
+      let undo = false;
+      let problem = w.problem;
+      if (w.available) {
+        try {
+          const rt = await this.workspaces.acquire(w.id);
+          try {
+            tools.push(...rt.tools);
+            undo = (await this.snapshots.status(w)).available;
+            // Same rule as when running an instruction: delete only where it can be undone.
+            if (w.mode === "write" && undo) {
+              tools.push(
+                deleteTool(rt.guard, {
+                  writeExtensions: w.writeExtensions ?? this.workspaces.serverWriteExtensions,
+                  maxFiles: DEFAULT_DELETE_MAX_FILES,
+                }) as AgentTool,
+              );
+            }
+          } finally {
+            this.workspaces.release(rt);
+          }
+        } catch (err) {
+          problem = err instanceof Error ? err.message : String(err);
+        }
+      }
+      workspaces.push({ id: w.id, name: w.name, mode: w.mode, available: w.available && !problem, problem, undo, tools });
+    }
+    return buildCatalog({ sources, serverTools: Object.fromEntries(servers.map((m) => [m.id, m.tools])), workspaces });
   }
 
   @Get("settings")

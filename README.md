@@ -87,6 +87,7 @@ The browser app is dark, with a violet accent (design canvas: "Outpost UI design
 - Every admin change asks for your password again (and your authenticator code, if you have two-factor sign-in on) and is written to the audit log with the values before and after.
 - The admin page can only work inside the limits set in the server's configuration: it can't raise the retention above `OUTPOST_MAX_RETENTION_DAYS`, add a workspace outside the workspace roots, allow file types the server doesn't, or add MCP servers.
 - The last active admin can't be demoted or disabled.
+- The **Tools** page (admins) shows every tool the AI can be given, grouped by where it comes from (Outpost's file tools, each extra MCP server). Each card says in plain words what the tool does, whether it only reads, changes files or deletes, whether it asks first and can be undone, which workspaces offer it (and, for one that doesn't, why), about how many tokens it adds to every call to the gateway, and the exact text the AI is told. Search, a Read/Change filter and a workspace picker narrow it down. It reads each workspace's real tool list, so idle workspaces start their tools for it (they stop again after 10 idle minutes).
 - Forgot the only admin password? On the server, run `pnpm set-password <username> --admin`. It sets the password straight in the database (and creates the user if needed). This needs access to the machine, on purpose.
 
 ## Two-factor sign-in
@@ -304,7 +305,7 @@ Not yet in place: the tunnel or VPN itself (to be chosen), limiting the admin pa
 pnpm test
 ```
 
-This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 92 server tests (10 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 93 server tests (10 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

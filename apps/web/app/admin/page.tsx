@@ -3,6 +3,16 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ConfirmDialog, type Confirmation } from "../ConfirmDialog";
 import { PageShell } from "../Nav";
+import { Select } from "../Select";
+
+const ROLE_OPTIONS = [
+  { value: "user", label: "user", hint: "Gives instructions" },
+  { value: "admin", label: "admin", hint: "Also manages Outpost" },
+];
+const MODE_OPTIONS = [
+  { value: "write", label: "read and write", hint: "Changes need approval" },
+  { value: "read", label: "read only", hint: "No tools that change files" },
+];
 import { api } from "../useOutpost";
 
 type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; twoFactor: boolean; createdAt: string };
@@ -92,7 +102,8 @@ export default function AdminPage() {
         <h1>Admin</h1>
         <p>
           Changes here need your password again{me.twoFactor ? " and a code" : ""} and are written to the audit log. The workspace roots, MCP
-          servers and the outer limits are set in the server&rsquo;s configuration, not here.
+          servers and the outer limits are set in the server&rsquo;s configuration, not here. The tools the AI can use are on the{" "}
+          <a href="/admin/tools/">Tools</a> page.
         </p>
       </header>
       {message && (
@@ -128,6 +139,7 @@ export default function AdminPage() {
 }
 
 function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l: string, r: Pending["run"]) => void }) {
+  const [newRole, setNewRole] = useState("user");
   const add = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const form = e.currentTarget;
@@ -138,6 +150,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
     confirm(`Add user ${username}`, async (c) => {
       await api("POST", "/api/admin/users", { username, password, role, ...c });
       form.reset();
+      setNewRole("user");
     });
   };
   const update = (u: User, label: string, changes: Partial<Pick<User, "role" | "disabled">> & { password?: string; resetTwoFactor?: true }) =>
@@ -165,10 +178,12 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
                 {u.username === me && <span className="muted"> (you)</span>}
               </td>
               <td>
-                <select value={u.role} onChange={(e) => update(u, `Make ${e.target.value}`, { role: e.target.value as User["role"] })}>
-                  <option value="user">user</option>
-                  <option value="admin">admin</option>
-                </select>
+                <Select
+                  label={`Role of ${u.username}`}
+                  value={u.role}
+                  options={ROLE_OPTIONS}
+                  onChange={(v) => update(u, `Make ${v}`, { role: v as User["role"] })}
+                />
               </td>
               <td>{u.disabled ? "Disabled" : "Active"}</td>
               <td className="small">{u.twoFactor ? "On" : <span className="muted">Off</span>}</td>
@@ -208,10 +223,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
         </label>
         <label>
           Role
-          <select name="role" defaultValue="user">
-            <option value="user">user</option>
-            <option value="admin">admin</option>
-          </select>
+          <Select name="role" value={newRole} options={ROLE_OPTIONS} onChange={setNewRole} />
         </label>
         <button className="primary" type="submit">
           Add
@@ -222,6 +234,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
 }
 
 function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: string, r: Pending["run"]) => void }) {
+  const [newMode, setNewMode] = useState("write");
   const types = (w: { writeExtensions: string[] | null }) => (w.writeExtensions ? w.writeExtensions.join(", ") : "all the server allows");
   const parseTypes = (raw: string) => {
     const list = raw.split(/[\s,]+/).filter(Boolean);
@@ -244,6 +257,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
     confirm(`Add workspace ${name}`, async (c) => {
       await api("POST", "/api/admin/workspaces", { ...body, ...c });
       form.reset();
+      setNewMode("write");
     });
   };
 
@@ -280,10 +294,12 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                 </code>
               </td>
               <td>
-                <select value={w.mode} onChange={(e) => update(w, e.target.value === "read" ? "Make read only" : "Allow changes", { mode: e.target.value as AdminWorkspace["mode"] })}>
-                  <option value="write">read and write</option>
-                  <option value="read">read only</option>
-                </select>
+                <Select
+                  label={`Access of ${w.name}`}
+                  value={w.mode}
+                  options={MODE_OPTIONS}
+                  onChange={(v) => update(w, v === "read" ? "Make read only" : "Allow changes", { mode: v as AdminWorkspace["mode"] })}
+                />
               </td>
               <td className="small">{w.mode === "read" ? <span className="muted">none (read only)</span> : types(w)}</td>
               {data.mcpServers.length > 0 && (
@@ -380,10 +396,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
         </label>
         <label>
           Access
-          <select name="mode" defaultValue="write">
-            <option value="write">read and write</option>
-            <option value="read">read only</option>
-          </select>
+          <Select name="mode" value={newMode} options={MODE_OPTIONS} onChange={setNewMode} />
         </label>
         <label className="wide">
           File types it may write <span className="muted small">(empty: all the server allows)</span>
@@ -433,11 +446,7 @@ function SettingsForm({ settings, confirm }: { settings: Settings; confirm: (l: 
           })}
           <label>
             Default for new conversations
-            <select value={def} onChange={(e) => setDef(e.target.value)}>
-              {allowed.map((m) => (
-                <option key={m}>{m}</option>
-              ))}
-            </select>
+            <Select value={def} options={allowed.map((m) => ({ value: m, label: m }))} onChange={setDef} />
           </label>
         </fieldset>
         <fieldset>

@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { FilesPanel } from "./FilesPanel";
 import { Beacon, FileIcon, FolderIcon, MenuIcon, SearchIcon, SendIcon, UndoIcon, WandIcon } from "./icons";
 import { Nav } from "./Nav";
+import { Select } from "./Select";
 import { api, formatTokens, useOutpost, type Approval } from "./useOutpost";
 
 const EXAMPLES = [
@@ -144,33 +145,33 @@ export default function Home() {
           {o.hello && (
             <>
               <span className="label">Workspace</span>
-              <label
-                className="chip-select"
+              <span
                 title={
                   o.current
                     ? "This conversation's workspace. Picking another starts a new conversation."
                     : "The folder the new conversation works in"
                 }
               >
-                <FolderIcon size={16} />
-                <select
-                  aria-label="Workspace"
-                  value={o.workspace?.id ?? ""}
-                  onChange={(e) => o.setWorkspace(Number(e.target.value))}
+                <Select
+                  label="Workspace"
+                  className="chip"
+                  icon={<FolderIcon size={16} />}
+                  value={o.workspace ? String(o.workspace.id) : ""}
+                  onChange={(v) => o.setWorkspace(Number(v))}
                   disabled={o.connection !== "open" || o.busy}
-                >
-                  {!o.workspace && <option value="">none</option>}
-                  {o.workspaces
-                    .filter((w) => w.available || w.id === o.workspace?.id)
-                    .map((w) => (
-                      <option key={w.id} value={w.id} disabled={!w.available}>
-                        {w.name}
-                        {w.mode === "read" ? " (read only)" : ""}
-                        {w.available ? "" : " (unavailable)"}
-                      </option>
-                    ))}
-                </select>
-              </label>
+                  options={[
+                    ...(o.workspace ? [] : [{ value: "", label: "none", disabled: true }]),
+                    ...o.workspaces
+                      .filter((w) => w.available || w.id === o.workspace?.id)
+                      .map((w) => ({
+                        value: String(w.id),
+                        label: w.name,
+                        hint: !w.available ? "Unavailable" : w.mode === "read" ? "Read only" : "Can change files",
+                        disabled: !w.available,
+                      })),
+                  ]}
+                />
+              </span>
             </>
           )}
           {o.workspace && (
@@ -363,19 +364,21 @@ export default function Home() {
               <span className="hint">Enter to send, Shift+Enter for a new line. What you send is kept on the AI gateway for 30 days.</span>
               <div className="controls">
                 {o.models && o.model && (
-                  <label
-                    className="model-pick"
-                    title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}
-                  >
-                    <span className="swatch" aria-hidden="true" />
-                    <select aria-label="Model" value={o.model} onChange={(e) => o.setModel(e.target.value)} disabled={o.connection !== "open"}>
-                      {[...new Set([...o.models.allowed, o.model])].map((m) => (
-                        <option key={m} value={m} disabled={!o.models!.allowed.includes(m)}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <span title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}>
+                    <Select
+                      label="Model"
+                      className="model"
+                      icon={<span className="swatch" aria-hidden="true" />}
+                      value={o.model}
+                      onChange={(v) => o.setModel(v)}
+                      disabled={o.connection !== "open"}
+                      options={[...new Set([...o.models.allowed, o.model])].map((m) => ({
+                        value: m,
+                        label: m,
+                        disabled: !o.models!.allowed.includes(m),
+                      }))}
+                    />
+                  </span>
                 )}
                 <button className="send" onClick={submit} disabled={!canSend} aria-label="Send instruction" title="Send">
                   <SendIcon />
