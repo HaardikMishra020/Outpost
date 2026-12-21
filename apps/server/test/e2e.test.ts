@@ -4,7 +4,7 @@
  * approvals, models, the admin API, and a restart in the middle.
  * Run `pnpm build` first (the test script does).
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -57,9 +57,12 @@ function startFakeGateway(port: number) {
         const instruction = parsed.input.filter((m: any) => m.role === "user" && !m.content.startsWith("TOOL")).at(-1).content as string;
         const name = /named (\w+)/.exec(instruction)?.[1] ?? "E2E";
         const del = /^Delete (\S+)/.exec(instruction)?.[1];
+        const gitRepo = /^Git status of (\S+)/.exec(instruction)?.[1];
         const reply = last.startsWith("TOOL RESULT")
           ? { action: "finish", tool: "", arguments: "{}", message: "Done." }
-          : del
+          : gitRepo
+            ? { action: "call_tool", tool: "git_status", arguments: JSON.stringify({ repo_path: gitRepo }), message: "Checking." }
+            : del
             ? { action: "call_tool", tool: "delete_path", arguments: JSON.stringify({ path: del }), message: "Deleting it." }
             : { action: "call_tool", tool: "write_file", arguments: JSON.stringify({ path: `${name}.md`, content: `hello from ${name}` }), message: "Creating it." };
         json(200, {
@@ -120,6 +123,8 @@ beforeAll(async () => {
     OUTPOST_PORT: String(port),
     OUTPOST_WEB_DIR: path.join(base, "no-web"),
     OUTPOST_WS_HEARTBEAT_MS: "300",
+    // The repository's own mcp.json (the Git server), so the policy tested is the real one.
+    OUTPOST_MCP_CONFIG: path.join(serverDir, "..", "..", "mcp.json"),
   };
   await startServer();
 }, 30_000);
@@ -655,6 +660,50 @@ describe("Outpost server end to end", () => {
       await s.next((m) => m.type === "error" && m.message.includes("Pick another one"), 0);
       expect((await files(meena, docsId, "")).status).toBe(409);
       s.ws.close();
+    });
+
+    it("admins turn extra MCP servers from mcp.json on per workspace; their read tools are offered", async () => {
+      const view = await (await api("GET", "/api/admin/workspaces", cookie)).json();
+      const git = view.mcpServers.find((m: any) => m.id === "git");
+      expect(git).toMatchObject({ label: "Git (read only)" });
+      expect(git.tools).toContain("git_status");
+      expect(JSON.stringify(view.mcpServers)).not.toMatch(/python|venv|GIT_CONFIG/); // never the command or environment
+
+      const patch = (body: object, c = cookie) => api("PATCH", "/api/admin/workspaces/1", c, { confirmPassword: PASSWORD, ...body });
+      expect((await patch({ mcpServers: ["git"] }, meena)).status).toBe(403);
+      const unknown = await patch({ mcpServers: ["shell"] });
+      expect(unknown.status).toBe(400);
+      expect((await unknown.json()).message).toMatch(/Not in the server's mcp.json: shell/);
+      const on = await patch({ mcpServers: ["git"] });
+      expect(on.status).toBe(200);
+      expect((await on.json()).items.find((w: any) => w.id === 1).mcpServers).toEqual(["git"]);
+
+      if (git.installed) {
+        const proj = path.join(root, "proj");
+        fs.mkdirSync(proj);
+        execFileSync("git", ["init", "-q", "-b", "main"], { cwd: proj });
+        fs.writeFileSync(path.join(proj, "plan.md"), "plan\n");
+        fs.writeFileSync(path.join(proj, ".env"), "SECRET=1\n");
+
+        const s = openSocket(meena);
+        await s.next((m) => m.type === "hello", 0);
+        const callsBefore = gatewayCalls.length;
+        await s.send({ type: "instruction", text: "Git status of proj", workspace: 1 });
+        await s.next((m) => m.type === "reply", 0);
+        expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false); // read tools need no approval
+        expect(gatewayCalls[callsBefore].instructions).toMatch(/- git_status:/);
+        expect(gatewayCalls[callsBefore].instructions).not.toMatch(/- git_(commit|add|reset|checkout|merge|create_branch):/);
+        const result = gatewayCalls[callsBefore + 1].input.at(-1).content as string;
+        expect(result).toContain("plan.md");
+        expect(result).not.toContain(".env");
+        expect(result).not.toContain(root);
+        s.ws.close();
+      }
+
+      expect((await patch({ mcpServers: [] })).status).toBe(200);
+      const lines = fs.readFileSync(audit, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      const changed = lines.filter((l) => l.type === "admin_workspace_updated").at(-1);
+      expect(changed).toMatchObject({ before: { mcpServers: ["git"] }, after: { mcpServers: [] } });
     });
   });
 

@@ -80,6 +80,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE changes ADD COLUMN deleted_dirs TEXT NOT NULL DEFAULT '[]';
   `,
+  // 5: extra MCP servers (from mcp.json) turned on per workspace
+  `
+  ALTER TABLE workspaces ADD COLUMN mcp_servers TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export class Database {

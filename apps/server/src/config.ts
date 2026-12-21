@@ -92,6 +92,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       : null,
     dbFile,
     snapshotsDir,
+    /** Extra MCP servers and their tool policies. Missing file: none. */
+    mcpConfig: path.resolve(env.OUTPOST_MCP_CONFIG?.trim() || path.join(REPO_ROOT, "mcp.json")),
     /** The longest the admin page may keep conversations. */
     maxRetentionDays,
     /** Secure cookies need HTTPS; on plain http://localhost turn this off. */

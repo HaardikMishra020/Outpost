@@ -11,3 +11,6 @@ data/
 next-env.d.ts
 *.tsbuildinfo
 .dev-credentials
+
+# Python environments of extra MCP servers (see mcp.json)
+mcp/*/.venv/

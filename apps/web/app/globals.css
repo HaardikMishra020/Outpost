@@ -264,3 +264,7 @@ a.button:hover { border-color: var(--muted); }
 .approval.delete:not(.closed) { border-color: var(--bad); }
 .approval.delete h3 { color: var(--bad); }
 .change .deleted { color: var(--bad); }
+td label.check { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+.mcp-servers { margin: 6px 0 18px; }
+.mcp-servers h3 { margin: 0 0 4px; font-size: 14px; }
+.mcp-servers ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }

@@ -1,0 +1,30 @@
+{
+  "$comment": "Extra MCP servers Outpost may start, one process per workspace that has the server turned on (admin page). Only tools listed here are offered, and each needs a policy that says what every text argument is. Servers are installed ahead of time, pinned; never fetched at run time. Paths in command are relative to this file.",
+  "servers": {
+    "git": {
+      "label": "Git (read only)",
+      "description": "Status, diffs, history and branches of git repositories inside the workspace.",
+      "install": "python -m venv mcp/git/.venv, then mcp/git/.venv's python -m pip install -r mcp/git/requirements.lock",
+      "command": { "windows": "mcp/git/.venv/Scripts/python.exe", "posix": "mcp/git/.venv/bin/python" },
+      "args": ["-m", "mcp_server_git"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": { "windows": "NUL", "posix": "/dev/null" },
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_PARAMETERS": "'core.fsmonitor'='false' 'core.hooksPath'='/nonexistent-outpost' 'diff.external'='' 'core.pager'='cat' 'core.sshCommand'='false' 'protocol.allow'='never'",
+        "GIT_NO_LAZY_FETCH": "1"
+      },
+      "tools": {
+        "git_status": { "repoPaths": ["repo_path"], "output": "listing" },
+        "git_diff_unstaged": { "repoPaths": ["repo_path"], "max": { "context_lines": 10 }, "output": "diff" },
+        "git_diff_staged": { "repoPaths": ["repo_path"], "max": { "context_lines": 10 }, "output": "diff" },
+        "git_diff": { "repoPaths": ["repo_path"], "refs": ["target"], "max": { "context_lines": 10 }, "output": "diff" },
+        "git_log": { "repoPaths": ["repo_path"], "text": ["start_timestamp", "end_timestamp"], "max": { "max_count": 50 } },
+        "git_show": { "repoPaths": ["repo_path"], "refs": ["revision"], "output": "diff" },
+        "git_branch": { "repoPaths": ["repo_path"], "refs": ["branch_type", "contains", "not_contains"] }
+      }
+    }
+  }
+}

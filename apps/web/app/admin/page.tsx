@@ -15,11 +15,19 @@ type AdminWorkspace = {
   path: string;
   mode: "read" | "write";
   writeExtensions: string[] | null;
+  mcpServers: string[];
   archived: boolean;
   available: boolean;
   problem: string | null;
 };
-type Workspaces = { roots: string[]; serverWriteExtensions: string[]; items: AdminWorkspace[]; suggestions: string[] };
+type McpServerView = { id: string; label: string; description: string; installed: boolean; install?: string; tools: string[] };
+type Workspaces = {
+  roots: string[];
+  serverWriteExtensions: string[];
+  mcpServers: McpServerView[];
+  items: AdminWorkspace[];
+  suggestions: string[];
+};
 type Pending = { label: string; run: (confirmPassword: string) => Promise<unknown> };
 
 /**
@@ -208,7 +216,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
     const list = raw.split(/[\s,]+/).filter(Boolean);
     return list.length ? list : null;
   };
-  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "archived">>) =>
+  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "archived">>) =>
     confirm(`${label} (${w.name})`, (confirmPassword) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, confirmPassword }));
 
   const add = (e: FormEvent<HTMLFormElement>) => {
@@ -245,6 +253,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
             <th>Folder</th>
             <th>Access</th>
             <th>File types it may write</th>
+            {data.mcpServers.length > 0 && <th>Extra tools</th>}
             <th>Status</th>
             <th />
           </tr>
@@ -265,6 +274,29 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                 </select>
               </td>
               <td className="small">{w.mode === "read" ? <span className="muted">none (read only)</span> : types(w)}</td>
+              {data.mcpServers.length > 0 && (
+                <td className="small">
+                  {data.mcpServers.map((m) => {
+                    const on = w.mcpServers.includes(m.id);
+                    return (
+                      <label key={m.id} className="check" title={m.description}>
+                        <input
+                          type="checkbox"
+                          checked={on}
+                          disabled={!on && !m.installed}
+                          onChange={() =>
+                            update(w, on ? `Turn off ${m.label}` : `Turn on ${m.label}`, {
+                              mcpServers: on ? w.mcpServers.filter((x) => x !== m.id) : [...w.mcpServers, m.id],
+                            })
+                          }
+                        />
+                        {m.label}
+                        {!m.installed && <span className="muted"> (not installed)</span>}
+                      </label>
+                    );
+                  })}
+                </td>
+              )}
               <td className="small">{w.archived ? "Archived" : w.available ? "Active" : <span className="bad">{w.problem}</span>}</td>
               <td className="row-actions">
                 <button
@@ -295,6 +327,28 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       <p className="muted small">
         Archiving stops new instructions in a workspace. Its conversations stay readable, and nothing in the folder is deleted.
       </p>
+      {data.mcpServers.length > 0 && (
+        <div className="mcp-servers small">
+          <h3>Extra tools (MCP servers)</h3>
+          <p className="muted">
+            These come from <code>mcp.json</code> on the server; only that file can add one. Each runs as its own process for a workspace it
+            is turned on in, and only the tools listed there are offered, all read only.
+          </p>
+          <ul>
+            {data.mcpServers.map((m) => (
+              <li key={m.id}>
+                <strong>{m.label}</strong>: {m.description} <span className="muted">Tools: {m.tools.join(", ")}.</span>
+                {!m.installed && (
+                  <span className="bad">
+                    {" "}
+                    Not installed on the server{m.install ? `: ${m.install}` : ""}.
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <form className="add-workspace" onSubmit={add}>
         <h3>Add a workspace</h3>

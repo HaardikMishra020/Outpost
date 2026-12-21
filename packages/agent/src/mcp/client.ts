@@ -23,6 +23,8 @@ export type McpServerOptions = {
   command: string;
   args: string[];
   cwd?: string;
+  /** Extra environment variables, on top of the minimal one. Never Outpost's own environment. */
+  env?: Record<string, string>;
   callTimeoutMs?: number;
   log?: (line: string) => void;
 };
@@ -66,7 +68,7 @@ export class McpServer {
         command: this.opts.command,
         args: this.opts.args,
         cwd: this.opts.cwd,
-        env: minimalEnv(),
+        env: { ...minimalEnv(), ...this.opts.env },
         stderr: "pipe",
       });
       transport.stderr?.on("data", (d: Buffer) => this.opts.log?.(`[${this.name}] ${d.toString().trim()}`));

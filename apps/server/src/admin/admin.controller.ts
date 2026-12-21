@@ -51,22 +51,32 @@ const UpdateSettings = z.object({
 
 const Mode = z.enum(["read", "write"]);
 const Extensions = z.array(z.string().max(16)).max(50).nullable();
+const McpServers = z.array(z.string().max(40)).max(20);
 const CreateWorkspace = z.object({
   ...Confirm,
   name: z.string().max(100),
   path: z.string().min(1, "Give the full path of the folder.").max(1024),
   mode: Mode,
   writeExtensions: Extensions,
+  mcpServers: McpServers.optional(),
 });
 const UpdateWorkspace = z.object({
   ...Confirm,
   name: z.string().max(100).optional(),
   mode: Mode.optional(),
   writeExtensions: Extensions.optional(),
+  mcpServers: McpServers.optional(),
   archived: z.boolean().optional(),
 });
 
-const workspaceAudit = (w: Workspace) => ({ name: w.name, path: w.path, mode: w.mode, writeExtensions: w.writeExtensions, archived: w.archived });
+const workspaceAudit = (w: Workspace) => ({
+  name: w.name,
+  path: w.path,
+  mode: w.mode,
+  writeExtensions: w.writeExtensions,
+  mcpServers: w.mcpServers,
+  archived: w.archived,
+});
 
 const publicUser = (u: User) => ({ id: u.id, username: u.username, role: u.role, disabled: u.disabled, createdAt: u.createdAt });
 
@@ -152,7 +162,7 @@ export class AdminController {
   async createWorkspace(@Req() req: FastifyRequest, @Body() body: unknown) {
     const { session, data } = await this.authorize(req, CreateWorkspace, body);
     const w = await this.workspaceChange(() =>
-      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions }),
+      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions, mcpServers: data.mcpServers }),
     );
     this.audit.record("admin_workspace_created", { user: session.user, workspace: workspaceAudit(w) });
     return this.workspacesView();
@@ -192,6 +202,7 @@ export class AdminController {
     return {
       roots: this.workspaces.roots,
       serverWriteExtensions: this.workspaces.serverWriteExtensions,
+      mcpServers: this.workspaces.mcpServers,
       items,
       suggestions: suggestions.slice(0, 200),
     };

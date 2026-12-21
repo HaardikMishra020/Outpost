@@ -14,6 +14,8 @@ export type Workspace = {
   mode: WorkspaceMode;
   /** File types the agent may write here; null means the server's list. */
   writeExtensions: string[] | null;
+  /** Ids of the extra MCP servers (from mcp.json) turned on here. */
+  mcpServers: string[];
   archived: boolean;
   createdAt: string;
 };
@@ -24,6 +26,7 @@ type Row = {
   path: string;
   mode: WorkspaceMode;
   write_extensions: string | null;
+  mcp_servers: string;
   archived: number;
   created_at: string;
 };
@@ -34,6 +37,7 @@ const toWorkspace = (r: Row): Workspace => ({
   path: r.path,
   mode: r.mode,
   writeExtensions: r.write_extensions ? (JSON.parse(r.write_extensions) as string[]) : null,
+  mcpServers: JSON.parse(r.mcp_servers || "[]") as string[],
   archived: r.archived === 1,
   createdAt: r.created_at,
 });
@@ -66,20 +70,24 @@ export class WorkspacesRepo {
     return (this.d.db.prepare("SELECT COUNT(*) AS n FROM workspaces").get() as { n: number }).n;
   }
 
-  create(w: { name: string; path: string; mode: WorkspaceMode; writeExtensions: string[] | null }): Workspace {
+  create(w: { name: string; path: string; mode: WorkspaceMode; writeExtensions: string[] | null; mcpServers?: string[] }): Workspace {
     const t = nowIso();
     const res = this.d.db
-      .prepare("INSERT INTO workspaces (name, path, mode, write_extensions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(w.name, w.path, w.mode, w.writeExtensions ? JSON.stringify(w.writeExtensions) : null, t, t);
+      .prepare("INSERT INTO workspaces (name, path, mode, write_extensions, mcp_servers, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(w.name, w.path, w.mode, w.writeExtensions ? JSON.stringify(w.writeExtensions) : null, JSON.stringify(w.mcpServers ?? []), t, t);
     return this.byId(Number(res.lastInsertRowid))!;
   }
 
-  update(id: number, c: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; archived?: boolean }): Workspace | null {
+  update(
+    id: number,
+    c: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; mcpServers?: string[]; archived?: boolean },
+  ): Workspace | null {
     const sets: string[] = [];
     const vals: (string | number | null)[] = [];
     if (c.name !== undefined) sets.push("name = ?"), vals.push(c.name);
     if (c.mode !== undefined) sets.push("mode = ?"), vals.push(c.mode);
     if (c.writeExtensions !== undefined) sets.push("write_extensions = ?"), vals.push(c.writeExtensions ? JSON.stringify(c.writeExtensions) : null);
+    if (c.mcpServers !== undefined) sets.push("mcp_servers = ?"), vals.push(JSON.stringify(c.mcpServers));
     if (c.archived !== undefined) sets.push("archived = ?"), vals.push(c.archived ? 1 : 0);
     if (sets.length) {
       sets.push("updated_at = ?");

@@ -114,6 +114,42 @@ Outpost is the barrier, not the MCP server:
 
 Set `OUTPOST_MCP_FILESYSTEM=false` to use only the two built-in folder tools. If the MCP server fails to start, Outpost falls back to them and logs why.
 
+## Extra MCP servers (`mcp.json`)
+
+More MCP servers are listed in `mcp.json` at the repo root (or `OUTPOST_MCP_CONFIG`). Only that file, on the server, can add one. The admin page only turns the listed servers on or off per workspace, under **Extra tools**, with the password again; each change is audited.
+
+The first one is the official **Git** server (`mcp-server-git` 2026.12.18, Python), with read tools only: `git_status`, `git_diff_unstaged`, `git_diff_staged`, `git_diff`, `git_log`, `git_show`, `git_branch`. It can't commit, stage, reset, check out, branch or merge. It works on git repositories inside the workspace: the AI names the repository's folder, such as `my-project`.
+
+Install it once, pinned (Python 3.10+), from the repo root. On Windows:
+
+```powershell
+python -m venv mcp\git\.venv
+```
+
+```powershell
+mcp\git\.venv\Scripts\python -m pip install -r mcp\git\requirements.lock
+```
+
+On Linux the second step is `mcp/git/.venv/bin/python -m pip install -r mcp/git/requirements.lock`. The environment (about 80 MB) is git-ignored. Until it is installed, the admin page shows the server as "not installed".
+
+Each server needs a policy in `mcp.json` before any of its tools is offered. The labels a server puts on its own tools ("read only" and so on) are not trusted.
+
+- **Only the tools listed are offered.** A tool that is listed but missing from the server is logged and skipped.
+- **Every text argument must be covered:**
+  - `paths`: checked by the path guard.
+  - `repoPaths`: must be a repository's top folder, with a real `.git` folder inside the workspace.
+  - `refs`: branch, tag or commit names. No spaces, no leading `-`, and no `rev:path`, which could read any file in the history, `.env` included.
+  - `text`: short, no leading `-`.
+
+  If a tool has an argument the policy doesn't cover, it isn't offered.
+- **`max` caps number arguments**, such as the number of log entries.
+- **Output is cleaned** like file-tool output: local paths become relative, and secrets are redacted. Diffs drop the sections of protected files, and listings (`git status`) drop lines that name one.
+- **No tools that change things yet.** A policy with `"writes": true` stops the start; such tools would need approval, a preview and undo first.
+- **Never fetched at run time.** `npx`, `uvx` and similar commands are refused; servers are installed ahead of time, pinned.
+- **One process per workspace** that has the server turned on, started in that folder with the minimal environment plus the `env` from `mcp.json`, and stopped when idle like the Filesystem server. One that fails to start is left out and logged.
+
+The Git server's environment turns off what a repository's own `.git/config` could make git run, such as an `fsmonitor` command on every `git status`, hooks, external diff programs and network access.
+
 ## Security in this build
 
 - **Path guard inside every tool:** real paths only, so `..`, symlinks and junctions can't escape. Protected names are refused and hidden: `.env`, `.git`, `.ssh`, key files.
@@ -132,6 +168,7 @@ Set `OUTPOST_MCP_FILESYSTEM=false` to use only the two built-in folder tools. If
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it and list its address in `OUTPOST_PUBLIC_ORIGINS`.
 - **Audit log:** every login, instruction, AI answer, approval, result, recorded change, undo, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
+- **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
 
 Not yet in place: 2FA, running as a limited service user. These are in build step 6 of the plan.
 
@@ -141,7 +178,7 @@ Not yet in place: 2FA, running as a limited service user. These are in build ste
 pnpm test
 ```
 
-This runs 102 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 73 server tests (9 of them run undo against real git in a temp folder). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 79 server tests (9 of them run undo against real git in a temp folder). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 
