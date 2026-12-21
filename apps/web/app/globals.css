@@ -294,7 +294,14 @@ select option { background: var(--panel); }
 }
 .composer-box .row { display: flex; gap: 12px; align-items: flex-start; }
 .composer-box .row > svg { margin-top: 3px; color: var(--muted); flex: none; }
-.composer textarea { flex: 1; resize: none; min-height: 48px; max-height: 200px; border: 0; outline: 0; background: transparent; padding: 0; font-size: 15.5px; line-height: 1.5; }
+/* Grows with the text (page.tsx sets the height) to about 12 lines, then scrolls inside. */
+.composer textarea {
+  flex: 1; resize: none; min-height: 48px; max-height: min(280px, 40vh); overflow-y: hidden; border: 0; outline: 0;
+  background: transparent; padding: 0 6px 0 0; font-size: 15.5px; line-height: 1.5;
+  scrollbar-width: thin; scrollbar-color: #3a3a46 transparent;
+}
+.composer textarea::-webkit-scrollbar { width: 8px; }
+.composer textarea::-webkit-scrollbar-thumb { background: #3a3a46; border-radius: 8px; }
 .composer textarea:focus-visible { outline: none; }
 .composer .bar { margin-top: 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .composer .hint { flex: 1 1 280px; color: var(--dim); font-size: 12.5px; }

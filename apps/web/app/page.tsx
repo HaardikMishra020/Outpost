@@ -1,7 +1,7 @@
 "use client";
 
 import type { ChangedFile, Step } from "@outpost/shared";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { FilesPanel } from "./FilesPanel";
 import { Beacon, FileIcon, FolderIcon, MenuIcon, SearchIcon, SendIcon, UndoIcon, WandIcon } from "./icons";
 import { Nav } from "./Nav";
@@ -34,6 +34,16 @@ export default function Home() {
   const replies = o.items.filter((i) => i.type === "reply" || (i.type === "change" && i.undone)).length;
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // The message box grows with its text up to its CSS max-height, then scrolls inside.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const max = parseFloat(getComputedStyle(el).maxHeight) || Infinity;
+    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
+    el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
+  }, [text]);
 
   // Files link from the other pages: /?files opens the panel.
   useEffect(() => {
