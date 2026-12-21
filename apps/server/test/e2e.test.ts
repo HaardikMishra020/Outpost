@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { hashPassword } from "../src/auth/password.js";
+import { codeAt, stepOf } from "../src/auth/totp.js";
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PASSWORD = "test password for e2e";
@@ -497,7 +498,7 @@ describe("Outpost server end to end", () => {
       s.ws.close();
 
       const ravi = await loginCookie("ravi", RAVI_PASSWORD);
-      expect(await (await api("GET", "/api/me", ravi)).json()).toEqual({ user: "ravi", role: "user" });
+      expect(await (await api("GET", "/api/me", ravi)).json()).toEqual({ user: "ravi", role: "user", twoFactor: false, recoveryCodesLeft: 0 });
       expect((await api("GET", "/api/admin/users", ravi)).status).toBe(403);
       expect((await api("PUT", "/api/admin/settings", ravi, { confirmPassword: RAVI_PASSWORD })).status).toBe(403);
 
@@ -707,6 +708,108 @@ describe("Outpost server end to end", () => {
     });
   });
 
+  describe("two-factor sign-in", () => {
+    const ASHA_PASSWORD = "asha's long password";
+    let asha = "";
+    let secret = "";
+    let lastStep = 0;
+    /**
+     * A code the server hasn't seen yet. Each code works once and the server accepts one step of drift,
+     * so there are about two per 30 seconds; the tests use recovery codes for the rest.
+     */
+    const nextCode = () => {
+      lastStep = Math.max(lastStep + 1, stepOf(Date.now()));
+      if (lastStep > stepOf(Date.now()) + 1) throw new Error("ran out of codes in this time step");
+      return codeAt(secret, lastStep);
+    };
+    const cookieOf = (res: Response) => (res.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+    beforeAll(async () => {
+      const res = await api("POST", "/api/admin/users", cookie, { username: "asha", password: ASHA_PASSWORD, role: "admin", confirmPassword: PASSWORD });
+      expect(res.status).toBe(201);
+      asha = await loginCookie("asha", ASHA_PASSWORD);
+    });
+
+    it("is turned on with the password, then the first code; recovery codes are shown once", async () => {
+      expect((await api("GET", "/api/me", asha).then((r) => r.json())).twoFactor).toBe(false);
+      expect((await api("POST", "/api/account/two-factor/start", asha, { confirmPassword: "not the password" })).status).toBe(403);
+      const started = await api("POST", "/api/account/two-factor/start", asha, { confirmPassword: ASHA_PASSWORD });
+      expect(started.status).toBe(200);
+      ({ secret } = await started.json());
+      expect(secret).toMatch(/^[A-Z2-7]{32}$/);
+      // Not on until a code proves the app has the key.
+      expect((await api("GET", "/api/me", asha).then((r) => r.json())).twoFactor).toBe(false);
+
+      const ashaElsewhere = await loginCookie("asha", ASHA_PASSWORD);
+      const other = openSocket(ashaElsewhere);
+      await other.next((m) => m.type === "hello", 0);
+      const closed = new Promise<number>((r) => other.ws.on("close", (code) => r(code)));
+
+      expect((await api("POST", "/api/account/two-factor/finish", asha, { code: "12345" })).status).toBe(400);
+      const finished = await api("POST", "/api/account/two-factor/finish", asha, { code: nextCode() });
+      expect(finished.status).toBe(200);
+      const { recoveryCodes } = await finished.json();
+      expect(recoveryCodes).toHaveLength(10);
+      expect(await api("GET", "/api/me", asha).then((r) => r.json())).toMatchObject({ twoFactor: true, recoveryCodesLeft: 10 });
+      // Sessions signed in without the code end; this one stays.
+      expect((await api("GET", "/api/me", ashaElsewhere)).status).toBe(401);
+      expect(await closed).toBe(4401);
+      (globalThis as any).ashaRecovery = recoveryCodes;
+    });
+
+    it("sign-in asks for the code after the right password, and takes each code once", async () => {
+      const step1 = await login({ username: "asha", password: ASHA_PASSWORD });
+      expect(step1.status).toBe(200);
+      expect(await step1.json()).toEqual({ codeRequired: true });
+      expect(step1.headers.get("set-cookie")).toBeNull(); // no session yet
+
+      const code = nextCode();
+      const ok = await login({ username: "asha", password: ASHA_PASSWORD, code });
+      expect(ok.status).toBe(200);
+      asha = cookieOf(ok);
+      expect((await login({ username: "asha", password: ASHA_PASSWORD, code })).status).toBe(401); // replay
+
+      const recovery = (globalThis as any).ashaRecovery[0];
+      const viaRecovery = await login({ username: "asha", password: ASHA_PASSWORD, code: recovery });
+      expect(viaRecovery.status).toBe(200);
+      expect(await api("GET", "/api/me", cookieOf(viaRecovery)).then((r) => r.json())).toMatchObject({ recoveryCodesLeft: 9 });
+    });
+
+    it("admin changes need the code too", async () => {
+      const body = { allowedModels: ["small", "medium"], defaultModel: "small", retentionDays: 30, confirmPassword: ASHA_PASSWORD };
+      const noCode = await api("PUT", "/api/admin/settings", asha, body);
+      expect(noCode.status).toBe(403);
+      expect((await noCode.json()).message).toMatch(/authenticator code/);
+      const recovery = (globalThis as any).ashaRecovery[1];
+      expect((await api("PUT", "/api/admin/settings", asha, { ...body, confirmCode: recovery })).status).toBe(200);
+      expect((await api("PUT", "/api/admin/settings", asha, { ...body, confirmCode: recovery })).status).toBe(403); // used up
+      // Successful sign-ins clear the attempt counter, so later tests aren't limited.
+      await loginCookie("tester", PASSWORD);
+    });
+
+    it("another admin can reset it; the user can sign in with the password and set it up again", async () => {
+      const users = await (await api("GET", "/api/admin/users", cookie)).json();
+      const target = users.find((u: any) => u.username === "asha");
+      expect(target.twoFactor).toBe(true);
+      const res = await api("PATCH", `/api/admin/users/${target.id}`, cookie, { resetTwoFactor: true, confirmPassword: PASSWORD });
+      expect(res.status).toBe(200);
+      expect((await res.json()).twoFactor).toBe(false);
+      expect((await api("GET", "/api/me", asha)).status).toBe(401); // their sessions ended
+      asha = await loginCookie("asha", ASHA_PASSWORD);
+      expect((await api("GET", "/api/me", asha).then((r) => r.json())).twoFactor).toBe(false);
+    });
+
+    it("turning it off needs the password and a code", async () => {
+      ({ secret } = await (await api("POST", "/api/account/two-factor/start", asha, { confirmPassword: ASHA_PASSWORD })).json());
+      lastStep = 0;
+      expect((await api("POST", "/api/account/two-factor/finish", asha, { code: nextCode() })).status).toBe(200);
+      expect((await api("POST", "/api/account/two-factor/disable", asha, { confirmPassword: ASHA_PASSWORD })).status).toBe(403);
+      expect((await api("POST", "/api/account/two-factor/disable", asha, { confirmPassword: ASHA_PASSWORD, confirmCode: nextCode() })).status).toBe(200);
+      expect((await api("GET", "/api/me", asha).then((r) => r.json())).twoFactor).toBe(false);
+      await loginCookie("tester", PASSWORD); // clears this IP's failure count
+    });
+  });
+
   it("logout closes the socket and ends the session", async () => {
     const s = openSocket(cookie);
     await s.next((m) => m.type === "hello", 0);
@@ -744,6 +847,9 @@ describe("Outpost server end to end", () => {
       "admin_user_created",
       "admin_user_updated",
       "admin_settings_updated",
+      "two_factor_enabled",
+      "two_factor_disabled",
+      "recovery_code_used",
       "logout",
     ]) {
       expect(types).toContain(t);
@@ -754,5 +860,6 @@ describe("Outpost server end to end", () => {
     expect(text).not.toContain(PASSWORD);
     expect(text).not.toContain(RAVI_PASSWORD);
     expect(text).not.toContain("scrypt$");
+    expect(text).not.toContain((globalThis as any).ashaRecovery[2]); // recovery codes never logged
   });
 });

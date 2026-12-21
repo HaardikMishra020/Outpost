@@ -6,6 +6,7 @@ import { Conversation } from "../src/agent/conversation.js";
 import { ConversationsService, DEFAULT_TITLE } from "../src/agent/conversations.service.js";
 import { modelChoice } from "../src/agent/models.js";
 import { AuthService, readCookie, SESSION_COOKIE } from "../src/auth/auth.service.js";
+import { base32Decode, base32Encode, codeAt, hashRecoveryCode, newRecoveryCodes, newSecret, otpauthUri, stepOf, verifyCode } from "../src/auth/totp.js";
 import { Store } from "../src/db/store.js";
 import { hashPassword, verifyPassword } from "../src/auth/password.js";
 import { loadConfig } from "../src/config.js";
@@ -81,10 +82,67 @@ describe("AuthService", () => {
     const { auth } = make();
     const r = await auth.login("sneha", PASSWORD, "1.1.1.1");
     if (!("session" in r)) throw new Error("login failed");
-    expect(await auth.confirmPassword(r.session, PASSWORD, "1.1.1.1")).toBe(true);
-    expect(await auth.confirmPassword(r.session, undefined, "1.1.1.1")).toBe(false);
-    for (let i = 0; i < 5; i++) await auth.confirmPassword(r.session, "wrong wrong wrong", "4.4.4.4");
-    expect(await auth.confirmPassword(r.session, PASSWORD, "4.4.4.4")).toBe(false); // limited
+    expect(await auth.confirm(r.session, PASSWORD, undefined, "1.1.1.1")).toEqual({ ok: true });
+    expect(await auth.confirm(r.session, undefined, undefined, "1.1.1.1")).toEqual({ ok: false, reason: "password" });
+    for (let i = 0; i < 5; i++) await auth.confirm(r.session, "wrong wrong wrong", undefined, "4.4.4.4");
+    expect(await auth.confirm(r.session, PASSWORD, undefined, "4.4.4.4")).toEqual({ ok: false, reason: "limited" });
+  });
+
+  it("two-factor sign-in: setup, login with a code, no replays, recovery codes, confirmations", async () => {
+    let t = 1_700_000_000_000;
+    const { auth, store } = make(() => t);
+    const first = await auth.login("sneha", PASSWORD, "5.5.5.5");
+    if (!("session" in first)) throw new Error("login failed");
+    const session = first.session;
+
+    // Setup is proven with a code before anything is saved.
+    const { secret, uri } = auth.startTwoFactor(session);
+    expect(uri).toContain(`secret=${secret}`);
+    expect(store.users.byId(session.userId)!.twoFactor).toBe(false);
+    expect(auth.finishTwoFactor(session, "000000" === codeAt(secret, stepOf(t)) ? "111111" : "000000", "5.5.5.5")).toBeNull();
+    const step = stepOf(t);
+    const codes = auth.finishTwoFactor(session, codeAt(secret, step), "5.5.5.5");
+    expect(codes).toHaveLength(10);
+    expect(store.users.byId(session.userId)!.twoFactor).toBe(true);
+    // Only hashes are stored.
+    expect(JSON.stringify(store.users.twoFactorOf(session.userId))).not.toContain(codes![0]);
+
+    // The password alone now asks for the code; no session yet.
+    expect(await auth.login("sneha", PASSWORD, "5.5.5.5")).toEqual({ codeRequired: true });
+    expect(await auth.login("sneha", "wrong wrong wrong", "5.5.5.5", codeAt(secret, step))).toMatchObject({ status: 401 });
+    // The code that turned it on can't be used again.
+    expect(await auth.login("sneha", PASSWORD, "5.5.5.5", codeAt(secret, step))).toMatchObject({ status: 401 });
+    t += 30_000;
+    const ok = await auth.login("sneha", PASSWORD, "5.5.5.5", codeAt(secret, step + 1));
+    expect(ok).toMatchObject({ factor: "app" });
+    expect(await auth.login("sneha", PASSWORD, "6.6.6.6", codeAt(secret, step + 1))).toMatchObject({ status: 401 }); // replay
+
+    // Recovery codes work once, in any case or spacing.
+    expect(await auth.login("sneha", PASSWORD, "6.6.6.6", ` ${codes![0]!.toUpperCase()} `)).toMatchObject({ factor: "recovery" });
+    expect(await auth.login("sneha", PASSWORD, "7.7.7.7", codes![0])).toMatchObject({ status: 401 });
+    expect(auth.recoveryCodesLeft(session.userId)).toBe(9);
+
+    // Confirmations need the code too.
+    expect(await auth.confirm(session, PASSWORD, undefined, "8.8.8.8")).toEqual({ ok: false, reason: "code" });
+    t += 30_000;
+    expect(await auth.confirm(session, PASSWORD, codeAt(secret, step + 2), "8.8.8.8")).toEqual({ ok: true, factor: "app" });
+
+    const renewed = auth.renewRecoveryCodes(session.userId)!;
+    expect(await auth.login("sneha", PASSWORD, "9.9.9.9", codes![1])).toMatchObject({ status: 401 }); // old ones are gone
+    expect(await auth.login("sneha", PASSWORD, "9.9.9.8", renewed[0])).toMatchObject({ factor: "recovery" });
+
+    auth.disableTwoFactor(session.userId);
+    expect(await auth.login("sneha", PASSWORD, "9.9.9.7")).toHaveProperty("session");
+  });
+
+  it("an expired setup can't be finished", async () => {
+    let t = 1_700_000_000_000;
+    const { auth } = make(() => t);
+    const r = await auth.login("sneha", PASSWORD, "1.2.3.4");
+    if (!("session" in r)) throw new Error("login failed");
+    const { secret } = auth.startTwoFactor(r.session);
+    t += 11 * 60_000;
+    expect(auth.finishTwoFactor(r.session, codeAt(secret, stepOf(t)), "1.2.3.4")).toBeNull();
   });
 
   it("limits failed attempts per IP", async () => {
@@ -440,5 +498,46 @@ describe("config", () => {
     const pub = loadConfig({ ...base, OUTPOST_PUBLIC_ORIGINS: "https://outpost.example.com", OUTPOST_HOST: "0.0.0.0" });
     expect(pub.allowedOrigins.has("https://outpost.example.com")).toBe(true);
     expect(pub.cookieSecure).toBe(true);
+  });
+});
+
+describe("TOTP", () => {
+  // RFC 6238, appendix B (SHA-1), last 6 digits.
+  const secret = base32Encode(Buffer.from("12345678901234567890"));
+  it("matches the RFC test values", () => {
+    expect(secret).toBe("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    expect(base32Decode(secret).toString()).toBe("12345678901234567890");
+    for (const [seconds, code] of [
+      [59, "287082"],
+      [1111111109, "081804"],
+      [1111111111, "050471"],
+      [1234567890, "005924"],
+      [2000000000, "279037"],
+    ] as const) {
+      expect(codeAt(secret, stepOf(seconds * 1000))).toBe(code);
+    }
+  });
+
+  it("accepts one step of drift, nothing more, and never a used step", () => {
+    const now = 1111111109_000;
+    const step = stepOf(now);
+    expect(verifyCode(secret, "081804", now, null)).toBe(step);
+    expect(verifyCode(secret, "081 804", now, null)).toBe(step);
+    expect(verifyCode(secret, codeAt(secret, step - 1), now, null)).toBe(step - 1);
+    expect(verifyCode(secret, codeAt(secret, step + 1), now, null)).toBe(step + 1);
+    expect(verifyCode(secret, codeAt(secret, step + 2), now, null)).toBeNull();
+    expect(verifyCode(secret, codeAt(secret, step - 2), now, null)).toBeNull();
+    expect(verifyCode(secret, "081804", now, step)).toBeNull();
+    expect(verifyCode(secret, "abcdef", now, null)).toBeNull();
+    expect(verifyCode(secret, "", now, null)).toBeNull();
+  });
+
+  it("makes strong secrets and recovery codes", () => {
+    expect(base32Decode(newSecret())).toHaveLength(20);
+    const codes = newRecoveryCodes();
+    expect(new Set(codes).size).toBe(10);
+    for (const c of codes) expect(c).toMatch(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/);
+    expect(hashRecoveryCode("ABCD-efgh-2345")).toBe(hashRecoveryCode("abcdefgh2345"));
+    expect(otpauthUri("ABC", "sneha")).toBe("otpauth://totp/Outpost%3Asneha?secret=ABC&issuer=Outpost&algorithm=SHA1&digits=6&period=30");
   });
 });

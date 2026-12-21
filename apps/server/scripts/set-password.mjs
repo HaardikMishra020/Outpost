@@ -1,6 +1,7 @@
 // Set a user's password (and optionally make them an active admin) directly in the database.
 // For the machine's operator: e.g. when the only admin forgot their password.
 //   pnpm set-password <username> [--admin]
+//   pnpm set-password <username> --reset-2fa   (turn off two-factor sign-in; the password stays)
 // Creates the user if it does not exist. The password is typed, never echoed or stored in plain text.
 import { DatabaseSync } from "node:sqlite";
 import { hashPassword } from "../dist/auth/password.js";
@@ -8,8 +9,8 @@ import { loadConfig } from "../dist/config.js";
 import { Database } from "../dist/db/database.js";
 
 const [username, flag] = process.argv.slice(2);
-if (!username || (flag && flag !== "--admin")) {
-  console.error("Usage: pnpm set-password <username> [--admin]");
+if (!username || (flag && flag !== "--admin" && flag !== "--reset-2fa")) {
+  console.error("Usage: pnpm set-password <username> [--admin | --reset-2fa]");
   process.exit(1);
 }
 
@@ -41,6 +42,20 @@ const cfg = loadConfig();
 if (cfg.dbFile === ":memory:") {
   console.error("OUTPOST_DB is :memory:; nothing to change.");
   process.exit(1);
+}
+if (flag === "--reset-2fa") {
+  new Database(cfg.dbFile).close(); // migrates the file
+  const db = new DatabaseSync(cfg.dbFile);
+  const res = db
+    .prepare("UPDATE users SET totp_secret = NULL, totp_last_step = NULL, recovery_codes = '[]', updated_at = ? WHERE username = ?")
+    .run(new Date().toISOString(), username);
+  db.close();
+  if (res.changes === 0) {
+    console.error(`No user named ${username}.`);
+    process.exit(1);
+  }
+  console.log(`Two-factor sign-in is off for ${username}. They can sign in with the password and set it up again.`);
+  process.exit(0);
 }
 const first = await read(`New password for ${username} (12+ characters): `);
 const second = await read("Repeat it: ");

@@ -81,10 +81,35 @@ Then open http://localhost:3000.
 
 - Two roles: **user** (chat, pick a model, approve changes) and **admin** (the same, plus the **Admin** page).
 - The admin page manages users (add, make admin or user, disable, reset password), workspaces, which models users may pick, and how long conversations are kept.
-- Every admin change asks for your password again and is written to the audit log with the values before and after.
+- Every admin change asks for your password again (and your authenticator code, if you have two-factor sign-in on) and is written to the audit log with the values before and after.
 - The admin page can only work inside the limits set in the server's configuration: it can't raise the retention above `OUTPOST_MAX_RETENTION_DAYS`, add a workspace outside the workspace roots, allow file types the server doesn't, or add MCP servers.
 - The last active admin can't be demoted or disabled.
 - Forgot the only admin password? On the server, run `pnpm set-password <username> --admin`. It sets the password straight in the database (and creates the user if needed). This needs access to the machine, on purpose.
+
+## Two-factor sign-in
+
+Optional, for every account. Click your username at the top of the page to open **Your account**, then **Set up**:
+
+1. Confirm with your password.
+2. Add the key shown to an authenticator app on your phone (Google Authenticator, Microsoft Authenticator, a password manager...). On a phone, the link opens the app directly. There is no QR code yet.
+3. Enter the 6-digit code the app shows. Only then is it turned on.
+4. Save the 10 recovery codes shown. They are shown once.
+
+With it on:
+
+- **Sign-in** asks for the code after the right password. Before that, no session exists.
+- **Every admin change** (and turning 2FA off, or making new recovery codes) asks for the password and a code.
+- **A recovery code** works anywhere a code is asked for, once each. Using one is audited.
+- **Each app code works once.** The server accepts one 30-second step of clock drift either way.
+- **Wrong codes** count towards the same limit as wrong passwords (5 per IP per 15 minutes).
+- **Your other sessions end** when you turn it on, since they were signed in without a code.
+
+Lost your phone and your recovery codes?
+
+- **An admin** can click **Reset 2FA** for you on the admin page. That ends your sessions; you then sign in with your password and set it up again.
+- **The only admin** can run `pnpm set-password <username> --reset-2fa` on the server instead.
+
+Codes follow TOTP (RFC 6238: SHA-1, 6 digits, 30 seconds), made with Node's own crypto. Recovery codes are kept only as hashes. The app keys are stored in the database as they are, so treat `data/outpost.db` as secret.
 
 ## File tools (MCP bridge)
 
@@ -170,7 +195,9 @@ The Git server's environment turns off what a repository's own `.git/config` cou
 - **Audit log:** every login, instruction, AI answer, approval, result, recorded change, undo, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
 
-Not yet in place: 2FA, running as a limited service user. These are in build step 6 of the plan.
+- **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
+
+Not yet in place: making 2FA required (for admins), limiting the admin pages to the VPN, running as a limited service user. These are in build step 6 of the plan.
 
 ## Tests
 
@@ -178,7 +205,7 @@ Not yet in place: 2FA, running as a limited service user. These are in build ste
 pnpm test
 ```
 
-This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 79 server tests (9 of them run undo against real git in a temp folder). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 89 server tests (9 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

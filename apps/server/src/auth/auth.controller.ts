@@ -5,13 +5,17 @@ import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
 import { WsServer } from "../ws/ws.server.js";
 import { ConversationsService } from "../agent/conversations.service.js";
-import { AuthService, SESSION_COOKIE } from "./auth.service.js";
+import { AuthService, CONFIRM_ERRORS, SESSION_COOKIE, type Session } from "./auth.service.js";
 import { requireSession } from "./guards.js";
 
 const LoginBody = z.object({
   username: z.string().min(1).max(100),
   password: z.string().min(1).max(200),
+  /** Authenticator code or recovery code, once the server asked for it. */
+  code: z.string().max(40).optional(),
 });
+const ConfirmBody = z.object({ confirmPassword: z.string().min(1).max(200), confirmCode: z.string().max(40).optional() });
+const CodeBody = z.object({ code: z.string().min(1).max(40) });
 
 @Controller("api")
 export class AuthController {
@@ -29,12 +33,14 @@ export class AuthController {
     const parsed = LoginBody.safeParse(body);
     if (!parsed.success) throw new HttpException("Username and password are required.", 400);
 
-    const result = await this.auth.login(parsed.data.username, parsed.data.password, req.ip);
+    const result = await this.auth.login(parsed.data.username, parsed.data.password, req.ip, parsed.data.code);
+    if ("codeRequired" in result) return { codeRequired: true };
     if ("error" in result) {
-      this.audit.record("login_failed", { username: parsed.data.username, ip: req.ip, status: result.status });
+      this.audit.record("login_failed", { username: parsed.data.username, ip: req.ip, status: result.status, code: parsed.data.code ? "wrong" : undefined });
       throw new HttpException(result.error, result.status);
     }
-    this.audit.record("login", { user: result.session.user, ip: req.ip });
+    this.audit.record("login", { user: result.session.user, ip: req.ip, twoFactor: result.factor });
+    if (result.factor === "recovery") this.audit.record("recovery_code_used", { user: result.session.user, ip: req.ip });
     res.setCookie(SESSION_COOKIE, result.session.token, {
       httpOnly: true,
       sameSite: "strict",
@@ -62,6 +68,74 @@ export class AuthController {
   @Get("me")
   me(@Req() req: FastifyRequest) {
     const session = requireSession(this.auth, req);
-    return { user: session.user, role: session.role };
+    return { user: session.user, role: session.role, twoFactor: this.isOn(session), recoveryCodesLeft: this.auth.recoveryCodesLeft(session.userId) };
+  }
+
+  // ---------- your own two-factor sign-in ----------
+
+  /** Start: needs the password. Returns the secret for the authenticator app; nothing is saved yet. */
+  @Post("account/two-factor/start")
+  @HttpCode(200)
+  async startTwoFactor(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const session = await this.confirmed(req, body);
+    if (this.isOn(session)) throw new HttpException("Two-factor sign-in is already on.", 409);
+    return this.auth.startTwoFactor(session);
+  }
+
+  /** Finish: the first code from the app turns it on. Returns the recovery codes, shown once. */
+  @Post("account/two-factor/finish")
+  @HttpCode(200)
+  finishTwoFactor(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const session = requireSession(this.auth, req);
+    const parsed = CodeBody.safeParse(body);
+    if (!parsed.success) throw new HttpException("Enter the 6-digit code from the app.", 400);
+    if (this.isOn(session)) throw new HttpException("Two-factor sign-in is already on.", 409);
+    const codes = this.auth.finishTwoFactor(session, parsed.data.code, req.ip);
+    if (!codes) throw new HttpException("That code is not right, or the setup expired. Check the app's clock, or start again.", 400);
+    this.audit.record("two_factor_enabled", { user: session.user, ip: req.ip });
+    this.endOtherSessions(session); // they were signed in without the code
+    return { recoveryCodes: codes };
+  }
+
+  @Post("account/two-factor/recovery-codes")
+  @HttpCode(200)
+  async renewRecoveryCodes(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const session = await this.confirmed(req, body);
+    const codes = this.auth.renewRecoveryCodes(session.userId);
+    if (!codes) throw new HttpException("Two-factor sign-in is off.", 409);
+    this.audit.record("recovery_codes_renewed", { user: session.user, ip: req.ip });
+    return { recoveryCodes: codes };
+  }
+
+  @Post("account/two-factor/disable")
+  @HttpCode(200)
+  async disableTwoFactor(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const session = await this.confirmed(req, body);
+    if (!this.isOn(session)) throw new HttpException("Two-factor sign-in is already off.", 409);
+    this.auth.disableTwoFactor(session.userId);
+    this.audit.record("two_factor_disabled", { user: session.user, ip: req.ip, by: session.user });
+    return { ok: true };
+  }
+
+  private isOn(session: Session) {
+    return this.auth.hasTwoFactor(session.userId);
+  }
+
+  /** The signed-in user, after their password (and code, if 2FA is on) again. */
+  private async confirmed(req: FastifyRequest, body: unknown): Promise<Session> {
+    const session = requireSession(this.auth, req);
+    const parsed = ConfirmBody.safeParse(body);
+    if (!parsed.success) throw new HttpException("Your password is needed to confirm.", 400);
+    const check = await this.auth.confirm(session, parsed.data.confirmPassword, parsed.data.confirmCode, req.ip);
+    if (!check.ok) {
+      this.audit.record("account_confirm_failed", { user: session.user, ip: req.ip, path: req.url, reason: check.reason });
+      throw new HttpException(CONFIRM_ERRORS[check.reason], check.reason === "limited" ? 429 : 403);
+    }
+    if (check.factor === "recovery") this.audit.record("recovery_code_used", { user: session.user, ip: req.ip });
+    return session;
+  }
+
+  private endOtherSessions(session: Session) {
+    for (const token of this.auth.endSessionsOf(session.userId, session.token)) this.ws.closeSession(token);
   }
 }

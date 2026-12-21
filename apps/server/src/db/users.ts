@@ -1,4 +1,4 @@
-/** User accounts and their roles. Password hashes never leave this file except to verify. */
+/** User accounts and their roles. Password hashes and 2FA secrets never leave this file except to verify. */
 import type { Role } from "@outpost/shared";
 import { nowIso, type Database } from "./database.js";
 
@@ -7,9 +7,13 @@ export type User = {
   username: string;
   role: Role;
   disabled: boolean;
+  /** Signs in with an authenticator-app code as well. */
+  twoFactor: boolean;
   createdAt: string;
   updatedAt: string;
 };
+
+export type TwoFactorState = { secret: string; lastStep: number | null; recoveryHashes: string[] };
 
 type Row = {
   id: number;
@@ -17,6 +21,9 @@ type Row = {
   password_hash: string;
   role: Role;
   disabled: number;
+  totp_secret: string | null;
+  totp_last_step: number | null;
+  recovery_codes: string;
   created_at: string;
   updated_at: string;
 };
@@ -26,6 +33,7 @@ const toUser = (r: Row): User => ({
   username: r.username,
   role: r.role,
   disabled: r.disabled === 1,
+  twoFactor: r.totp_secret !== null,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -80,6 +88,37 @@ export class UsersRepo {
       this.d.db.prepare(`UPDATE users SET ${sets.join(", ")} WHERE id = ?`).run(...vals, id);
     }
     return this.byId(id);
+  }
+
+  twoFactorOf(id: number): TwoFactorState | null {
+    const r = this.d.db.prepare("SELECT totp_secret, totp_last_step, recovery_codes FROM users WHERE id = ?").get(id) as
+      | Pick<Row, "totp_secret" | "totp_last_step" | "recovery_codes">
+      | undefined;
+    if (!r?.totp_secret) return null;
+    return { secret: r.totp_secret, lastStep: r.totp_last_step, recoveryHashes: JSON.parse(r.recovery_codes) as string[] };
+  }
+
+  /** Turn 2FA on (or off with null). Turning it on stores the step of the code that proved it, so that code can't be used again. */
+  setTwoFactor(id: number, value: { secret: string; lastStep: number; recoveryHashes: string[] } | null) {
+    this.d.db
+      .prepare("UPDATE users SET totp_secret = ?, totp_last_step = ?, recovery_codes = ?, updated_at = ? WHERE id = ?")
+      .run(value?.secret ?? null, value?.lastStep ?? null, JSON.stringify(value?.recoveryHashes ?? []), nowIso(), id);
+  }
+
+  /** Remember the step of an accepted code. Only moves forward. */
+  markStepUsed(id: number, step: number) {
+    this.d.db.prepare("UPDATE users SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)").run(step, id, step);
+  }
+
+  /** Use up a recovery code. True if it was there. */
+  useRecoveryCode(id: number, hash: string): boolean {
+    const state = this.twoFactorOf(id);
+    if (!state || !state.recoveryHashes.includes(hash)) return false;
+    const rest = state.recoveryHashes.filter((h) => h !== hash);
+    const res = this.d.db
+      .prepare("UPDATE users SET recovery_codes = ? WHERE id = ? AND recovery_codes = ?")
+      .run(JSON.stringify(rest), id, JSON.stringify(state.recoveryHashes));
+    return res.changes === 1;
   }
 
   activeAdmins(): number {

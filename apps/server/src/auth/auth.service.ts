@@ -3,11 +3,16 @@
  * Users and roles live in the database; sessions live in memory (a restart
  * logs everyone out). Every validate() reads the user again, so disabling a
  * user or changing a role takes effect on the next request.
+ *
+ * Two-factor sign-in is optional per user: with it on, sign-in and every admin
+ * confirmation also need a code from an authenticator app (or a one-time
+ * recovery code). Wrong codes count towards the same limit as wrong passwords.
  */
 import { randomBytes } from "node:crypto";
 import type { Role } from "@outpost/shared";
 import type { UsersRepo } from "../db/users.js";
 import { hashPassword, verifyPassword } from "./password.js";
+import { hashRecoveryCode, looksLikeRecoveryCode, newRecoveryCodes, newSecret, otpauthUri, verifyCode } from "./totp.js";
 
 export const SESSION_COOKIE = "outpost_session";
 
@@ -16,10 +21,24 @@ export type Session = { token: string; userId: number; user: string; role: Role;
 const WINDOW_MS = 15 * 60_000;
 const MAX_FAILS_PER_IP = 5;
 const MAX_FAILS_GLOBAL = 20;
+const SETUP_MS = 10 * 60_000;
+
+export type LoginResult = { session: Session } | { codeRequired: true } | { error: string; status: number };
+/** How a second factor was given, for the audit log. */
+export type FactorUsed = "app" | "recovery";
+export type ConfirmResult = { ok: true; factor?: FactorUsed } | { ok: false; reason: "password" | "code" | "limited" };
+
+export const CONFIRM_ERRORS = {
+  password: "Your password was not right. Nothing was changed.",
+  code: "Your authenticator code was not right, or was already used. Nothing was changed.",
+  limited: "Too many attempts. Try again later. Nothing was changed.",
+} as const;
 
 export class AuthService {
   private readonly sessions = new Map<string, Session>();
   private readonly failures = new Map<string, number[]>();
+  /** 2FA setups started but not yet proven with a code, by user id. Never stored. */
+  private readonly setups = new Map<number, { secret: string; expiresAt: number }>();
   /** Compared against when the user does not exist, so timing does not reveal it. */
   private dummyHash?: Promise<string>;
 
@@ -29,8 +48,11 @@ export class AuthService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** Returns a session, or a reason. Same answer for a wrong user, a wrong password and a disabled user. */
-  async login(username: string, password: string, ip: string): Promise<{ session: Session } | { error: string; status: number }> {
+  /**
+   * Returns a session, a request for the code (password right, 2FA on, no code given), or a reason.
+   * Same answer for a wrong user, a wrong password and a disabled user.
+   */
+  async login(username: string, password: string, ip: string, code?: string): Promise<LoginResult & { factor?: FactorUsed }> {
     if (this.isLimited(ip)) return { error: "Too many attempts. Try again later.", status: 429 };
 
     const found = this.users.credentials(username);
@@ -41,6 +63,15 @@ export class AuthService {
       this.recordFailure(ip);
       return { error: "Wrong username or password.", status: 401 };
     }
+    let factor: FactorUsed | undefined;
+    if (found.user.twoFactor) {
+      if (!code?.trim()) return { codeRequired: true };
+      factor = this.checkSecondFactor(found.user.id, code) ?? undefined;
+      if (!factor) {
+        this.recordFailure(ip);
+        return { error: "That code is not right, or was already used.", status: 401 };
+      }
+    }
     this.failures.delete(ip);
     const session: Session = {
       token: randomBytes(32).toString("base64url"),
@@ -50,7 +81,7 @@ export class AuthService {
       expiresAt: this.now() + this.opts.sessionHours * 3_600_000,
     };
     this.sessions.set(session.token, session);
-    return { session };
+    return { session, factor };
   }
 
   validate(token: string | undefined): Session | null {
@@ -68,15 +99,84 @@ export class AuthService {
   }
 
   /**
-   * Re-check the signed-in user's password before an admin change.
+   * Re-check the signed-in user before an admin change or a 2FA change:
+   * the password, and the code too if they have 2FA on.
    * Failures count towards the same limit as logins.
    */
-  async confirmPassword(session: Session, password: string | undefined, ip: string): Promise<boolean> {
-    if (this.isLimited(ip)) return false;
+  async confirm(session: Session, password: string | undefined, code: string | undefined, ip: string): Promise<ConfirmResult> {
+    if (this.isLimited(ip)) return { ok: false, reason: "limited" };
     const hash = this.users.hashOf(session.userId);
-    const ok = !!password && !!hash && (await verifyPassword(password, hash));
-    if (!ok) this.recordFailure(ip);
-    return ok;
+    if (!password || !hash || !(await verifyPassword(password, hash))) {
+      this.recordFailure(ip);
+      return { ok: false, reason: "password" };
+    }
+    if (!this.users.byId(session.userId)?.twoFactor) return { ok: true };
+    const factor = code?.trim() ? this.checkSecondFactor(session.userId, code) : null;
+    if (!factor) {
+      this.recordFailure(ip);
+      return { ok: false, reason: "code" };
+    }
+    return { ok: true, factor };
+  }
+
+  /** An app code or an unused recovery code. Each works once. */
+  private checkSecondFactor(userId: number, code: string): FactorUsed | null {
+    const state = this.users.twoFactorOf(userId);
+    if (!state) return null;
+    const step = verifyCode(state.secret, code, this.now(), state.lastStep);
+    if (step !== null) {
+      this.users.markStepUsed(userId, step);
+      return "app";
+    }
+    if (looksLikeRecoveryCode(code) && this.users.useRecoveryCode(userId, hashRecoveryCode(code))) return "recovery";
+    return null;
+  }
+
+  // ---------- turning 2FA on and off ----------
+
+  /** Start setting up 2FA: a new secret, kept in memory until a code proves the app has it. */
+  startTwoFactor(session: Session): { secret: string; uri: string } {
+    const secret = newSecret();
+    this.setups.set(session.userId, { secret, expiresAt: this.now() + SETUP_MS });
+    return { secret, uri: otpauthUri(secret, session.user) };
+  }
+
+  /** Finish setting up: the first code from the app. Returns the recovery codes (shown once), or null. */
+  finishTwoFactor(session: Session, code: string, ip: string): string[] | null {
+    const setup = this.setups.get(session.userId);
+    if (!setup || setup.expiresAt <= this.now() || this.isLimited(ip)) return null;
+    const step = verifyCode(setup.secret, code, this.now(), null);
+    if (step === null) {
+      this.recordFailure(ip);
+      return null;
+    }
+    this.setups.delete(session.userId);
+    const codes = newRecoveryCodes();
+    this.users.setTwoFactor(session.userId, { secret: setup.secret, lastStep: step, recoveryHashes: codes.map(hashRecoveryCode) });
+    return codes;
+  }
+
+  /** New recovery codes; the old ones stop working. */
+  renewRecoveryCodes(userId: number): string[] | null {
+    const state = this.users.twoFactorOf(userId);
+    if (!state) return null;
+    const codes = newRecoveryCodes();
+    this.users.setTwoFactor(userId, { secret: state.secret, lastStep: state.lastStep ?? 0, recoveryHashes: codes.map(hashRecoveryCode) });
+    return codes;
+  }
+
+  hasTwoFactor(userId: number): boolean {
+    return this.users.twoFactorOf(userId) !== null;
+  }
+
+  /** Recovery codes left. */
+  recoveryCodesLeft(userId: number): number {
+    return this.users.twoFactorOf(userId)?.recoveryHashes.length ?? 0;
+  }
+
+  disableTwoFactor(userId: number) {
+    this.setups.delete(userId);
+    this.users.setTwoFactor(userId, null);
   }
 
   logout(token: string | undefined) {

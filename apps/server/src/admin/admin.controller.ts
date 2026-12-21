@@ -4,8 +4,9 @@
  * config: workspaces only inside the workspace roots, file types only from the
  * server's list. Nothing here can add programs or widen a limit.
  *
- * Every change needs the admin's password again (confirmPassword) and is
- * audited with the values before and after.
+ * Every change needs the admin's password again (confirmPassword), and their
+ * authenticator code too if they have 2FA on (confirmCode), and is audited
+ * with the values before and after.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -17,7 +18,7 @@ import { z } from "zod";
 import { GatewayStatusService } from "../agent/gateway-status.service.js";
 import { ConversationsService } from "../agent/conversations.service.js";
 import { AuditService } from "../audit/audit.service.js";
-import { AuthService, type Session } from "../auth/auth.service.js";
+import { AuthService, CONFIRM_ERRORS, type Session } from "../auth/auth.service.js";
 import { requireAdmin } from "../auth/guards.js";
 import { hashPassword } from "../auth/password.js";
 import { Store } from "../db/store.js";
@@ -26,7 +27,7 @@ import type { Workspace } from "../db/workspaces.js";
 import { WorkspaceError, WorkspacesService } from "../workspaces/workspaces.service.js";
 import { WsServer } from "../ws/ws.server.js";
 
-const Confirm = { confirmPassword: z.string().min(1).max(200) };
+const Confirm = { confirmPassword: z.string().min(1).max(200), confirmCode: z.string().max(40).optional() };
 const Role = z.enum(["admin", "user"]);
 const NewPassword = z.string().min(12, "Passwords need at least 12 characters.").max(200);
 
@@ -41,6 +42,8 @@ const UpdateUser = z.object({
   role: Role.optional(),
   disabled: z.boolean().optional(),
   password: NewPassword.optional(),
+  /** Turn off the user's 2FA (lost phone and recovery codes). They can set it up again. */
+  resetTwoFactor: z.literal(true).optional(),
 });
 const UpdateSettings = z.object({
   ...Confirm,
@@ -78,7 +81,7 @@ const workspaceAudit = (w: Workspace) => ({
   archived: w.archived,
 });
 
-const publicUser = (u: User) => ({ id: u.id, username: u.username, role: u.role, disabled: u.disabled, createdAt: u.createdAt });
+const publicUser = (u: User) => ({ id: u.id, username: u.username, role: u.role, disabled: u.disabled, twoFactor: u.twoFactor, createdAt: u.createdAt });
 
 @Controller("api/admin")
 export class AdminController {
@@ -93,14 +96,16 @@ export class AdminController {
   ) {}
 
   /** Admin role, a valid body, and the admin's password typed again. */
-  private async authorize<T extends { confirmPassword: string }>(req: FastifyRequest, schema: z.ZodType<T>, body: unknown) {
+  private async authorize<T extends { confirmPassword: string; confirmCode?: string }>(req: FastifyRequest, schema: z.ZodType<T>, body: unknown) {
     const session = requireAdmin(this.auth, req);
     const parsed = schema.safeParse(body);
     if (!parsed.success) throw new HttpException(parsed.error.issues[0]?.message ?? "Invalid request.", 400);
-    if (!(await this.auth.confirmPassword(session, parsed.data.confirmPassword, req.ip))) {
-      this.audit.record("admin_confirm_failed", { user: session.user, ip: req.ip, path: req.url });
-      throw new HttpException("Your password was not right. Nothing was changed.", 403);
+    const check = await this.auth.confirm(session, parsed.data.confirmPassword, parsed.data.confirmCode, req.ip);
+    if (!check.ok) {
+      this.audit.record("admin_confirm_failed", { user: session.user, ip: req.ip, path: req.url, reason: check.reason });
+      throw new HttpException(CONFIRM_ERRORS[check.reason], check.reason === "limited" ? 429 : 403);
     }
+    if (check.factor === "recovery") this.audit.record("recovery_code_used", { user: session.user, ip: req.ip });
     return { session, data: parsed.data };
   }
 
@@ -132,6 +137,7 @@ export class AdminController {
       throw new HttpException("This is the last active admin. Make another user admin first.", 409);
     }
 
+    if (data.resetTwoFactor && before.twoFactor) this.auth.disableTwoFactor(id);
     const after = this.store.users.update(id, {
       role: data.role,
       disabled: data.disabled,
@@ -140,13 +146,13 @@ export class AdminController {
     this.audit.record("admin_user_updated", {
       user: session.user,
       target: before.username,
-      before: { role: before.role, disabled: before.disabled },
-      after: { role: after.role, disabled: after.disabled },
+      before: { role: before.role, disabled: before.disabled, twoFactor: before.twoFactor },
+      after: { role: after.role, disabled: after.disabled, twoFactor: after.twoFactor },
       passwordChanged: !!data.password,
     });
 
-    // Disabled or new password: end their sessions (keep the admin's own current one).
-    if (data.disabled === true || data.password) this.endSessions(after.id, session);
+    // Disabled, new password or 2FA reset: end their sessions (keep the admin's own current one).
+    if (data.disabled === true || data.password || data.resetTwoFactor) this.endSessions(after.id, session);
     if (data.disabled === true) this.conversations.stopAllOf(after.id);
     return publicUser(after);
   }

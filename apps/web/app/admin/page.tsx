@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { ConfirmDialog, type Confirmation } from "../ConfirmDialog";
 import { api } from "../useOutpost";
 
-type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; createdAt: string };
+type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; twoFactor: boolean; createdAt: string };
 type Settings = {
   models: { known: string[]; keyAllows: string[] | null; allowed: string[]; default: string };
   retentionDays: number;
@@ -28,14 +29,14 @@ type Workspaces = {
   items: AdminWorkspace[];
   suggestions: string[];
 };
-type Pending = { label: string; run: (confirmPassword: string) => Promise<unknown> };
+type Pending = { label: string; run: (c: Confirmation) => Promise<unknown> };
 
 /**
  * Admin area: users and roles, models, retention. The server checks the role
  * and the password on every change; this page only shows what it allows.
  */
 export default function AdminPage() {
-  const [me, setMe] = useState<{ user: string; role: string } | null>(null);
+  const [me, setMe] = useState<{ user: string; role: string; twoFactor: boolean } | null>(null);
   const [users, setUsers] = useState<User[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspaces | null>(null);
@@ -57,7 +58,7 @@ export default function AdminPage() {
     fetch("/api/me", { credentials: "same-origin" })
       .then(async (r) => {
         if (r.status === 401) return window.location.replace("/login/");
-        const m = (await r.json()) as { user: string; role: string };
+        const m = (await r.json()) as { user: string; role: string; twoFactor: boolean };
         setMe(m);
         if (m.role === "admin") await load();
       })
@@ -107,10 +108,11 @@ export default function AdminPage() {
       {pending && (
         <ConfirmDialog
           label={pending.label}
+          withCode={me.twoFactor}
           onCancel={() => setPending(null)}
-          onConfirm={async (password) => {
+          onConfirm={async (c) => {
             try {
-              await pending.run(password);
+              await pending.run(c);
               setPending(null);
               setMessage({ ok: true, text: `${pending.label}: saved.` });
               await load();
@@ -133,13 +135,13 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
     const username = String(f.get("username") ?? "").trim();
     const password = String(f.get("password") ?? "");
     const role = String(f.get("role") ?? "user");
-    confirm(`Add user ${username}`, async (confirmPassword) => {
-      await api("POST", "/api/admin/users", { username, password, role, confirmPassword });
+    confirm(`Add user ${username}`, async (c) => {
+      await api("POST", "/api/admin/users", { username, password, role, ...c });
       form.reset();
     });
   };
-  const update = (u: User, label: string, changes: Partial<Pick<User, "role" | "disabled">> & { password?: string }) =>
-    confirm(`${label} (${u.username})`, (confirmPassword) => api("PATCH", `/api/admin/users/${u.id}`, { ...changes, confirmPassword }));
+  const update = (u: User, label: string, changes: Partial<Pick<User, "role" | "disabled">> & { password?: string; resetTwoFactor?: true }) =>
+    confirm(`${label} (${u.username})`, (c) => api("PATCH", `/api/admin/users/${u.id}`, { ...changes, ...c }));
 
   return (
     <section className="card">
@@ -150,6 +152,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
             <th>User</th>
             <th>Role</th>
             <th>Status</th>
+            <th>Two-factor</th>
             <th />
           </tr>
         </thead>
@@ -167,6 +170,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
                 </select>
               </td>
               <td>{u.disabled ? "Disabled" : "Active"}</td>
+              <td className="small">{u.twoFactor ? "On" : <span className="muted">Off</span>}</td>
               <td className="row-actions">
                 <button onClick={() => update(u, u.disabled ? "Enable" : "Disable", { disabled: !u.disabled })}>
                   {u.disabled ? "Enable" : "Disable"}
@@ -179,6 +183,11 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
                 >
                   Reset password
                 </button>
+                {u.twoFactor && u.username !== me && (
+                  <button onClick={() => update(u, "Turn off two-factor sign-in", { resetTwoFactor: true })} title="For a lost phone: they sign in with the password and can set it up again.">
+                    Reset 2FA
+                  </button>
+                )}
               </td>
             </tr>
           ))}
@@ -217,7 +226,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
     return list.length ? list : null;
   };
   const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "archived">>) =>
-    confirm(`${label} (${w.name})`, (confirmPassword) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, confirmPassword }));
+    confirm(`${label} (${w.name})`, (c) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, ...c }));
 
   const add = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -230,8 +239,8 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       mode: String(f.get("mode") ?? "write"),
       writeExtensions: parseTypes(String(f.get("types") ?? "")),
     };
-    confirm(`Add workspace ${name}`, async (confirmPassword) => {
-      await api("POST", "/api/admin/workspaces", { ...body, confirmPassword });
+    confirm(`Add workspace ${name}`, async (c) => {
+      await api("POST", "/api/admin/workspaces", { ...body, ...c });
       form.reset();
     });
   };
@@ -397,8 +406,8 @@ function SettingsForm({ settings, confirm }: { settings: Settings; confirm: (l: 
   const toggle = (m: string) => setAllowed((a) => (a.includes(m) ? a.filter((x) => x !== m) : [...a, m]));
   const save = (e: FormEvent) => {
     e.preventDefault();
-    confirm("Save settings", (confirmPassword) =>
-      api("PUT", "/api/admin/settings", { allowedModels: allowed, defaultModel: def, retentionDays: days, confirmPassword }),
+    confirm("Save settings", (c) =>
+      api("PUT", "/api/admin/settings", { allowedModels: allowed, defaultModel: def, retentionDays: days, ...c }),
     );
   };
 
@@ -443,55 +452,5 @@ function SettingsForm({ settings, confirm }: { settings: Settings; confirm: (l: 
         </button>
       </form>
     </section>
-  );
-}
-
-function ConfirmDialog({
-  label,
-  onCancel,
-  onConfirm,
-}: {
-  label: string;
-  onCancel: () => void;
-  onConfirm: (password: string) => Promise<string | null>;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
-
-  const submit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const password = String(new FormData(e.currentTarget).get("password") ?? "");
-    setBusy(true);
-    setError(await onConfirm(password));
-    setBusy(false);
-  };
-
-  return (
-    <dialog ref={ref} className="confirm" onCancel={onCancel}>
-      <form onSubmit={submit}>
-        <h3>{label}</h3>
-        <label>
-          Your password, to confirm
-          <input name="password" type="password" autoComplete="current-password" required autoFocus />
-        </label>
-        {error && (
-          <div className="error" role="alert">
-            {error}
-          </div>
-        )}
-        <div className="actions">
-          <button type="button" onClick={onCancel}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={busy}>
-            {busy ? "Saving…" : "Confirm"}
-          </button>
-        </div>
-      </form>
-    </dialog>
   );
 }

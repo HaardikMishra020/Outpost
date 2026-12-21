@@ -84,6 +84,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE workspaces ADD COLUMN mcp_servers TEXT NOT NULL DEFAULT '[]';
   `,
+  // 6: optional two-factor sign-in (authenticator app), with one-time recovery codes (hashes only)
+  `
+  ALTER TABLE users ADD COLUMN totp_secret TEXT;
+  ALTER TABLE users ADD COLUMN totp_last_step INTEGER;
+  ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export class Database {

@@ -180,7 +180,11 @@ export default function Home() {
               Admin
             </a>
           )}
-          {o.hello && <span className="meta">{o.hello.user}</span>}
+          {o.hello && (
+            <a className="meta" href="/account/" title="Your account and two-factor sign-in">
+              {o.hello.user}
+            </a>
+          )}
           <button onClick={logout}>Log out</button>
         </header>
 
