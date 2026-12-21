@@ -183,9 +183,9 @@ export default function ToolsPage() {
               {tools.map((t) => {
                 const here = ws ? t.offeredIn.includes(ws.id) : true;
                 return (
-                  <article key={t.name} className={`tool-card ${t.kind} ${here ? "" : "off"}`}>
+                  <article key={t.name} className={`tool-card kind-${t.kind} ${here ? "" : "off"}`}>
                     <div className="tool-top">
-                      <span className={`kind-icon ${t.kind}`} aria-hidden="true">
+                      <span className={`kind-icon kind-${t.kind}`} aria-hidden="true">
                         {KIND[t.kind].icon}
                       </span>
                       <div className="tool-name">

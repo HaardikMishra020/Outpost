@@ -407,9 +407,9 @@ select option { background: var(--panel); }
 .tool-card.off { opacity: 0.55; }
 .tool-top { display: flex; gap: 12px; align-items: center; }
 .kind-icon { flex: none; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; }
-.kind-icon.read { background: rgb(161 161 174 / 0.12); color: var(--ink-2); }
-.kind-icon.change { background: rgb(139 92 246 / 0.18); color: var(--accent-3); }
-.kind-icon.delete { background: rgb(248 113 113 / 0.14); color: var(--bad); }
+.kind-icon.kind-read { background: rgb(161 161 174 / 0.12); color: var(--ink-2); }
+.kind-icon.kind-change { background: rgb(139 92 246 / 0.18); color: var(--accent-3); }
+.kind-icon.kind-delete { background: rgb(248 113 113 / 0.14); color: var(--bad); }
 .tool-name { min-width: 0; }
 .tool-name h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .tool-name code { font-size: 12px; color: var(--dim); }
