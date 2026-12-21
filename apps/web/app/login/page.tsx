@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState, type FormEvent } from "react";
+import { Beacon } from "../icons";
 
 export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
@@ -48,20 +49,26 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="login">
+    <main className="login glow">
       <form onSubmit={submit} key={needCode ? "code" : "password"}>
-        <h1>Outpost</h1>
+        <div className="login-head">
+          <span className="logo big" style={{ width: 60, height: 60, borderRadius: 18 }}>
+            <Beacon size={30} />
+          </span>
+          <h1>Sign in to Outpost</h1>
+          <p>{needCode ? "One more step: your two-factor code." : "Give plain-language instructions to the server."}</p>
+        </div>
         {needCode ? (
           <>
+            <div className="step">STEP 2 · CODE</div>
             <p>Enter the 6-digit code from your authenticator app, or one of your recovery codes.</p>
             <label>
               Code
-              <input name="code" inputMode="text" autoComplete="one-time-code" required autoFocus maxLength={40} />
+              <input className="code" name="code" inputMode="text" autoComplete="one-time-code" required autoFocus maxLength={40} />
             </label>
           </>
         ) : (
           <>
-            <p>Sign in to give instructions to the server.</p>
             <label>
               Username
               <input name="username" autoComplete="username" required autoFocus />
@@ -74,7 +81,7 @@ export default function LoginPage() {
         )}
         {error && <div className="error" role="alert">{error}</div>}
         <button className="primary" type="submit" disabled={pending}>
-          {pending ? "Signing in…" : needCode ? "Continue" : "Sign in"}
+          {pending ? "Signing in…" : needCode ? "Verify and continue" : "Sign in"}
         </button>
         {needCode && (
           <button type="button" className="link" onClick={back}>

@@ -3,13 +3,15 @@
 import type { ChangedFile, Step } from "@outpost/shared";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { FilesPanel } from "./FilesPanel";
+import { Beacon, FileIcon, FolderIcon, MenuIcon, SearchIcon, SendIcon, UndoIcon, WandIcon } from "./icons";
+import { Nav } from "./Nav";
 import { api, formatTokens, useOutpost, type Approval } from "./useOutpost";
 
 const EXAMPLES = [
-  "What is in the folder?",
-  "Create notes/todo.md with a short checklist for this week",
-  "Find all .md files",
-  "Rename notes/todo.md to notes/week-1.md",
+  { text: "What is in the folder?", icon: <FolderIcon size={22} /> },
+  { text: "Create notes/todo.md with a short checklist for this week", icon: <FileIcon size={22} /> },
+  { text: "Find all .md files", icon: <SearchIcon size={22} /> },
+  { text: "Rename notes/todo.md to notes/week-1.md", icon: <FileIcon size={22} /> },
 ];
 
 const STEP_ICON: Record<Step["kind"], string> = {
@@ -32,6 +34,11 @@ export default function Home() {
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
+  // Files link from the other pages: /?files opens the panel.
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has("files")) setFilesOpen(true);
+  }, []);
+
   // Braces matter: scrollIntoView can return a Promise, which React would take as a cleanup function.
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -47,10 +54,6 @@ export default function Home() {
       e.preventDefault();
       submit();
     }
-  };
-  const logout = async () => {
-    await fetch("/api/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
-    window.location.replace("/login/");
   };
   const [notice, setNotice] = useState<string | null>(null);
   const act = async (fn: () => Promise<unknown>) => {
@@ -83,58 +86,75 @@ export default function Home() {
 
   const gatewayState = !o.gateway ? "wait" : o.gateway.usable ? "ok" : "bad";
 
+  const files = filesOpen && !!o.workspace;
+  const toggleFiles = () => {
+    setFilesOpen((v) => !v);
+    setMenuOpen(false);
+  };
+
   return (
-    <div className={`shell ${menuOpen ? "menu-open" : ""} ${filesOpen && o.workspace ? "files-open" : ""}`}>
-      <aside className="sidebar" aria-label="Conversations">
-        <button className="primary new" onClick={startNew} disabled={o.connection !== "open"}>
-          + New conversation
-        </button>
-        <nav className="conversations">
-          {o.list.length === 0 && <p className="muted small">Saved conversations appear here.</p>}
-          {o.list.map((c) => (
-            <button
-              key={c.id}
-              className={`conv ${c.id === o.currentId ? "active" : ""}`}
-              onClick={() => openConversation(c.id)}
-              aria-current={c.id === o.currentId ? "true" : undefined}
-            >
-              <span className="title">
-                {c.busy && <span className="pulse" title="Working" />}
-                {c.title}
-              </span>
-              <span className="sub">
-                {timeAgo(c.updatedAt)} ·{" "}
-                {o.workspaces.length > 1 && `${o.workspaces.find((w) => w.id === c.workspaceId)?.name ?? "?"} · `}
-                {c.model} · {formatTokens(c.tokens.input + c.tokens.output)} tokens
-              </span>
-            </button>
+    <div className={`shell ${menuOpen ? "menu-open" : ""} ${files ? "files-open" : ""}`}>
+      <Nav
+        active={files ? "files" : "chat"}
+        user={o.hello?.user}
+        role={o.hello?.role}
+        onNew={startNew}
+        newDisabled={o.connection !== "open"}
+        onFiles={o.workspace ? toggleFiles : undefined}
+        onClose={() => setMenuOpen(false)}
+      >
+        <nav className="conversations" aria-label="Conversations">
+          {o.list.length === 0 && <p className="muted small keep">Saved conversations appear here.</p>}
+          {groupByDay(o.list).map(([day, convs]) => (
+            <div key={day} style={{ display: "contents" }}>
+              <div className="conv-group">{day}</div>
+              {convs.map((c) => (
+                <button
+                  key={c.id}
+                  className={`conv ${c.id === o.currentId ? "active" : ""}`}
+                  onClick={() => openConversation(c.id)}
+                  aria-current={c.id === o.currentId ? "true" : undefined}
+                >
+                  <span className="title">
+                    {c.busy && <span className="pulse" title="Working" />}
+                    {c.title}
+                  </span>
+                  <span className="sub">
+                    {timeAgo(c.updatedAt)} ·{" "}
+                    {o.workspaces.length > 1 && `${o.workspaces.find((w) => w.id === c.workspaceId)?.name ?? "?"} · `}
+                    {c.model} · {formatTokens(c.tokens.input + c.tokens.output)} tokens
+                  </span>
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
         {o.hello && (
-          <p className="muted small keep">
+          <p className="small keep">
             Kept on this server until deleted, or after {o.hello.role === "admin" ? "the" : "the admin's"} retention period of no use.
           </p>
         )}
-      </aside>
+      </Nav>
 
-      <div className="app">
+      <div className="app glow">
         <header className="top">
-          <button className="menu" onClick={() => setMenuOpen((v) => !v)} aria-label="Show conversations">
-            ☰
+          <button className="icon-button menu" onClick={() => setMenuOpen((v) => !v)} aria-label="Show menu">
+            <MenuIcon />
           </button>
-          <span className="brand">Outpost</span>
-          <span className="meta">
-            {o.hello && (
+          {o.hello && (
+            <>
+              <span className="label">Workspace</span>
               <label
-                className="model"
+                className="chip-select"
                 title={
                   o.current
                     ? "This conversation's workspace. Picking another starts a new conversation."
                     : "The folder the new conversation works in"
                 }
               >
-                Workspace
+                <FolderIcon size={16} />
                 <select
+                  aria-label="Workspace"
                   value={o.workspace?.id ?? ""}
                   onChange={(e) => o.setWorkspace(Number(e.target.value))}
                   disabled={o.connection !== "open" || o.busy}
@@ -151,51 +171,34 @@ export default function Home() {
                     ))}
                 </select>
               </label>
-            )}
-            {o.workspace && (
-              <button className={filesOpen ? "on" : ""} onClick={() => setFilesOpen((v) => !v)} aria-pressed={filesOpen}>
-                Files
-              </button>
-            )}
-            {o.models && o.model && (
-              <label className="model" title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}>
-                Model
-                <select value={o.model} onChange={(e) => o.setModel(e.target.value)} disabled={o.connection !== "open"}>
-                  {[...new Set([...o.models.allowed, o.model])].map((m) => (
-                    <option key={m} value={m} disabled={!o.models!.allowed.includes(m)}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <span title={o.gateway?.reason ?? undefined}>
-              <span className={`dot ${gatewayState}`} />
-              AI {gatewayState === "ok" ? "ready" : gatewayState === "bad" ? "unavailable" : "checking"}
+            </>
+          )}
+          {o.workspace && (
+            <span className={`badge ${o.workspace.mode === "read" ? "read" : "ok"}`}>
+              {o.workspace.mode === "read" ? "Read only" : "Can change files"}
             </span>
-          </span>
+          )}
           <span className="spacer" />
-          {o.hello?.role === "admin" && (
-            <a className="button" href="/admin/">
-              Admin
-            </a>
+          <span className="status" title={o.gateway?.reason ?? undefined}>
+            <span className={`dot ${gatewayState}`} />
+            AI {gatewayState === "ok" ? "ready" : gatewayState === "bad" ? "unavailable" : "checking"}
+          </span>
+          {o.workspace && (
+            <button className={files ? "on" : ""} onClick={toggleFiles} aria-pressed={files}>
+              <FileIcon size={16} /> {files ? "Hide files" : "Browse files"}
+            </button>
           )}
-          {o.hello && (
-            <a className="meta" href="/account/" title="Your account and two-factor sign-in">
-              {o.hello.user}
-            </a>
-          )}
-          <button onClick={logout}>Log out</button>
         </header>
 
         {o.current && (
           <div className="conv-bar">
             <h1 title={o.current.title}>{o.current.title}</h1>
             <span
-              className="muted small"
+              className="tokens"
               title={`${o.current.tokens.input} in (${o.current.tokens.cached} of them cached), ${o.current.tokens.output} out`}
             >
               {formatTokens(o.current.tokens.input + o.current.tokens.output)} tokens
+              {o.current.tokens.cached > 0 && <span> · {formatTokens(o.current.tokens.cached)} cached</span>}
             </span>
             <button onClick={rename}>Rename</button>
             <a className="button" href={`/api/conversations/${o.current.id}/export`} download>
@@ -244,73 +247,92 @@ export default function Home() {
         </div>
 
         <main className="timeline" aria-live="polite">
-          {o.items.length === 0 && !o.currentId && (
-            <div className="empty">
-              <h2>What should change on the server?</h2>
-              Outpost works only inside {o.workspace ? <strong>{o.workspace.name}</strong> : "its workspace"}
-              {o.workspace?.mode === "read" ? ", which is read only." : " and asks before changing anything."}
-              <div className="examples">
-                {EXAMPLES.map((ex) => (
-                  <button
-                    key={ex}
-                    onClick={() => {
-                      setText(ex);
-                      inputRef.current?.focus();
-                    }}
-                  >
-                    {ex}
-                  </button>
-                ))}
+          <div className="timeline-inner">
+            {o.items.length === 0 && !o.currentId && (
+              <div className="empty">
+                <span className="logo big" style={{ width: 72, height: 72, borderRadius: 22 }}>
+                  <Beacon size={36} />
+                </span>
+                <p className="ready">
+                  {o.workspace ? (
+                    <>
+                      Outpost works only inside <strong>{o.workspace.name}</strong>
+                      {o.workspace.mode === "read" ? ", which is read only." : " and asks before changing anything."}
+                    </>
+                  ) : (
+                    "Outpost works only inside its workspace."
+                  )}
+                </p>
+                <h2>What should change on the server?</h2>
+                <div className="examples">
+                  {EXAMPLES.map((ex) => (
+                    <button
+                      key={ex.text}
+                      onClick={() => {
+                        setText(ex.text);
+                        inputRef.current?.focus();
+                      }}
+                    >
+                      {ex.text}
+                      {ex.icon}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
-          {o.items.map((it) => {
-            switch (it.type) {
-              case "user":
-                return (
-                  <div key={it.key} className="msg user">
-                    {it.text}
-                  </div>
-                );
-              case "change":
-                return (
-                  <ChangeCard
-                    key={it.key}
-                    files={it.change.files}
-                    dirs={it.change.createdDirs}
-                    deletedDirs={it.change.deletedDirs ?? []}
-                    undone={it.undone}
-                    disabled={o.busy || o.connection !== "open"}
-                    onUndo={() => {
-                      if (window.confirm("Undo this change? These files go back to how they were just before it.")) o.undo(it.change.id);
-                    }}
-                  />
-                );
-              case "reply":
-                return (
-                  <div key={it.key} className={`msg reply ${it.status}`}>
-                    <span className="who">
-                      Outpost{it.status === "stopped" ? " · stopped" : ""}
-                      {it.usage && it.usage.input + it.usage.output > 0 && (
-                        <span className="usage"> · {formatTokens(it.usage.input + it.usage.output)} tokens</span>
-                      )}
-                    </span>
-                    {it.text.replace(/\\n/g, "\n")}
-                  </div>
-                );
-              case "step":
-                return <StepLine key={it.key} step={it.step} />;
-              case "approval":
-                return <ApprovalCard key={it.key} a={it.approval} answer={o.answer} />;
-              case "notice":
-                return (
-                  <div key={it.key} className="banner warn">
-                    {it.text}
-                  </div>
-                );
-            }
-          })}
-          <div ref={endRef} />
+            )}
+            {o.items.map((it) => {
+              switch (it.type) {
+                case "user":
+                  return (
+                    <div key={it.key} className="msg user">
+                      {it.text}
+                    </div>
+                  );
+                case "change":
+                  return (
+                    <ChangeCard
+                      key={it.key}
+                      files={it.change.files}
+                      dirs={it.change.createdDirs}
+                      deletedDirs={it.change.deletedDirs ?? []}
+                      undone={it.undone}
+                      disabled={o.busy || o.connection !== "open"}
+                      onUndo={() => {
+                        if (window.confirm("Undo this change? These files go back to how they were just before it.")) o.undo(it.change.id);
+                      }}
+                    />
+                  );
+                case "reply":
+                  return (
+                    <div key={it.key} className={`msg reply ${it.status}`}>
+                      <span className="logo" style={{ width: 30, height: 30, borderRadius: 9 }}>
+                        <Beacon size={16} />
+                      </span>
+                      <div>
+                        <div className="text">{it.text.replace(/\\n/g, "\n")}</div>
+                        <span className="who">
+                          Outpost{it.status === "stopped" ? " · stopped" : ""}
+                          {it.usage && it.usage.input + it.usage.output > 0 && (
+                            <span className="usage"> · {formatTokens(it.usage.input + it.usage.output)} tokens</span>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                case "step":
+                  return <StepLine key={it.key} step={it.step} />;
+                case "approval":
+                  return <ApprovalCard key={it.key} a={it.approval} answer={o.answer} />;
+                case "notice":
+                  return (
+                    <div key={it.key} className="banner warn" style={{ margin: 0 }}>
+                      {it.text}
+                    </div>
+                  );
+              }
+            })}
+            <div ref={endRef} />
+          </div>
         </main>
 
         <footer className="composer">
@@ -322,28 +344,63 @@ export default function Home() {
               </button>
             </div>
           )}
-          <div className="box">
-            <textarea
-              ref={inputRef}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={onKey}
-              placeholder={o.currentId ? "Next instruction…" : "e.g. Create notes/todo.md with a short checklist"}
-              rows={1}
-              maxLength={4000}
-              aria-label="Instruction"
-              disabled={o.connection !== "open"}
-            />
-            <button className="primary" onClick={submit} disabled={!canSend}>
-              Send
-            </button>
+          <div className="composer-box">
+            <div className="row">
+              <WandIcon />
+              <textarea
+                ref={inputRef}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={onKey}
+                placeholder={o.currentId ? "Next instruction…" : "Describe a change, e.g. create notes/todo.md with a short checklist"}
+                rows={2}
+                maxLength={4000}
+                aria-label="Instruction"
+                disabled={o.connection !== "open"}
+              />
+            </div>
+            <div className="bar">
+              <span className="hint">Enter to send, Shift+Enter for a new line. What you send is kept on the AI gateway for 30 days.</span>
+              <div className="controls">
+                {o.models && o.model && (
+                  <label
+                    className="model-pick"
+                    title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}
+                  >
+                    <span className="swatch" aria-hidden="true" />
+                    <select aria-label="Model" value={o.model} onChange={(e) => o.setModel(e.target.value)} disabled={o.connection !== "open"}>
+                      {[...new Set([...o.models.allowed, o.model])].map((m) => (
+                        <option key={m} value={m} disabled={!o.models!.allowed.includes(m)}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <button className="send" onClick={submit} disabled={!canSend} aria-label="Send instruction" title="Send">
+                  <SendIcon />
+                </button>
+              </div>
+            </div>
           </div>
-          <span className="hint">Enter to send, Shift+Enter for a new line. Everything you send is stored on the AI gateway for 30 days.</span>
         </footer>
       </div>
-      {filesOpen && o.workspace && <FilesPanel workspace={o.workspace} onClose={() => setFilesOpen(false)} refreshKey={replies} />}
+      {files && o.workspace && <FilesPanel workspace={o.workspace} onClose={() => setFilesOpen(false)} refreshKey={replies} />}
     </div>
   );
+}
+
+/** Today, Yesterday, then by date, keeping the list's order (newest first). */
+function groupByDay<T extends { updatedAt: string }>(list: T[]): [string, T[]][] {
+  const groups = new Map<string, T[]>();
+  const today = new Date().toDateString();
+  const yesterday = new Date(Date.now() - 86_400_000).toDateString();
+  for (const c of list) {
+    const d = new Date(c.updatedAt);
+    const key = d.toDateString() === today ? "Today" : d.toDateString() === yesterday ? "Yesterday" : "Earlier";
+    groups.set(key, [...(groups.get(key) ?? []), c]);
+  }
+  return [...groups];
 }
 
 function timeAgo(iso: string) {
@@ -387,41 +444,47 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
   }, [a.expiresAt, a.outcome]);
 
   const open = !a.outcome && left > 0;
-  return (
-    <section
-      className={`approval ${open ? "" : "closed"} ${a.tool === "delete_path" ? "delete" : ""}`}
-      aria-label="Approval needed"
-    >
+  const title = (
+    <>
       <h3>{a.preview?.action ?? a.tool}</h3>
-      {a.preview ? (
-        <div className="target">{a.preview.target}</div>
-      ) : (
-        <pre className="target">{JSON.stringify(a.args, null, 2)}</pre>
-      )}
+      {a.preview ? <p className="target">{a.preview.target}</p> : <pre className="target">{JSON.stringify(a.args, null, 2)}</pre>}
+    </>
+  );
+  if (!open) {
+    return (
+      <section className={`approval closed ${a.tool === "delete_path" ? "delete" : ""}`} aria-label="Approval">
+        <div className="head">
+          <div>{title}</div>
+          <span className={`badge ${a.outcome === "approved" ? "ok" : a.outcome === "rejected" ? "bad" : "read"}`}>
+            {a.outcome === "approved" ? "Approved" : a.outcome === "rejected" ? "Rejected" : a.outcome === "stopped" ? "Stopped" : "Expired"}
+          </span>
+        </div>
+        {a.why && <div className="why">AI’s reason (not verified): {a.why}</div>}
+      </section>
+    );
+  }
+  return (
+    <section className={`approval ${a.tool === "delete_path" ? "delete" : ""}`} aria-label="Approval needed">
+      <div className="waiting">WAITING FOR YOUR APPROVAL</div>
+      {title}
+      {a.why && <div className="why">AI’s reason (not verified): {a.why}</div>}
       {a.preview?.warning && <div className="warning">{a.preview.warning}</div>}
       {a.preview?.detail && <Detail text={a.preview.detail} />}
-      {a.why && <div className="why">AI’s reason (not verified): {a.why}</div>}
-      {open && a.undo && (
-        <div className="why">{a.undo.available ? "You can undo this afterwards." : `This can't be undone afterwards: ${a.undo.reason}.`}</div>
-      )}
-      {open ? (
-        <div className="actions">
-          <button className="primary" onClick={() => answer(a.id, true)}>
-            Approve
-          </button>
-          <button onClick={() => answer(a.id, false)}>Reject</button>
-          <span className="outcome">expires in {formatLeft(left)}</span>
-        </div>
-      ) : (
-        <div className="outcome">
-          {a.outcome === "approved" ? "Approved" : a.outcome === "rejected" ? "Rejected" : a.outcome === "stopped" ? "Stopped" : "Expired"}
-        </div>
-      )}
+      <div className="actions">
+        <span className="outcome">
+          {a.undo ? (a.undo.available ? "You can undo this afterwards. " : `This can't be undone afterwards: ${a.undo.reason}. `) : ""}
+          Expires in {formatLeft(left)}.
+        </span>
+        <button onClick={() => answer(a.id, false)}>Reject</button>
+        <button className="primary" onClick={() => answer(a.id, true)}>
+          Approve
+        </button>
+      </div>
     </section>
   );
 }
 
-const STATUS_WORD: Record<ChangedFile["status"], string> = { added: "new", modified: "changed", deleted: "removed" };
+const STATUS_WORD: Record<ChangedFile["status"], string> = { added: "New", modified: "Changed", deleted: "Removed" };
 
 /** What an approved change did, with Undo. */
 function ChangeCard({
@@ -447,17 +510,17 @@ function ChangeCard({
       <ul>
         {dirs.map((d) => (
           <li key={`d:${d}`}>
-            <code>{d}/</code> <span className="muted small">new folder</span>
+            <span className="tag added">New folder</span> <code>{d}/</code>
           </li>
         ))}
         {topDeleted.map((d) => (
           <li key={`x:${d}`}>
-            <code>{d}/</code> <span className="muted small deleted">folder deleted</span>
+            <span className="tag deleted">Folder removed</span> <code>{d}/</code>
           </li>
         ))}
         {shown.map((f) => (
           <li key={f.path}>
-            <code>{f.path}</code> <span className={`muted small ${f.status}`}>{STATUS_WORD[f.status]}</span>
+            <span className={`tag ${f.status}`}>{STATUS_WORD[f.status]}</span> <code>{f.path}</code>
           </li>
         ))}
         {files.length > shown.length && <li className="muted small">and {files.length - shown.length} more</li>}
@@ -466,7 +529,7 @@ function ChangeCard({
         <span className="muted small">Undone</span>
       ) : (
         <button onClick={onUndo} disabled={disabled}>
-          Undo
+          <UndoIcon /> Undo
         </button>
       )}
     </div>

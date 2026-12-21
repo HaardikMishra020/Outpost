@@ -2,6 +2,7 @@
 
 import type { FileEntry, WorkspaceInfo } from "@outpost/shared";
 import { useCallback, useEffect, useState } from "react";
+import { BackIcon, CloseIcon, FileIcon, FolderIcon, RefreshIcon } from "./icons";
 import { api } from "./useOutpost";
 
 type Listing = { path: string; entries: FileEntry[]; truncated: boolean; hidden: number };
@@ -64,13 +65,12 @@ export function FilesPanel({ workspace, onClose, refreshKey }: { workspace: Work
     <aside className="files" aria-label={`Files in ${workspace.name}`}>
       <header>
         <h2>Files</h2>
-        <span className="muted small">{workspace.name}</span>
-        <span className="spacer" />
-        <button onClick={() => void load(dir)} disabled={loading} title="Refresh">
-          ↻
+                <span className="spacer" />
+        <button className="icon-button" onClick={() => void load(dir)} disabled={loading} aria-label="Refresh" title="Refresh">
+          <RefreshIcon />
         </button>
-        <button onClick={onClose} aria-label="Close files">
-          ✕
+        <button className="icon-button" onClick={onClose} aria-label="Close files">
+          <CloseIcon />
         </button>
       </header>
 
@@ -93,7 +93,9 @@ export function FilesPanel({ workspace, onClose, refreshKey }: { workspace: Work
       {file ? (
         <div className="viewer">
           <div className="viewer-top">
-            <button onClick={() => setFile(null)}>← Back</button>
+            <button className="icon-button" onClick={() => setFile(null)} aria-label="Back to the folder">
+              <BackIcon />
+            </button>
             <code title={file.path}>{file.path.split("/").at(-1)}</code>
             <span className="muted small">{formatSize(file.size)}</span>
           </div>
@@ -112,7 +114,7 @@ export function FilesPanel({ workspace, onClose, refreshKey }: { workspace: Work
           {listing?.entries.map((e) => (
             <li key={e.name}>
               <button onClick={() => (e.type === "dir" ? void load(join(e.name)) : void openFile(join(e.name)))}>
-                <span className="icon">{e.type === "dir" ? "📁" : "📄"}</span>
+                <span className={`icon ${e.type === "dir" ? "dir" : ""}`}>{e.type === "dir" ? <FolderIcon /> : <FileIcon />}</span>
                 <span className="name">{e.name}</span>
                 <span className="muted small">{e.type === "file" ? formatSize(e.size ?? 0) : ""}</span>
               </button>

@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ConfirmDialog, type Confirmation } from "../ConfirmDialog";
+import { ShieldIcon } from "../icons";
+import { PageShell } from "../Nav";
 import { api } from "../useOutpost";
 
 type Me = { user: string; role: string; twoFactor: boolean; recoveryCodesLeft: number };
@@ -25,7 +27,12 @@ export default function AccountPage() {
     void load();
   }, [load]);
 
-  if (!me) return <main className="admin">Loading…</main>;
+  if (!me)
+    return (
+      <PageShell active="account">
+        <p className="muted">Loading…</p>
+      </PageShell>
+    );
 
   const start = () =>
     setPending({
@@ -72,14 +79,12 @@ export default function AccountPage() {
     });
 
   return (
-    <main className="admin">
-      <header className="admin-top">
-        <h1>Your account</h1>
-        <span className="spacer" />
-        <span className="muted">{me.user}</span>
-        <a className="button" href="/">
-          Back to Outpost
-        </a>
+    <PageShell active="account" user={me.user} role={me.role}>
+      <header className="page-head">
+        <h1>Account</h1>
+        <p>
+          Signed in as {me.user} ({me.role}). Two-factor sign-in is optional, and asks for a code from an authenticator app after your password.
+        </p>
       </header>
 
       {message && (
@@ -88,8 +93,44 @@ export default function AccountPage() {
         </div>
       )}
 
-      <section className="card">
-        <h2>Two-factor sign-in</h2>
+      <section className={`card ${setup ? "accent" : ""}`}>
+        <div className="tf-status">
+          <div className="left">
+            <span className="mark" aria-hidden="true">
+              <ShieldIcon size={22} />
+            </span>
+            <div>
+              <h2>Two-factor sign-in</h2>
+              <div className="state">
+                {me.twoFactor ? (
+                  <>
+                    <span className="badge ok">On</span>{" "}
+                    <span className={me.recoveryCodesLeft <= 2 ? "bad" : undefined}>
+                      {me.recoveryCodesLeft} recovery code{me.recoveryCodesLeft === 1 ? "" : "s"} left
+                    </span>
+                  </>
+                ) : setup ? (
+                  "Setting up: finish the two steps below."
+                ) : (
+                  <span className="badge read">Off</span>
+                )}
+              </div>
+            </div>
+          </div>
+          {!me.twoFactor && !setup && (
+            <button className="primary" onClick={start}>
+              Set up
+            </button>
+          )}
+          {me.twoFactor && (
+            <div className="actions">
+              <button onClick={renew}>New recovery codes</button>
+              <button className="danger" onClick={disable}>
+                Turn off
+              </button>
+            </div>
+          )}
+        </div>
         <p className="muted small">
           With it on, signing in{me.role === "admin" ? " and every admin change" : ""} also needs a 6-digit code from an authenticator app on your
           phone (such as Google Authenticator, Microsoft Authenticator or a password manager).
@@ -115,19 +156,6 @@ export default function AccountPage() {
               </button>
             </div>
           </div>
-        )}
-
-        {!me.twoFactor && !setup && (
-          <>
-            <p>
-              Status: <strong>Off</strong>
-            </p>
-            <div className="actions">
-              <button className="primary" onClick={start}>
-                Set up
-              </button>
-            </div>
-          </>
         )}
 
         {setup && (
@@ -167,22 +195,6 @@ export default function AccountPage() {
           </form>
         )}
 
-        {me.twoFactor && (
-          <>
-            <p>
-              Status: <strong>On</strong>.{" "}
-              <span className={me.recoveryCodesLeft <= 2 ? "bad" : "muted"}>
-                {me.recoveryCodesLeft} recovery code{me.recoveryCodesLeft === 1 ? "" : "s"} left.
-              </span>
-            </p>
-            <div className="actions">
-              <button onClick={renew}>New recovery codes</button>
-              <button className="danger" onClick={disable}>
-                Turn off
-              </button>
-            </div>
-          </>
-        )}
         <p className="muted small">
           Lost your phone and your recovery codes? An admin can turn it off for you{me.role === "admin" ? ", or, on the server, run " : "."}
           {me.role === "admin" && (
@@ -210,6 +222,6 @@ export default function AccountPage() {
           }}
         />
       )}
-    </main>
+    </PageShell>
   );
 }

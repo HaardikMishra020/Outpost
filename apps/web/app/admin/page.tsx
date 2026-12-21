@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ConfirmDialog, type Confirmation } from "../ConfirmDialog";
+import { PageShell } from "../Nav";
 import { api } from "../useOutpost";
 
 type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; twoFactor: boolean; createdAt: string };
@@ -68,33 +69,32 @@ export default function AdminPage() {
   /** Every change goes through the password dialog. */
   const confirm = (label: string, run: Pending["run"]) => setPending({ label, run });
 
-  if (!me) return <main className="admin">Loading…</main>;
+  if (!me)
+    return (
+      <PageShell active="admin">
+        <p className="muted">Loading…</p>
+      </PageShell>
+    );
   if (me.role !== "admin") {
     return (
-      <main className="admin">
-        <h1>Admin</h1>
-        <p>Only an admin can open this page.</p>
-        <a className="button" href="/">
-          Back to Outpost
-        </a>
-      </main>
+      <PageShell active="admin" user={me.user} role={me.role}>
+        <header className="page-head">
+          <h1>Admin</h1>
+          <p>Only an admin can open this page.</p>
+        </header>
+      </PageShell>
     );
   }
 
   return (
-    <main className="admin">
-      <header className="admin-top">
+    <PageShell active="admin" user={me.user} role={me.role}>
+      <header className="page-head">
         <h1>Admin</h1>
-        <span className="spacer" />
-        <span className="muted">{me.user}</span>
-        <a className="button" href="/">
-          Back to Outpost
-        </a>
+        <p>
+          Changes here need your password again{me.twoFactor ? " and a code" : ""} and are written to the audit log. The workspace roots, MCP
+          servers and the outer limits are set in the server&rsquo;s configuration, not here.
+        </p>
       </header>
-      <p className="muted">
-        Changes here need your password again and are written to the audit log. The workspace roots, MCP servers and the outer limits
-        are set in the server&rsquo;s configuration, not here.
-      </p>
       {message && (
         <div className={`banner ${message.ok ? "ok" : "bad"}`} role="status">
           {message.text}
@@ -123,7 +123,7 @@ export default function AdminPage() {
           }}
         />
       )}
-    </main>
+    </PageShell>
   );
 }
 
@@ -146,6 +146,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
   return (
     <section className="card">
       <h2>Users</h2>
+      <div className="table-box">
       <table>
         <thead>
           <tr>
@@ -193,6 +194,7 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
           ))}
         </tbody>
       </table>
+      </div>
 
       <form className="add-user" onSubmit={add}>
         <h3>Add a user</h3>
@@ -255,6 +257,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
           <code key={r}>{r} </code>
         ))}
       </p>
+      <div className="table-box">
       <table>
         <thead>
           <tr>
@@ -333,6 +336,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
           ))}
         </tbody>
       </table>
+      </div>
       <p className="muted small">
         Archiving stops new instructions in a workspace. Its conversations stay readable, and nothing in the folder is deleted.
       </p>

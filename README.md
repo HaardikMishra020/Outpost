@@ -41,6 +41,8 @@ Then open http://localhost:3000.
 
 ## Use
 
+The browser app is dark, with a violet accent (design canvas: "Outpost UI design" in Claude). A sidebar on every signed-in page has **New instruction**, Chat, Files, Account, Admin (admins only), your conversations grouped by day, and sign out. On a phone the sidebar opens from the menu button. The app loads no fonts or anything else from outside the server: it uses Inter if the computer has it, else the system font.
+
 - Type an instruction, e.g. "Create notes/todo.md with a short checklist", "In notes/todo.md mark the first item done", "Find all .md files" or "Rename notes/todo.md to notes/week-1.md".
 - The step log shows what the AI wants to do and what Outpost did.
 - Every change asks for approval first. The card shows the resolved path, warnings, and the exact change (the new file's content, or a diff for edits and overwrites), all worked out by Outpost's code, not by the AI. Approvals expire after 5 minutes and can be used once.
