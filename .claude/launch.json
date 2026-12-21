@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "outpost",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--enable-source-maps", "apps/server/dist/main.js"],
+      "port": 3000
+    }
+  ]
+}

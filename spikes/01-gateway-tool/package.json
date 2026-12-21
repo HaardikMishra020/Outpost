@@ -1,0 +1,20 @@
+{
+  "name": "@outpost/spike-01",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/spike.ts",
+    "health": "tsx src/spike.ts --health",
+    "check": "tsx src/spike.ts --security-checks",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@outpost/agent": "workspace:*",
+    "dotenv": "18.0.10"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2"
+  }
+}

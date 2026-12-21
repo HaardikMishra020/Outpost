@@ -1,0 +1,233 @@
+"use client";
+
+import type { Step } from "@outpost/shared";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useOutpost, type Approval } from "./useOutpost";
+
+const EXAMPLES = ["Create a folder named Research", "List what is in the folder", "Create reports/2026 and reports/2027"];
+
+const STEP_ICON: Record<Step["kind"], string> = {
+  thinking: "…",
+  tool_call: "▸",
+  tool_ok: "✓",
+  tool_error: "✕",
+  blocked: "⛔",
+  invalid_reply: "↻",
+  retry: "↻",
+};
+
+export default function Home() {
+  const o = useOutpost();
+  const [text, setText] = useState("");
+  const endRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Braces matter: scrollIntoView can return a Promise, which React would take as a cleanup function.
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [o.items.length]);
+
+  const canSend = o.connection === "open" && !o.busy && text.trim().length > 0;
+  const submit = () => {
+    if (!canSend) return;
+    if (o.instruct(text.trim())) setText("");
+  };
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submit();
+    }
+  };
+  const logout = async () => {
+    await fetch("/api/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
+    window.location.replace("/login/");
+  };
+
+  const gatewayState = !o.gateway ? "wait" : o.gateway.usable ? "ok" : "bad";
+
+  return (
+    <div className="app">
+      <header className="top">
+        <span className="brand">Outpost</span>
+        <span className="meta">
+          {o.hello && (
+            <>
+              <span title="The only folder Outpost may touch">
+                Folder <code>{o.hello.root}</code>
+              </span>
+              <span>Model {o.hello.model}</span>
+            </>
+          )}
+          <span title={o.gateway?.reason ?? undefined}>
+            <span className={`dot ${gatewayState}`} />
+            AI {gatewayState === "ok" ? "ready" : gatewayState === "bad" ? "unavailable" : "checking"}
+          </span>
+        </span>
+        <span className="spacer" />
+        {o.hello && <span className="meta">{o.hello.user}</span>}
+        <button onClick={o.reset} disabled={o.busy || o.connection !== "open"} title="Start a new conversation">
+          New
+        </button>
+        <button onClick={logout}>Log out</button>
+      </header>
+
+      <div>
+        {o.connection !== "open" && (
+          <div className="banner warn" role="status">
+            {o.connection === "connecting" ? "Connecting…" : "Connection lost. Reconnecting…"}
+          </div>
+        )}
+        {o.gateway && !o.gateway.usable && (
+          <div className="banner bad" role="status">
+            The AI is unavailable{o.gateway.reason ? `: ${o.gateway.reason}` : ""}. Instructions will fail until it is back.
+          </div>
+        )}
+      </div>
+
+      <main className="timeline" aria-live="polite">
+        {o.items.length === 0 && (
+          <div className="empty">
+            <h2>What should change on the server?</h2>
+            Outpost works only inside its folder and asks before changing anything.
+            <div className="examples">
+              {EXAMPLES.map((ex) => (
+                <button
+                  key={ex}
+                  onClick={() => {
+                    setText(ex);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  {ex}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {o.items.map((it) => {
+          switch (it.type) {
+            case "user":
+              return (
+                <div key={it.key} className="msg user">
+                  {it.text}
+                </div>
+              );
+            case "reply":
+              return (
+                <div key={it.key} className={`msg reply ${it.status}`}>
+                  <span className="who">Outpost{it.status === "stopped" ? " · stopped" : ""}</span>
+                  {it.text}
+                </div>
+              );
+            case "step":
+              return <StepLine key={it.key} step={it.step} />;
+            case "approval":
+              return <ApprovalCard key={it.key} a={it.approval} answer={o.answer} />;
+            case "notice":
+              return (
+                <div key={it.key} className="banner warn">
+                  {it.text}
+                </div>
+              );
+          }
+        })}
+        <div ref={endRef} />
+      </main>
+
+      <footer className="composer">
+        {o.busy && (
+          <div className="working">
+            <span className="pulse" /> Working…
+            <button className="danger" onClick={o.stop}>
+              Stop
+            </button>
+          </div>
+        )}
+        <div className="box">
+          <textarea
+            ref={inputRef}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={onKey}
+            placeholder="e.g. Create a folder named Research"
+            rows={1}
+            maxLength={4000}
+            aria-label="Instruction"
+            disabled={o.connection !== "open"}
+          />
+          <button className="primary" onClick={submit} disabled={!canSend}>
+            Send
+          </button>
+        </div>
+        <span className="hint">Enter to send, Shift+Enter for a new line. Everything you send is stored on the AI gateway for 30 days.</span>
+      </footer>
+    </div>
+  );
+}
+
+function StepLine({ step }: { step: Step }) {
+  const label =
+    step.kind === "thinking"
+      ? step.text
+      : step.kind === "tool_call"
+        ? `${step.tool}`
+        : step.kind === "blocked"
+          ? `Refused ${step.tool ?? ""}: ${step.text}`
+          : step.text.split("\n")[0];
+  const detail =
+    step.kind === "tool_call" ? step.text : (step.kind === "tool_ok" || step.kind === "tool_error") && step.text.includes("\n") ? step.text : null;
+  return (
+    <div className={`step ${step.kind}`}>
+      <span className="icon" aria-hidden>
+        {STEP_ICON[step.kind]}
+      </span>
+      <span>
+        {label}
+        {detail && <pre>{detail}</pre>}
+      </span>
+    </div>
+  );
+}
+
+function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boolean) => boolean }) {
+  const [left, setLeft] = useState(() => secondsLeft(a.expiresAt));
+  useEffect(() => {
+    if (a.outcome) return;
+    const t = setInterval(() => setLeft(secondsLeft(a.expiresAt)), 1000);
+    return () => clearInterval(t);
+  }, [a.expiresAt, a.outcome]);
+
+  const open = !a.outcome && left > 0;
+  return (
+    <section className={`approval ${open ? "" : "closed"}`} aria-label="Approval needed">
+      <h3>{a.preview?.action ?? a.tool}</h3>
+      {a.preview ? (
+        <div className="target">{a.preview.target}</div>
+      ) : (
+        <pre className="target">{JSON.stringify(a.args, null, 2)}</pre>
+      )}
+      {a.preview?.warning && <div className="warning">{a.preview.warning}</div>}
+      {a.why && <div className="why">AI’s reason (not verified): {a.why}</div>}
+      {open ? (
+        <div className="actions">
+          <button className="primary" onClick={() => answer(a.id, true)}>
+            Approve
+          </button>
+          <button onClick={() => answer(a.id, false)}>Reject</button>
+          <span className="outcome">expires in {formatLeft(left)}</span>
+        </div>
+      ) : (
+        <div className="outcome">
+          {a.outcome === "approved" ? "Approved" : a.outcome === "rejected" ? "Rejected" : a.outcome === "stopped" ? "Stopped" : "Expired"}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function secondsLeft(iso: string) {
+  return Math.max(0, Math.round((new Date(iso).getTime() - Date.now()) / 1000));
+}
+function formatLeft(s: number) {
+  return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+}

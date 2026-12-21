@@ -1,0 +1,58 @@
+import "reflect-metadata";
+import fs from "node:fs";
+import fastifyCookie from "@fastify/cookie";
+import fastifyStatic from "@fastify/static";
+import { Logger } from "@nestjs/common";
+import { NestFactory } from "@nestjs/core";
+import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
+import { AppModule } from "./app.module.js";
+import { loadConfig } from "./config.js";
+
+// Next.js static export needs inline scripts; everything else is same-origin only.
+const SECURITY_HEADERS: Record<string, string> = {
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "cross-origin-opener-policy": "same-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+};
+
+async function bootstrap() {
+  const cfg = loadConfig();
+  const logger = new Logger("Outpost");
+
+  const app = await NestFactory.create<NestFastifyApplication>(
+    AppModule.forConfig(cfg),
+    new FastifyAdapter({ bodyLimit: 64 * 1024, trustProxy: false }),
+    { logger: ["log", "warn", "error"] },
+  );
+  await app.register(fastifyCookie);
+
+  const fastify = app.getHttpAdapter().getInstance();
+  fastify.addHook("onSend", async (_req, reply, payload) => {
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) reply.header(k, v);
+    if (cfg.cookieSecure) reply.header("strict-transport-security", "max-age=31536000");
+    return payload;
+  });
+
+  if (fs.existsSync(cfg.webDir)) {
+    await app.register(fastifyStatic, { root: cfg.webDir, prefix: "/", wildcard: true, index: ["index.html"] });
+  } else {
+    logger.warn(`No browser page at ${cfg.webDir}. Build it with: pnpm --filter @outpost/web build`);
+  }
+
+  app.enableShutdownHooks();
+  await app.listen(cfg.port, cfg.host);
+  logger.log(`Open http://${cfg.host === "127.0.0.1" ? "localhost" : cfg.host}:${cfg.port}`);
+  if (cfg.host !== "127.0.0.1" && cfg.host !== "localhost") {
+    logger.warn(`Listening on ${cfg.host}: make sure only the tunnel or VPN can reach this port.`);
+  }
+}
+
+bootstrap().catch((err) => {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+});

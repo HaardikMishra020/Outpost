@@ -1,0 +1,7 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+  - "spikes/*"
+allowBuilds:
+  esbuild: true
+saveExact: true
