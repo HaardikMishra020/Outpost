@@ -54,7 +54,7 @@ export type ApprovalRequest = {
   /** The AI's own reason: shown, but never trusted. */
   why: string;
   /** What our code says will actually happen. */
-  preview?: { action: string; target: string; warning?: string };
+  preview?: { action: string; target: string; warning?: string; detail?: string };
 };
 
 export type RunOptions = {
@@ -221,7 +221,7 @@ async function runToolCall(
         emit({ type: "blocked", step, tool: tool.name, reason: p.reason });
         return toolResultMessage(tool.name, false, `Refused: ${p.reason}.`);
       }
-      preview = { action: p.action, target: p.target, warning: p.warning };
+      preview = { action: p.action, target: p.target, warning: p.warning, detail: p.detail };
     }
     const ok = await approve({ step, tool: tool.name, args: args.data, why: reply.message, preview });
     if (!ok) {

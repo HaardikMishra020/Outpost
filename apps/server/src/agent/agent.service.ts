@@ -3,8 +3,11 @@
  * tools, approvals through the browser, and a full audit trail.
  */
 import path from "node:path";
-import { Inject, Injectable, Logger, type OnModuleInit } from "@nestjs/common";
+import { Inject, Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import {
+  DEFAULT_LIMITS,
+  FilesystemBridge,
+  filesystemServer,
   GatewayClient,
   GatewayError,
   PathGuard,
@@ -19,10 +22,11 @@ import { CONFIG, type ServerConfig } from "../config.js";
 import { Conversation } from "./conversation.js";
 
 @Injectable()
-export class AgentService implements OnModuleInit {
+export class AgentService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger("Agent");
   private readonly conversations = new Map<string, Conversation>();
   private tools: AgentTool[] = [];
+  private bridge?: FilesystemBridge;
   guard!: PathGuard;
 
   constructor(
@@ -32,8 +36,35 @@ export class AgentService implements OnModuleInit {
 
   async onModuleInit() {
     this.guard = await PathGuard.create(this.cfg.allowedRoot);
-    this.tools = outpostTools(this.guard);
     this.logger.log(`Allowed folder: ${this.guard.root}`);
+
+    if (this.cfg.mcpFilesystem) {
+      const limits = {
+        ...DEFAULT_LIMITS,
+        ...(this.cfg.writeExtensions.length ? { writeExtensions: this.cfg.writeExtensions } : {}),
+      };
+      const bridge = new FilesystemBridge(
+        filesystemServer(this.guard.root, (line) => this.logger.log(line)),
+        this.guard,
+        limits,
+      );
+      try {
+        this.tools = await bridge.tools();
+        this.bridge = bridge;
+        this.logger.log(`Filesystem MCP tools: ${this.tools.map((t) => t.name).join(", ")}`);
+        this.logger.log(`File types the agent may write: ${limits.writeExtensions.join(", ")}`);
+        return;
+      } catch (err) {
+        await bridge.close().catch(() => undefined);
+        this.logger.warn(`Filesystem MCP server did not start (${String(err)}); using the built-in folder tools only.`);
+      }
+    }
+    this.tools = outpostTools(this.guard);
+    this.logger.log(`Tools: ${this.tools.map((t) => t.name).join(", ")}`);
+  }
+
+  async onModuleDestroy() {
+    await this.bridge?.close();
   }
 
   get root() {

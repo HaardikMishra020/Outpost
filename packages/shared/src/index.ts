@@ -31,7 +31,13 @@ export type Step = {
   at: string;
 };
 
-export type ApprovalPreview = { action: string; target: string; warning?: string };
+export type ApprovalPreview = {
+  action: string;
+  target: string;
+  warning?: string;
+  /** The exact change: a unified diff, or the content to be written. */
+  detail?: string;
+};
 
 export type GatewayStatus = {
   ok: boolean;

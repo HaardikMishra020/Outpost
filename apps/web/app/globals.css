@@ -127,3 +127,12 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s infinite ease-in-out; }
 @keyframes pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+
+/* ---------- approval detail (diff or content) ---------- */
+.approval .detail {
+  margin: 0; max-height: 320px; overflow: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.45;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap;
+}
+.approval .diff .add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); display: block; }
+.approval .diff .del { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); display: block; }
+.approval .diff .hunk { color: var(--muted); display: block; }

@@ -4,7 +4,12 @@ import type { Step } from "@outpost/shared";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useOutpost, type Approval } from "./useOutpost";
 
-const EXAMPLES = ["Create a folder named Research", "List what is in the folder", "Create reports/2026 and reports/2027"];
+const EXAMPLES = [
+  "What is in the folder?",
+  "Create notes/todo.md with a short checklist for this week",
+  "Find all .md files",
+  "Rename notes/todo.md to notes/week-1.md",
+];
 
 const STEP_ICON: Record<Step["kind"], string> = {
   thinking: "…",
@@ -116,7 +121,7 @@ export default function Home() {
               return (
                 <div key={it.key} className={`msg reply ${it.status}`}>
                   <span className="who">Outpost{it.status === "stopped" ? " · stopped" : ""}</span>
-                  {it.text}
+                  {it.text.replace(/\\n/g, "\n")}
                 </div>
               );
             case "step":
@@ -149,7 +154,7 @@ export default function Home() {
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={onKey}
-            placeholder="e.g. Create a folder named Research"
+            placeholder="e.g. Create notes/todo.md with a short checklist"
             rows={1}
             maxLength={4000}
             aria-label="Instruction"
@@ -207,6 +212,7 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
         <pre className="target">{JSON.stringify(a.args, null, 2)}</pre>
       )}
       {a.preview?.warning && <div className="warning">{a.preview.warning}</div>}
+      {a.preview?.detail && <Detail text={a.preview.detail} />}
       {a.why && <div className="why">AI’s reason (not verified): {a.why}</div>}
       {open ? (
         <div className="actions">
@@ -222,6 +228,24 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
         </div>
       )}
     </section>
+  );
+}
+
+/** A diff (lines coloured by +/-) or plain content to be written. */
+function Detail({ text }: { text: string }) {
+  const body = text.replace(/^```diff\n?/, "").replace(/\n?```\s*$/, "");
+  const isDiff = /^(---|\+\+\+|@@|Index:)/m.test(body);
+  if (!isDiff) return <pre className="detail">{body}</pre>;
+  const lines = body.split("\n").filter((l) => !/^(Index:|={10,}|---|\+\+\+)/.test(l));
+  return (
+    <pre className="detail diff">
+      {lines.map((l, i) => (
+        <span key={i} className={l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "hunk" : undefined}>
+          {l}
+          {"\n"}
+        </span>
+      ))}
+    </pre>
   );
 }
 

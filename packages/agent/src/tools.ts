@@ -13,7 +13,14 @@ export type ToolResult = { ok: boolean; text: string };
  * for the approval prompt. `refused` means the guard would block it anyway.
  */
 export type ToolPreview =
-  | { ok: true; action: string; target: string; warning?: string }
+  | {
+      ok: true;
+      action: string;
+      target: string;
+      warning?: string;
+      /** The exact change: a diff, or the content to be written. */
+      detail?: string;
+    }
   | { ok: false; reason: string };
 
 export type AgentTool<S extends z.ZodType = z.ZodType> = {

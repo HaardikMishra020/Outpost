@@ -33,7 +33,7 @@ const freePort = () =>
     });
   });
 
-/** Fake /v1/respond: first asks for create_folder E2E, then finishes once a tool result came back. */
+/** Fake /v1/respond: first asks for write_file E2E.md (through the MCP bridge), then finishes once a tool result came back. */
 function startFakeGateway(port: number) {
   return new Promise<http.Server>((resolve) => {
     const srv = http.createServer((req, res) => {
@@ -50,7 +50,7 @@ function startFakeGateway(port: number) {
         const last = parsed.input.at(-1).content as string;
         const reply = last.startsWith("TOOL RESULT")
           ? { action: "finish", tool: "", arguments: "{}", message: "Done." }
-          : { action: "call_tool", tool: "create_folder", arguments: JSON.stringify({ path: "E2E" }), message: "Creating it." };
+          : { action: "call_tool", tool: "write_file", arguments: JSON.stringify({ path: "E2E.md", content: "hello from e2e" }), message: "Creating it." };
         json(200, { id: "x", model: "small", output_text: JSON.stringify(reply), output_json: reply });
       });
     });
@@ -178,10 +178,10 @@ describe("Outpost server end to end", () => {
     expect(hello.user).toBe("tester");
     expect(hello.root).toBe("sandbox");
 
-    s.ws.send(JSON.stringify({ type: "instruction", text: "Create a folder named E2E" }));
+    s.ws.send(JSON.stringify({ type: "instruction", text: "Write hello to E2E.md" }));
     const approval = await s.next((m) => m.type === "approval_request");
-    expect(approval.preview).toMatchObject({ action: "Create folder", target: "E2E" });
-    expect(fs.existsSync(path.join(root, "E2E"))).toBe(false); // nothing before approval
+    expect(approval.preview).toMatchObject({ action: "Create file", target: "E2E.md", detail: "hello from e2e" });
+    expect(fs.existsSync(path.join(root, "E2E.md"))).toBe(false); // nothing before approval
 
     // A reload (new socket) gets the conversation replayed, including the open approval.
     const reloaded = openSocket(cookie);
@@ -193,7 +193,7 @@ describe("Outpost server end to end", () => {
     s.ws.send(JSON.stringify({ type: "approval", id: approval.id, approved: true }));
     const reply = await s.next((m) => m.type === "reply");
     expect(reply).toMatchObject({ status: "finished", text: "Done." });
-    expect(fs.existsSync(path.join(root, "E2E"))).toBe(true);
+    expect(fs.readFileSync(path.join(root, "E2E.md"), "utf8")).toBe("hello from e2e");
 
     // The approval was single-use.
     s.ws.send(JSON.stringify({ type: "approval", id: approval.id, approved: true }));
