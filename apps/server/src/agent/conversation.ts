@@ -24,7 +24,16 @@ type Pending = { resolve: (outcome: ApprovalOutcome) => void; timer: NodeJS.Time
 const MAX_HISTORY_MESSAGES = 60;
 
 /** What the browser shows: saved, and replayed when a tab opens the conversation. */
-const TIMELINE = new Set<ServerMessage["type"]>(["user_message", "step", "approval_request", "approval_closed", "reply", "error"]);
+const TIMELINE = new Set<ServerMessage["type"]>([
+  "user_message",
+  "step",
+  "approval_request",
+  "approval_closed",
+  "reply",
+  "error",
+  "change",
+  "change_undone",
+]);
 const MAX_TIMELINE = 500;
 
 export type ConversationInit = {
@@ -129,7 +138,7 @@ export class Conversation {
   }
 
   /** Ask the browser(s) to approve one write. Resolves once: approved, rejected, expired or stopped. */
-  requestApproval(req: ApprovalRequest): Promise<ApprovalOutcome> {
+  requestApproval(req: ApprovalRequest, undo?: { available: boolean; reason?: string }): Promise<ApprovalOutcome> {
     const id = randomUUID();
     const expiresAt = new Date(Date.now() + this.approvalMs);
     return new Promise<ApprovalOutcome>((resolve) => {
@@ -143,6 +152,7 @@ export class Conversation {
         why: req.why,
         preview: req.preview,
         expiresAt: expiresAt.toISOString(),
+        undo,
       });
     });
   }

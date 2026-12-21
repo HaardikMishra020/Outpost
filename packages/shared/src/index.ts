@@ -25,6 +25,8 @@ export const ClientMessage = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("approval"), id: z.string().min(1).max(64), approved: z.boolean() }),
   z.object({ type: z.literal("stop") }),
+  /** Put back the files one approved change touched. */
+  z.object({ type: z.literal("undo"), id: z.string().uuid() }),
   /** Show a saved conversation in this tab. */
   z.object({ type: z.literal("open"), id: ConversationId }),
   /** Leave the open conversation; the next instruction starts a new one. */
@@ -92,6 +94,18 @@ export type WorkspaceInfo = {
   archived: boolean;
 };
 
+/** A file an approved change touched, relative to the workspace. */
+export type ChangedFile = { path: string; status: "added" | "modified" | "deleted" };
+
+export type ChangeInfo = {
+  id: string;
+  tool: string;
+  files: ChangedFile[];
+  /** Folders the change created (git keeps no empty folders, so they are listed apart). */
+  createdDirs: string[];
+  at: string;
+};
+
 /** One entry in the file browser. */
 export type FileEntry = { name: string; type: "file" | "dir"; size: number | null; modified: string | null };
 
@@ -114,8 +128,13 @@ export type ServerMessage =
       why: string;
       preview?: ApprovalPreview;
       expiresAt: string;
+      /** Whether this change can be undone afterwards; the reason when it can't. */
+      undo?: { available: boolean; reason?: string };
     }
   | { type: "approval_closed"; id: string; outcome: "approved" | "rejected" | "expired" | "stopped" }
   | { type: "reply"; status: "finished" | "stopped"; text: string; at: string; usage?: TokenUsage }
+  /** An approved change was made and saved in a snapshot, so it can be undone. */
+  | { type: "change"; change: ChangeInfo }
+  | { type: "change_undone"; id: string; at: string }
   | { type: "gateway"; status: GatewayStatus }
   | { type: "error"; message: string };

@@ -1,6 +1,6 @@
 "use client";
 
-import type { Step } from "@outpost/shared";
+import type { ChangedFile, Step } from "@outpost/shared";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { FilesPanel } from "./FilesPanel";
 import { api, formatTokens, useOutpost, type Approval } from "./useOutpost";
@@ -28,7 +28,7 @@ export default function Home() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   // Refresh the file panel after every reply, so changes show up.
-  const replies = o.items.filter((i) => i.type === "reply").length;
+  const replies = o.items.filter((i) => i.type === "reply" || (i.type === "change" && i.undone)).length;
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -268,6 +268,19 @@ export default function Home() {
                     {it.text}
                   </div>
                 );
+              case "change":
+                return (
+                  <ChangeCard
+                    key={it.key}
+                    files={it.change.files}
+                    dirs={it.change.createdDirs}
+                    undone={it.undone}
+                    disabled={o.busy || o.connection !== "open"}
+                    onUndo={() => {
+                      if (window.confirm("Undo this change? These files go back to how they were just before it.")) o.undo(it.change.id);
+                    }}
+                  />
+                );
               case "reply":
                 return (
                   <div key={it.key} className={`msg reply ${it.status}`}>
@@ -380,6 +393,9 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
       {a.preview?.warning && <div className="warning">{a.preview.warning}</div>}
       {a.preview?.detail && <Detail text={a.preview.detail} />}
       {a.why && <div className="why">AI’s reason (not verified): {a.why}</div>}
+      {open && a.undo && (
+        <div className="why">{a.undo.available ? "You can undo this afterwards." : `This can't be undone afterwards: ${a.undo.reason}.`}</div>
+      )}
       {open ? (
         <div className="actions">
           <button className="primary" onClick={() => answer(a.id, true)}>
@@ -394,6 +410,49 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
         </div>
       )}
     </section>
+  );
+}
+
+const STATUS_WORD: Record<ChangedFile["status"], string> = { added: "new", modified: "changed", deleted: "removed" };
+
+/** What an approved change did, with Undo. */
+function ChangeCard({
+  files,
+  dirs,
+  undone,
+  disabled,
+  onUndo,
+}: {
+  files: ChangedFile[];
+  dirs: string[];
+  undone: boolean;
+  disabled: boolean;
+  onUndo: () => void;
+}) {
+  const shown = files.slice(0, 8);
+  return (
+    <div className={`change ${undone ? "undone" : ""}`}>
+      <ul>
+        {dirs.map((d) => (
+          <li key={`d:${d}`}>
+            <code>{d}/</code> <span className="muted small">new folder</span>
+          </li>
+        ))}
+        {shown.map((f) => (
+          <li key={f.path}>
+            <code>{f.path}</code> <span className={`muted small ${f.status}`}>{STATUS_WORD[f.status]}</span>
+          </li>
+        ))}
+        {files.length > shown.length && <li className="muted small">and {files.length - shown.length} more</li>}
+      </ul>
+      {undone ? (
+        <span className="muted small">Undone</span>
+      ) : (
+        <button onClick={onUndo} disabled={disabled}>
+          Undo
+        </button>
+      )}
+    </div>
   );
 }
 

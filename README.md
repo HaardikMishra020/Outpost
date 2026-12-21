@@ -56,6 +56,16 @@ Then open http://localhost:3000.
 - Conversations not used for the retention period (30 days by default) are deleted automatically.
 - You only ever see your own conversations.
 
+## Undo
+
+- Every approved change runs between two **git snapshots** of its workspace, so Outpost knows exactly which files it touched. A card under the change lists them, with an **Undo** button. The approval card says beforehand whether the change can be undone.
+- **Undo** puts those files back as they were just before the change: edited files get their old content, new files are removed, moved files go back, and a new empty folder is removed.
+- Undo refuses if any of those files changed since (by a later change, or by hand), so later work is never overwritten. Undo the later changes first.
+- The snapshots live outside the workspace, in `data/snapshots` (`OUTPOST_SNAPSHOTS_DIR`), one git repository per workspace. The workspace gets no `.git` folder, and a workspace that already is a git repository is left alone. Secrets (`.env`, keys...) are never copied into a snapshot.
+- Undo needs git on the server. Workspaces with more than 20,000 files or 500 MB get no snapshots; their approval cards say so.
+- Each undo is written to the audit log and kept in the conversation, so it still shows after a restart.
+- Not covered: files inside a nested git repository in the workspace, and an empty folder moved on its own.
+
 ## Workspaces and the file browser
 
 - A **workspace** is a folder Outpost may work in. Pick one in the header before the first instruction. A conversation stays in the workspace it started in; picking another starts a new conversation, so one history never mixes two folders.
@@ -110,9 +120,9 @@ Set `OUTPOST_MCP_FILESYSTEM=false` to use only the two built-in folder tools. If
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it and list its address in `OUTPOST_PUBLIC_ORIGINS`.
-- **Audit log:** every login, instruction, AI answer, approval, result, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
+- **Audit log:** every login, instruction, AI answer, approval, result, recorded change, undo, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
 
-Not yet in place: 2FA, git rollback of a workspace, running as a limited service user. These are in build step 6 of the plan.
+Not yet in place: 2FA, a delete tool (it waits on undo, which is now in), running as a limited service user. These are in build step 6 of the plan.
 
 ## Tests
 
@@ -120,7 +130,7 @@ Not yet in place: 2FA, git rollback of a workspace, running as a limited service
 pnpm test
 ```
 
-This runs 98 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 62 server tests. The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 98 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 70 server tests (7 of them run undo against real git in a temp folder). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

@@ -3,6 +3,7 @@
 import {
   WS_PATH,
   type ApprovalPreview,
+  type ChangeInfo,
   type ConversationSummary,
   type GatewayStatus,
   type ModelChoice,
@@ -22,6 +23,7 @@ export type Approval = {
   why: string;
   preview?: ApprovalPreview;
   expiresAt: string;
+  undo?: { available: boolean; reason?: string };
   outcome?: "approved" | "rejected" | "expired" | "stopped";
 };
 
@@ -30,7 +32,8 @@ export type Item =
   | { key: string; type: "reply"; status: "finished" | "stopped"; text: string; usage?: TokenUsage }
   | { key: string; type: "step"; step: Step }
   | { key: string; type: "approval"; approval: Approval }
-  | { key: string; type: "notice"; text: string };
+  | { key: string; type: "notice"; text: string }
+  | { key: string; type: "change"; change: ChangeInfo; undone: boolean };
 
 type Hello = Extract<ServerMessage, { type: "hello" }>;
 
@@ -149,6 +152,12 @@ export function useOutpost() {
           case "error":
             push({ key: key(), type: "notice", text: msg.message });
             break;
+          case "change":
+            push({ key: key(), type: "change", change: msg.change, undone: false });
+            break;
+          case "change_undone":
+            setItems((l) => l.map((it) => (it.type === "change" && it.change.id === msg.id ? { ...it, undone: true } : it)));
+            break;
         }
       };
       ws.onclose = async (ev) => {
@@ -221,6 +230,7 @@ export function useOutpost() {
       }),
     answer: (id: string, approved: boolean) => send({ type: "approval", id, approved }),
     stop: () => send({ type: "stop" }),
+    undo: (id: string) => send({ type: "undo", id }),
     open: (id: string) => send({ type: "open", id }),
     newConversation: () => send({ type: "new" }),
     setModel: (model: string) => {

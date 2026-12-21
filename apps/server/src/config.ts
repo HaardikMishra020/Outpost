@@ -66,6 +66,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     env.OUTPOST_DB?.trim() === ":memory:"
       ? ":memory:"
       : outside("OUTPOST_DB", path.resolve(env.OUTPOST_DB?.trim() || path.join(REPO_ROOT, "data", "outpost.db")));
+  // Git snapshots for undo, one repository per workspace. Outside every workspace, like the database.
+  const snapshotsDir = outside(
+    "OUTPOST_SNAPSHOTS_DIR",
+    path.resolve(env.OUTPOST_SNAPSHOTS_DIR?.trim() || path.join(dbFile === ":memory:" ? path.join(REPO_ROOT, "data") : path.dirname(dbFile), "snapshots")),
+  );
 
   const maxRetentionDays = Number(env.OUTPOST_MAX_RETENTION_DAYS ?? 30);
   if (!Number.isInteger(maxRetentionDays) || maxRetentionDays < 1) throw new Error("OUTPOST_MAX_RETENTION_DAYS must be a whole number of days, 1 or more.");
@@ -86,6 +91,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       ? { username: env.OUTPOST_USERNAME.trim(), passwordHash: env.OUTPOST_PASSWORD_HASH.trim() }
       : null,
     dbFile,
+    snapshotsDir,
     /** The longest the admin page may keep conversations. */
     maxRetentionDays,
     /** Secure cookies need HTTPS; on plain http://localhost turn this off. */

@@ -2,6 +2,7 @@
 import { Logger, type OnModuleDestroy } from "@nestjs/common";
 import type { ModelName } from "@outpost/shared";
 import type { ServerConfig } from "../config.js";
+import { ChangesRepo } from "./changes.js";
 import { ConversationsRepo } from "./conversations.js";
 import { Database } from "./database.js";
 import { SettingsRepo } from "./settings.js";
@@ -13,12 +14,14 @@ export class Store implements OnModuleDestroy {
   readonly conversations: ConversationsRepo;
   readonly settings: SettingsRepo;
   readonly workspaces: WorkspacesRepo;
+  readonly changes: ChangesRepo;
 
   constructor(readonly database: Database, limits: { configModel: ModelName; maxRetentionDays: number }) {
     this.users = new UsersRepo(database);
     this.conversations = new ConversationsRepo(database);
     this.settings = new SettingsRepo(database, limits);
     this.workspaces = new WorkspacesRepo(database);
+    this.changes = new ChangesRepo(database);
   }
 
   static open(cfg: Pick<ServerConfig, "dbFile" | "model" | "maxRetentionDays" | "firstAdmin">): Store {

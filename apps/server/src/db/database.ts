@@ -60,6 +60,22 @@ const MIGRATIONS: string[] = [
   );
   ALTER TABLE conversations ADD COLUMN workspace_id INTEGER REFERENCES workspaces(id);
   `,
+  // 3: approved changes, with the snapshots before and after, for undo
+  `
+  CREATE TABLE changes (
+    id              TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    workspace_id    INTEGER NOT NULL REFERENCES workspaces(id),
+    tool            TEXT NOT NULL,
+    before_commit   TEXT NOT NULL,
+    after_commit    TEXT NOT NULL,
+    files           TEXT NOT NULL,
+    created_dirs    TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    undone_at       TEXT
+  );
+  CREATE INDEX changes_by_conversation ON changes (conversation_id);
+  `,
 ];
 
 export class Database {

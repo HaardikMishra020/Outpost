@@ -2,11 +2,15 @@
  * Runs instructions for conversations: the shared agent loop, the tools of the
  * conversation's workspace, approvals through the browser, and a full audit trail.
  */
+import { randomUUID } from "node:crypto";
 import { Inject, Injectable, Logger } from "@nestjs/common";
-import { GatewayClient, GatewayError, runAgent, type AgentEvent, type Model } from "@outpost/agent";
-import type { Step, TokenUsage } from "@outpost/shared";
+import { GatewayClient, GatewayError, runAgent, type AgentEvent, type AgentTool, type Model } from "@outpost/agent";
+import type { ServerMessage, Step, TokenUsage } from "@outpost/shared";
 import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
+import { changeInfo } from "../db/changes.js";
+import { Store } from "../db/store.js";
+import { SnapshotsService } from "../snapshots/snapshots.service.js";
 import { WorkspaceError, WorkspacesService, type Runtime } from "../workspaces/workspaces.service.js";
 import type { Conversation } from "./conversation.js";
 import { ConversationsService } from "./conversations.service.js";
@@ -20,6 +24,8 @@ export class AgentService {
     private readonly audit: AuditService,
     private readonly conversations: ConversationsService,
     private readonly workspaces: WorkspacesService,
+    private readonly snapshots: SnapshotsService,
+    private readonly store: Store,
   ) {}
 
   async run(conv: Conversation, user: string, instruction: string) {
@@ -60,6 +66,36 @@ export class AgentService {
     this.conversations.notifyList(conv.userId);
     this.audit.record("instruction", { ...base, instruction, model });
     const usage: TokenUsage = { input: 0, output: 0, cached: 0 };
+    const undo = await this.snapshots.status(rt.workspace);
+
+    // Every approved write runs between two snapshots and is recorded, so it can be undone.
+    // The change is shown right after the tool's result line.
+    let recordedChange: ServerMessage | null = null;
+    const tools: AgentTool[] = rt.tools.map((t) =>
+      !t.writes
+        ? t
+        : {
+            ...t,
+            preview: t.preview?.bind(t),
+            run: async (args) => {
+              const { result, recorded } = await this.snapshots.around(rt.workspace, rt.guard, t.name, args as Record<string, unknown>, () =>
+                t.run(args),
+              );
+              if (recorded) {
+                const change = this.store.changes.create({
+                  id: randomUUID(),
+                  conversationId: conv.id,
+                  workspaceId: rt.workspace.id,
+                  tool: t.name,
+                  ...recorded,
+                });
+                this.audit.record("change_recorded", { ...base, change: change.id, tool: t.name, files: recorded.files, createdDirs: recorded.createdDirs });
+                recordedChange = { type: "change", change: changeInfo(change) };
+              }
+              return result;
+            },
+          },
+    );
 
     const step = (s: Omit<Step, "at">) => conv.broadcast({ type: "step", step: { ...s, at: now() } });
     const gateway = new GatewayClient({
@@ -74,7 +110,7 @@ export class AgentService {
     try {
       const result = await runAgent({
         gateway,
-        tools: rt.tools,
+        tools,
         instruction,
         history: conv.history,
         model,
@@ -82,7 +118,7 @@ export class AgentService {
         signal: conv.abort.signal,
         approve: async (req) => {
           this.audit.record("approval_requested", { ...base, tool: req.tool, args: req.args, preview: req.preview });
-          const outcome = await conv.requestApproval(req);
+          const outcome = await conv.requestApproval(req, undo.available ? { available: true } : { available: false, reason: undo.reason });
           this.audit.record("approval_answered", { ...base, tool: req.tool, args: req.args, outcome });
           return outcome === "approved";
         },
@@ -95,6 +131,10 @@ export class AgentService {
           this.audit.record("agent_event", { ...base, event: e });
           const s = toStep(e);
           if (s) step(s);
+          if (e.type === "tool_result" && recordedChange) {
+            conv.broadcast(recordedChange);
+            recordedChange = null;
+          }
         },
       });
       conv.setHistory(result.history);

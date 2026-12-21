@@ -18,7 +18,8 @@ import { GatewayStatusService } from "../agent/gateway-status.service.js";
 import { AuditService } from "../audit/audit.service.js";
 import { AuthService, SESSION_COOKIE, readCookie, type Session } from "../auth/auth.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
-import { WorkspacesService } from "../workspaces/workspaces.service.js";
+import { SnapshotsService, UndoError } from "../snapshots/snapshots.service.js";
+import { WorkspaceError, WorkspacesService } from "../workspaces/workspaces.service.js";
 
 const MAX_MESSAGE_BYTES = 16 * 1024;
 const MAX_MESSAGES_PER_10S = 30;
@@ -61,6 +62,7 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly audit: AuditService,
     private readonly store: Store,
     private readonly workspaces: WorkspacesService,
+    private readonly snapshots: SnapshotsService,
   ) {}
 
   onApplicationBootstrap() {
@@ -249,11 +251,45 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
       case "approval":
         if (!conv?.answer(msg.id, msg.approved)) sink.send({ type: "error", message: "That approval is no longer open." });
         break;
+      case "undo":
+        if (conv) await this.undo(tab, conv, msg.id);
+        break;
       case "stop":
         if (!conv) break;
         this.audit.record("stop", { user: session.user, conversation: conv.id });
         conv.stop();
         break;
+    }
+  }
+
+  /** Undo one approved change of the conversation this tab shows. */
+  private async undo(tab: Tab, conv: Conversation, id: string) {
+    const { session, sink } = tab;
+    const change = this.store.changes.get(id);
+    if (!change || change.conversationId !== conv.id) return sink.send({ type: "error", message: "That change is not part of this conversation." });
+    if (change.undoneAt) return sink.send({ type: "error", message: "That change was already undone." });
+    if (conv.busy) return sink.send({ type: "error", message: "Wait until Outpost has finished, then undo." });
+
+    conv.busy = true;
+    conv.broadcast({ type: "busy", busy: true });
+    const base = { user: session.user, conversation: conv.id, change: change.id };
+    try {
+      const { workspace, guard } = await this.workspaces.guard(change.workspaceId);
+      await this.snapshots.undo(change, workspace, guard);
+      const at = this.store.changes.markUndone(change.id);
+      this.audit.record("change_undone", { ...base, workspace: workspace.name, files: change.files, createdDirs: change.createdDirs });
+      conv.broadcast({ type: "change_undone", id: change.id, at });
+    } catch (err) {
+      const known = err instanceof UndoError || err instanceof WorkspaceError;
+      if (!known) this.logger.warn(`undo failed: ${String(err)}`);
+      this.audit.record("undo_refused", { ...base, reason: known ? err.message : String(err) });
+      sink.send({
+        type: "error",
+        message: known ? err.message : "The undo failed partway, so some files may already be back. Check the files before trying again.",
+      });
+    } finally {
+      conv.busy = false;
+      conv.broadcast({ type: "busy", busy: false });
     }
   }
 

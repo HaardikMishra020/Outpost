@@ -111,6 +111,7 @@ beforeAll(async () => {
     OUTPOST_AUDIT_LOG: audit,
     // Always a temp database: never the repo's data/outpost.db.
     OUTPOST_DB: path.join(base, "data", "outpost.db"),
+    OUTPOST_SNAPSHOTS_DIR: path.join(base, "data", "snapshots"),
     OUTPOST_USERNAME: "tester",
     OUTPOST_PASSWORD_HASH: await hashPassword(PASSWORD),
     OUTPOST_PORT: String(port),
@@ -272,6 +273,7 @@ describe("Outpost server end to end", () => {
     expect(conv.conversation.workspaceId).toBe(1);
     const approval = await s.next((m) => m.type === "approval_request", 0);
     expect(approval.preview).toMatchObject({ action: "Create file", target: "First.md", detail: "hello from First" });
+    expect(approval.undo).toEqual({ available: true });
     expect(fs.existsSync(path.join(root, "First.md"))).toBe(false); // nothing before approval
 
     // Another tab sees it in the list, opens it, and gets the open approval replayed.
@@ -302,6 +304,44 @@ describe("Outpost server end to end", () => {
     await s.send({ type: "instruction", text: "" });
     await s.send({ type: "open", id: "not-a-uuid" });
     await s.next((m) => m.type === "error" && m.message === "Message not understood.", 0);
+    s.ws.close();
+  });
+
+  it("undoes an approved change, once, and only from its own conversation", async () => {
+    const s = openSocket(cookie);
+    await s.next((m) => m.type === "hello", 0);
+    await s.send({ type: "instruction", text: "Write a file named Undoable" });
+    const approval = await s.next((m) => m.type === "approval_request", 0);
+    await s.send({ type: "approval", id: approval.id, approved: true });
+    const { change } = await s.next((m) => m.type === "change", 0);
+    expect(change).toMatchObject({ tool: "write_file", files: [{ path: "Undoable.md", status: "added" }], createdDirs: [] });
+    await s.next((m) => m.type === "reply", 0);
+    await s.next((m) => m.type === "busy" && !m.busy, 0);
+    expect(fs.readFileSync(path.join(root, "Undoable.md"), "utf8")).toBe("hello from Undoable");
+
+    // Not from another conversation.
+    const other = openSocket(cookie);
+    await other.next((m) => m.type === "hello", 0);
+    await openConversation(other, firstId);
+    await other.send({ type: "undo", id: change.id });
+    await other.next((m) => m.type === "error" && m.message.includes("not part of this conversation"), 0);
+    other.ws.close();
+    expect(fs.existsSync(path.join(root, "Undoable.md"))).toBe(true);
+
+    await s.send({ type: "undo", id: change.id });
+    const undone = await s.next((m) => m.type === "change_undone", 0);
+    expect(undone.id).toBe(change.id);
+    expect(fs.existsSync(path.join(root, "Undoable.md"))).toBe(false);
+    await s.send({ type: "undo", id: change.id });
+    await s.next((m) => m.type === "error" && m.message.includes("already undone"), 0);
+
+    // The undo is part of the conversation's saved timeline.
+    const conv = s.inbox.find((m) => m.type === "conversation" && m.conversation).conversation.id;
+    const tab = openSocket(cookie);
+    await tab.next((m) => m.type === "hello", 0);
+    await openConversation(tab, conv);
+    expect(tab.inbox.filter((m) => m.type === "change" || m.type === "change_undone").map((m) => m.type)).toEqual(["change", "change_undone"]);
+    tab.ws.close();
     s.ws.close();
   });
 
@@ -342,8 +382,8 @@ describe("Outpost server end to end", () => {
     cookie = await loginCookie("tester", PASSWORD); // sessions are in memory: log in again
     const t = openSocket(cookie);
     const list = await t.next((m) => m.type === "conversation_list", 0);
-    expect(list.items.map((c: any) => c.id)).toEqual([firstId]);
-    expect(list.items[0].tokens.input).toBeGreaterThanOrEqual(400);
+    const first = list.items.find((c: any) => c.id === firstId);
+    expect(first.tokens.input).toBeGreaterThanOrEqual(400);
 
     await t.send({ type: "open", id: firstId });
     const busy = await t.next((m) => m.type === "busy", 0);
@@ -374,7 +414,7 @@ describe("Outpost server end to end", () => {
     const mark = s.inbox.length;
     expect((await api("DELETE", `/api/conversations/${firstId}`, cookie)).status).toBe(200);
     await s.next((m) => m.type === "conversation" && m.conversation === null, mark);
-    await s.next((m) => m.type === "conversation_list" && m.items.length === 0, mark);
+    await s.next((m) => m.type === "conversation_list" && !m.items.some((c: any) => c.id === firstId), mark);
     expect((await api("GET", `/api/conversations/${firstId}/export`, cookie)).status).toBe(404);
     s.ws.close();
   });
@@ -602,6 +642,8 @@ describe("Outpost server end to end", () => {
       "reply",
       "model_changed",
       "admin_workspace_created",
+      "change_recorded",
+      "change_undone",
       "admin_workspace_updated",
       "file_viewed",
       "conversation_deleted",

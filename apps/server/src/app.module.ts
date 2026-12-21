@@ -9,6 +9,7 @@ import { AuthController } from "./auth/auth.controller.js";
 import { AuthService } from "./auth/auth.service.js";
 import { CONFIG, type ServerConfig } from "./config.js";
 import { Store } from "./db/store.js";
+import { SnapshotsService } from "./snapshots/snapshots.service.js";
 import { FilesController } from "./workspaces/files.controller.js";
 import { WorkspacesService } from "./workspaces/workspaces.service.js";
 import { WsServer } from "./ws/ws.server.js";
@@ -30,6 +31,7 @@ export class AppModule {
         AuditService,
         ConversationsService,
         WorkspacesService,
+        SnapshotsService,
         AgentService,
         GatewayStatusService,
         WsServer,

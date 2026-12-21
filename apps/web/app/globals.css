@@ -253,3 +253,11 @@ a.button:hover { border-color: var(--muted); }
 .add-workspace .wide { grid-column: span 1; }
 .add-workspace button { justify-self: start; }
 @media (max-width: 640px) { .add-workspace { grid-template-columns: 1fr; } }
+
+/* ---------- changes and undo ---------- */
+.change { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; border: 1px solid var(--line); border-left: 3px solid var(--ok); border-radius: 8px; padding: 8px 12px; background: var(--panel); font-size: 13.5px; }
+.change ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; min-width: 0; }
+.change code { font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+.change button { font-size: 13px; padding: 3px 10px; flex-shrink: 0; }
+.change.undone { border-left-color: var(--line); opacity: 0.7; }
+.change.undone code { text-decoration: line-through; }
