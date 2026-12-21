@@ -56,6 +56,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     cookieSecure: (env.OUTPOST_COOKIE_SECURE ?? (host === "127.0.0.1" || host === "localhost" ? "false" : "true")) === "true",
     sessionHours: Number(env.OUTPOST_SESSION_HOURS ?? 8),
     approvalSeconds: Number(env.OUTPOST_APPROVAL_SECONDS ?? 300),
+    /** How often the server pings browser sockets; one that misses a ping is closed. */
+    wsHeartbeatMs: Number(env.OUTPOST_WS_HEARTBEAT_MS ?? 30_000),
     /** Offer the Filesystem MCP server's tools (read, write, edit, move ...) through the bridge. */
     mcpFilesystem: (env.OUTPOST_MCP_FILESYSTEM ?? "true") !== "false",
     /** File types the agent may create or change, e.g. "txt,md,csv". */

@@ -81,6 +81,7 @@ beforeAll(async () => {
       OUTPOST_PASSWORD_HASH: await hashPassword(PASSWORD),
       OUTPOST_PORT: String(port),
       OUTPOST_WEB_DIR: path.join(base, "no-web"),
+      OUTPOST_WS_HEARTBEAT_MS: "300",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -170,6 +171,28 @@ describe("Outpost server end to end", () => {
   it("refuses the WebSocket without login, or from another origin", async () => {
     expect(await refusedStatus(null)).toBe(401);
     expect(await refusedStatus(cookie, "https://evil.example")).toBe(403);
+  });
+
+  it("keeps an idle, healthy socket open across several heartbeats", async () => {
+    const s = openSocket(cookie);
+    await s.next((m) => m.type === "hello");
+    let pings = 0;
+    let closed: number | null = null;
+    s.ws.on("ping", () => pings++);
+    s.ws.on("close", (code) => (closed = code));
+    await new Promise((r) => setTimeout(r, 1_500)); // 5 heartbeats of 300 ms
+    expect(closed).toBeNull();
+    expect(pings).toBeGreaterThanOrEqual(3);
+    s.ws.close();
+  });
+
+  it("closes a socket that stops answering pings", async () => {
+    const s = openSocket(cookie);
+    await s.next((m) => m.type === "hello");
+    // Stop the automatic pong reply, as a frozen or vanished browser would.
+    (s.ws as any).pong = () => undefined;
+    const code = await new Promise<number>((r) => s.ws.on("close", r));
+    expect(code).toBe(1006);
   });
 
   it("runs an instruction with an approval, and creates the folder", async () => {

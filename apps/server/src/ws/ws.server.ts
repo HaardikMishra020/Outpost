@@ -55,22 +55,24 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
     const server = this.adapterHost.httpAdapter.getHttpServer();
     server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => this.onUpgrade(req, socket, head));
 
-    const alive = new WeakMap<WebSocket, boolean>();
-    this.wss.on("connection", (ws) => {
-      alive.set(ws, true);
-      ws.on("pong", () => alive.set(ws, true));
-    });
+    // Ping every socket; one that has not answered the previous ping is dead.
+    // (Sockets are marked alive in onConnection: with noServer and a handleUpgrade
+    // callback, ws never emits "connection", so a listener there would never run.)
     this.heartbeat = setInterval(() => {
       for (const ws of this.wss.clients) {
-        if (!alive.get(ws)) ws.terminate();
-        else {
-          alive.set(ws, false);
+        if (this.alive.get(ws) === false) {
+          this.logger.warn("closing a socket that stopped answering pings");
+          ws.terminate();
+        } else {
+          this.alive.set(ws, false);
           ws.ping();
         }
       }
-    }, 30_000);
+    }, this.cfg.wsHeartbeatMs);
     this.heartbeat.unref();
   }
+
+  private readonly alive = new WeakMap<WebSocket, boolean>();
 
   onModuleDestroy() {
     clearInterval(this.heartbeat);
@@ -92,6 +94,9 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   private onConnection(ws: WebSocket, session: Session) {
+    this.alive.set(ws, true);
+    ws.on("pong", () => this.alive.set(ws, true));
+
     const conv = this.agent.conversationFor(session.token, session.user);
     const sink = { send: (msg: ServerMessage) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg)) };
     conv.attach(sink);
