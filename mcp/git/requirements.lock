@@ -21,7 +21,7 @@ pydantic==2.14.4
 pydantic_core==2.50.5
 PyJWT==2.15.1
 python-multipart==0.0.37
-pywin32==312
+pywin32==312 ; sys_platform == "win32"
 referencing==0.37.0
 rpds-py==2026.9.1
 smmap==5.0.3

@@ -125,6 +125,26 @@ describe("undo snapshots", () => {
     expect(read(".env")).toBe("SECRET=2"); // untouched by undo
   });
 
+  it("leaves nested repositories out, even one with no commit yet", async () => {
+    for (const repo of ["fresh", "older/with-commit"]) {
+      fs.mkdirSync(path.join(root, repo), { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: path.join(root, repo) });
+      write(`${repo}/inner.md`, "inner");
+    }
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "add", "-A"], { cwd: path.join(root, "older/with-commit") });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "x"], {
+      cwd: path.join(root, "older/with-commit"),
+    });
+    const c = await change("write_file", { path: "outside.md" }, () => {
+      write("outside.md", "O");
+      write("fresh/inner.md", "changed inside a nested repository");
+    });
+    expect(c.files).toEqual([{ path: "outside.md", status: "added" }]);
+    await svc.undo(c, ws, guard);
+    expect(has("outside.md")).toBe(false);
+    expect(read("fresh/inner.md")).toBe("changed inside a nested repository"); // not covered, never touched
+  });
+
   it("undoes a deleted folder, empty folders included", async () => {
     write("drafts/a.md", "A");
     write("drafts/sub/b.md", "B");

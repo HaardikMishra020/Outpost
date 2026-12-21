@@ -11,6 +11,7 @@ An agent that lives on a server, takes plain-language instructions from a browse
 | `apps/server` | NestJS (Fastify): login, WebSocket, conversations, approvals, audit log; serves the page |
 | `apps/web` | Next.js chat page, built as static files that the server serves |
 | `spikes/01-gateway-tool` | Command-line version of the loop, for quick checks against the gateway |
+| `deploy` | Linux server install (`install.sh`), the hardened systemd unit, and Docker files for the Linux check and an install rehearsal |
 
 ## Set up
 
@@ -175,6 +176,101 @@ Each server needs a policy in `mcp.json` before any of its tools is offered. The
 
 The Git server's environment turns off what a repository's own `.git/config` could make git run, such as an `fsmonitor` command on every `git status`, hooks, external diff programs and network access.
 
+## Run on a Linux server
+
+Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd (see "Linux check" below). Outpost runs as the limited user `outpost`, under a sandboxed systemd service, and listens on `127.0.0.1` only. Browsers reach it through a tunnel or VPN, which is set up separately.
+
+**What it needs on the server:**
+
+- Node.js 24 or newer. The official Linux build also needs `libatomic1` on minimal Ubuntu and Debian images.
+- git, python3 and python3-venv (Python 3.10 or newer).
+- About 1.5 GB of disk while building.
+
+On Ubuntu:
+
+```bash
+sudo apt install git python3 python3-venv libatomic1
+```
+
+**Copy the code over.** The repo has no remote yet, so pack it on the laptop:
+
+```powershell
+git archive --format=tar.gz -o outpost.tar.gz HEAD
+```
+
+Copy `outpost.tar.gz` to the server (for example with `scp`), then unpack it into a new folder and run the installer:
+
+```bash
+mkdir outpost-src && tar -xzf outpost.tar.gz -C outpost-src && cd outpost-src && sudo ./deploy/install.sh
+```
+
+**What the installer sets up:**
+
+| Path | What | Owner |
+| --- | --- | --- |
+| `/opt/outpost` | The code, built as the `outpost` user and installed read-only | root |
+| `/etc/outpost/outpost.env` | Settings and the gateway key (mode 0640) | root, readable by outpost |
+| `/var/lib/outpost` | Database and undo snapshots | outpost |
+| `/var/log/outpost` | Audit log | outpost |
+| `/srv/outpost` | The workspace root; `/srv/outpost/main` is the first workspace | outpost |
+
+It also installs the `outpost` systemd service and the `outpost-admin` helper. The Git MCP server is installed from ready-made wheels only, so no package code runs while installing.
+
+**The first time:**
+
+1. Make the first admin's password hash and copy the line it prints:
+
+   ```bash
+   sudo outpost-admin hash-password
+   ```
+
+2. Open `/etc/outpost/outpost.env` and set `AI_GATEWAY_KEY`, `OUTPOST_USERNAME` and `OUTPOST_PASSWORD_HASH`:
+
+   ```bash
+   sudo editor /etc/outpost/outpost.env
+   ```
+
+3. Start the service:
+
+   ```bash
+   sudo systemctl start outpost
+   ```
+
+**Day to day:**
+
+- **Logs:** `journalctl -u outpost`. The audit log is `/var/log/outpost/audit.jsonl`.
+- **Update:** unpack the new version and run `install.sh` again. If the new version doesn't start, the installer puts the previous one back.
+- **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]`.
+- **Back up** `/var/lib/outpost` and `/etc/outpost`.
+- **Workspaces outside `/srv/outpost`:** add the folder to `OUTPOST_WORKSPACE_ROOTS`. Also add it to `ReadWritePaths` with `sudo systemctl edit outpost`, otherwise the sandbox keeps it read-only.
+
+**The service's sandbox.** `systemd-analyze security outpost` rates it 1.3 ("OK"; 0 is best, 10 worst). It:
+
+- runs with no capabilities and can't gain any;
+- has a system-call filter;
+- has a read-only system, with no home folders and private `/tmp` and devices;
+- can write only its own data, log and workspace folders;
+- is limited to 1 GB of memory and 256 tasks.
+
+**Behind a tunnel or proxy.** Every request reaches Outpost from 127.0.0.1, so set two things in the env file:
+
+- **`OUTPOST_PUBLIC_ORIGINS`:** the tunnel's https address. This also turns on `Secure` cookies and HSTS.
+- **`OUTPOST_TRUST_PROXY=true`:** each browser's own address is then used for the login limit and the audit log. Outpost reads the forwarded address only from requests that come from this machine.
+
+Without the second, every sign-in shares one attempt limit; the server warns about this at start-up.
+
+**Linux check** (on the laptop, with Docker): this builds Outpost and runs every test on Linux as a non-root user.
+
+```powershell
+docker build -f deploy/linux-check.Dockerfile -t outpost-linux-check .
+```
+
+```powershell
+docker run --rm outpost-linux-check
+```
+
+`deploy/rehearse.Dockerfile` is a stand-in Ubuntu 24.04 server with systemd, for trying `install.sh`; how to run it is at the top of the file.
+
 ## Security in this build
 
 - **Path guard inside every tool:** real paths only, so `..`, symlinks and junctions can't escape. Protected names are refused and hidden: `.env`, `.git`, `.ssh`, key files.
@@ -191,13 +287,14 @@ The Git server's environment turns off what a repository's own `.git/config` cou
 - **Database:** `data/outpost.db` must be outside every workspace root (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
-- **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it and list its address in `OUTPOST_PUBLIC_ORIGINS`.
+- **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it, list its address in `OUTPOST_PUBLIC_ORIGINS` and set `OUTPOST_TRUST_PROXY=true`.
+- **On a Linux server:** a limited user, read-only code and a sandboxed systemd service (see "Run on a Linux server").
 - **Audit log:** every login, instruction, AI answer, approval, result, recorded change, undo, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
 
 - **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
 
-Not yet in place: making 2FA required (for admins), limiting the admin pages to the VPN, running as a limited service user. These are in build step 6 of the plan.
+Not yet in place: the tunnel or VPN itself (to be chosen), limiting the admin pages to it, making 2FA required for admins, and a security sign-off before the page is opened to anyone.
 
 ## Tests
 
@@ -205,7 +302,7 @@ Not yet in place: making 2FA required (for admins), limiting the admin pages to 
 pnpm test
 ```
 
-This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 89 server tests (9 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 92 server tests (10 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

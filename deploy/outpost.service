@@ -1,0 +1,62 @@
+# Outpost as a systemd service, run by a limited user. Installed by deploy/install.sh,
+# which fills in @NODE@. Workspaces outside /srv/outpost need their folder added to
+# ReadWritePaths (systemctl edit outpost), as well as to OUTPOST_WORKSPACE_ROOTS.
+[Unit]
+Description=Outpost (remote server agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=outpost
+Group=outpost
+WorkingDirectory=/opt/outpost
+# Paths are fixed here so they match the sandbox below; choices and secrets live in the env file.
+Environment=NODE_ENV=production
+Environment=OUTPOST_ENV_FILE=/etc/outpost/outpost.env
+Environment=OUTPOST_DB=/var/lib/outpost/outpost.db
+Environment=OUTPOST_SNAPSHOTS_DIR=/var/lib/outpost/snapshots
+Environment=OUTPOST_AUDIT_LOG=/var/log/outpost/audit.jsonl
+ExecStart=@NODE@ /opt/outpost/apps/server/dist/main.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0027
+
+# The code is read-only; only these may be written.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/outpost /var/log/outpost /srv/outpost
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+# No way to gain privileges, and none to start with.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# Local sockets (MCP servers) and the network (the AI gateway, the tunnel).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Limits, so a runaway can't take the machine down.
+MemoryMax=1G
+TasksMax=256
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

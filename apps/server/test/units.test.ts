@@ -490,6 +490,25 @@ describe("config", () => {
     expect(() => loadConfig(noRoot)).toThrow(/OUTPOST_WORKSPACE_ROOTS/);
     expect(loadConfig({ ...noRoot, OUTPOST_WORKSPACE_ROOTS: roots[0] }).firstWorkspace).toBeNull();
   });
+  it("turns on Secure cookies for an https address, and trusts a proxy only when asked", () => {
+    expect(loadConfig(base)).toMatchObject({ cookieSecure: false, trustProxy: false });
+    const tunnel = loadConfig({ ...base, OUTPOST_PUBLIC_ORIGINS: "https://outpost.example.ts.net", OUTPOST_TRUST_PROXY: "true" });
+    expect(tunnel).toMatchObject({ cookieSecure: true, trustProxy: true });
+    expect(loadConfig({ ...base, OUTPOST_PUBLIC_ORIGINS: "https://x.example", OUTPOST_COOKIE_SECURE: "false" }).cookieSecure).toBe(false);
+    expect(loadConfig({ ...base, OUTPOST_HOST: "10.0.0.5" }).cookieSecure).toBe(true);
+  });
+
+  it("believes X-Forwarded-For only from this machine", async () => {
+    const { default: Fastify } = await import("fastify");
+    const app = Fastify({ trustProxy: ["127.0.0.1", "::1"] });
+    app.get("/ip", (req) => ({ ip: req.ip }));
+    const ip = async (remoteAddress: string) =>
+      (await app.inject({ url: "/ip", remoteAddress, headers: { "x-forwarded-for": "203.0.113.7" } })).json().ip;
+    expect(await ip("127.0.0.1")).toBe("203.0.113.7");
+    expect(await ip("198.51.100.2")).toBe("198.51.100.2"); // not from this machine: the header is ignored
+    await app.close();
+  });
+
   it("allows only local origins unless public ones are listed", () => {
     const cfg = loadConfig({ ...base, OUTPOST_PORT: "3000" });
     expect(cfg.allowedOrigins.has("http://localhost:3000")).toBe(true);

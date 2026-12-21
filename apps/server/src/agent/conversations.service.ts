@@ -38,7 +38,7 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
 
   onModuleDestroy() {
     clearInterval(this.cleanupTimer);
-    for (const c of this.live.values()) c.stop();
+    for (const c of this.live.values()) c.shutdown("Outpost was shut down while this instruction was running, so it was stopped.");
   }
 
   /** Called with a user id whenever that user's list changed. */

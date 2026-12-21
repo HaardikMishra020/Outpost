@@ -26,7 +26,8 @@ async function bootstrap() {
 
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule.forConfig(cfg),
-    new FastifyAdapter({ bodyLimit: 64 * 1024, trustProxy: false }),
+    // Forwarded addresses are believed only from a proxy on this machine (OUTPOST_TRUST_PROXY).
+    new FastifyAdapter({ bodyLimit: 64 * 1024, trustProxy: cfg.trustProxy ? ["127.0.0.1", "::1"] : false }),
     { logger: ["log", "warn", "error"] },
   );
   await app.register(fastifyCookie);
@@ -55,6 +56,11 @@ async function bootstrap() {
   app.enableShutdownHooks();
   await app.listen(cfg.port, cfg.host);
   logger.log(`Open http://${cfg.host === "127.0.0.1" ? "localhost" : cfg.host}:${cfg.port}`);
+  const proxied = [...cfg.allowedOrigins].some((o) => o.startsWith("https://"));
+  if (proxied && !cfg.trustProxy) {
+    logger.warn("OUTPOST_PUBLIC_ORIGINS has an https address but OUTPOST_TRUST_PROXY is off: behind a tunnel every login comes from 127.0.0.1 and shares one attempt limit.");
+  }
+  if (proxied && !cfg.cookieSecure) logger.warn("OUTPOST_COOKIE_SECURE is off although the page is reached over https.");
   if (cfg.host !== "127.0.0.1" && cfg.host !== "localhost") {
     logger.warn(`Listening on ${cfg.host}: make sure only the tunnel or VPN can reach this port.`);
   }

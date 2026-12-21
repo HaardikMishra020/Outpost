@@ -96,8 +96,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     mcpConfig: path.resolve(env.OUTPOST_MCP_CONFIG?.trim() || path.join(REPO_ROOT, "mcp.json")),
     /** The longest the admin page may keep conversations. */
     maxRetentionDays,
-    /** Secure cookies need HTTPS; on plain http://localhost turn this off. */
-    cookieSecure: (env.OUTPOST_COOKIE_SECURE ?? (host === "127.0.0.1" || host === "localhost" ? "false" : "true")) === "true",
+    /**
+     * Secure cookies need HTTPS. On by default when the page is reached over https (a tunnel
+     * or proxy in front) or Outpost listens on a non-local address; off for plain http://localhost.
+     */
+    cookieSecure:
+      (env.OUTPOST_COOKIE_SECURE?.trim() ||
+        (publicOrigins.some((o) => o.startsWith("https://")) || !(host === "127.0.0.1" || host === "localhost") ? "true" : "false")) === "true",
+    /**
+     * Behind a tunnel or proxy on this machine every request comes from 127.0.0.1, so the
+     * login limit (per IP) would lock everyone out at once. With this on, the client address
+     * is read from X-Forwarded-For, but only when the request itself comes from this machine.
+     */
+    trustProxy: (env.OUTPOST_TRUST_PROXY ?? "false").trim() === "true",
     sessionHours: Number(env.OUTPOST_SESSION_HOURS ?? 8),
     approvalSeconds: Number(env.OUTPOST_APPROVAL_SECONDS ?? 300),
     /** How often the server pings browser sockets; one that misses a ping is closed. */

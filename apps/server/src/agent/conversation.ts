@@ -90,6 +90,8 @@ export class Conversation {
   }
 
   broadcast(msg: ServerMessage) {
+    // After a shutdown was recorded, a run winding down must not add to the saved timeline.
+    if (this.shutDown) return;
     if (TIMELINE.has(msg.type)) {
       this.timeline.push(msg);
       if (this.timeline.length > MAX_TIMELINE) this.timeline.splice(0, this.timeline.length - MAX_TIMELINE);
@@ -165,6 +167,26 @@ export class Conversation {
   /** Stop: reject everything waiting and abort the running instruction. */
   stop() {
     for (const id of [...this.pending.keys()]) this.settle(id, "stopped");
+    this.abort?.abort();
+  }
+
+  private shutDown = false;
+
+  /**
+   * The server is shutting down (e.g. systemctl restart): record it the same way
+   * as after a crash, right away and saved, then stop the run quietly.
+   */
+  shutdown(note: string) {
+    const open = [...this.pending];
+    this.pending.clear();
+    for (const [id, p] of open) {
+      clearTimeout(p.timer);
+      this.broadcast({ type: "approval_closed", id, outcome: "expired" });
+    }
+    if (this.busy) this.broadcast({ type: "reply", status: "stopped", text: note, at: new Date().toISOString() });
+    this.shutDown = true;
+    // Let the waiting run end; nothing it does from here is recorded or sent.
+    for (const [, p] of open) p.resolve("stopped");
     this.abort?.abort();
   }
 

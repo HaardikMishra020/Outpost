@@ -441,7 +441,7 @@ describe("Outpost server end to end", () => {
     expect(busy.busy).toBe(false);
     expect(t.inbox.filter((m) => m.type === "user_message")).toHaveLength(3);
     expect(t.inbox.find((m) => m.type === "approval_closed" && m.id === approval.id)?.outcome).toBe("expired");
-    expect(t.inbox.filter((m) => m.type === "reply").at(-1)).toMatchObject({ status: "stopped", text: expect.stringMatching(/restarted/) });
+    expect(t.inbox.filter((m) => m.type === "reply").at(-1)).toMatchObject({ status: "stopped", text: expect.stringMatching(/restarted|shut down/) });
 
     await t.send({ type: "approval", id: approval.id, approved: true });
     await t.next((m) => m.type === "error" && m.message.includes("no longer open"), 0);

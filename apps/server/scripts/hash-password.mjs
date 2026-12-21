@@ -2,28 +2,43 @@
 //   pnpm --filter @outpost/server hash-password
 import { hashPassword } from "../dist/auth/password.js";
 
+// Reads one line without echoing it. Keeps what arrives after the line break for the next
+// read, so piped input ("pass\npass\n") works as well as typing.
+let pending = "";
 const read = (prompt) =>
   new Promise((resolve) => {
     process.stdout.write(prompt);
     const stdin = process.stdin;
-    if (stdin.isTTY) stdin.setRawMode(true);
-    let value = "";
+    const take = () => {
+      const i = pending.search(/\r|\n/);
+      if (i < 0) return false;
+      const line = pending.slice(0, i);
+      pending = pending.slice(pending[i] === "\r" && pending[i + 1] === "\n" ? i + 2 : i + 1);
+      if (stdin.isTTY) stdin.setRawMode(false);
+      stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.pause();
+      process.stdout.write("\n");
+      resolve(line);
+      return true;
+    };
     const onData = (buf) => {
       for (const ch of buf.toString("utf8")) {
-        if (ch === "\r" || ch === "\n") {
-          if (stdin.isTTY) stdin.setRawMode(false);
-          stdin.off("data", onData);
-          stdin.pause();
-          process.stdout.write("\n");
-          return resolve(value);
-        }
         if (ch === "\u0003") process.exit(130); // Ctrl+C
-        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
-        else value += ch;
+        if (ch === "\u007f" || ch === "\b") pending = pending.slice(0, -1);
+        else pending += ch;
       }
+      take();
     };
+    const onEnd = () => {
+      pending += "\n";
+      take();
+    };
+    if (take()) return;
+    if (stdin.isTTY) stdin.setRawMode(true);
     stdin.resume();
     stdin.on("data", onData);
+    stdin.on("end", onEnd);
   });
 
 const first = await read("New password (12+ characters): ");

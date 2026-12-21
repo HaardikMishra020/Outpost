@@ -1,0 +1,14 @@
+# Never send secrets or local state into an image.
+.env
+.env.*
+!.env.example
+.dev-credentials
+data/
+logs/
+**/node_modules/
+**/dist/
+**/.next/
+**/out/
+**/*.tsbuildinfo
+mcp/*/.venv/
+.git/

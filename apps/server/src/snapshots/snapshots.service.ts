@@ -198,7 +198,10 @@ export class SnapshotsService implements OnModuleInit {
 
   /** Commit the workspace as it is now; reuses the last commit when nothing changed. */
   private async snapshot(repo: Repo, message: string): Promise<string> {
-    await this.git(repo, ["add", "--all", "--force", "--ignore-errors", "--", ".", ...EXCLUDE]);
+    // Nested repositories are left out: git would add them as links to their own history,
+    // and fails outright on one with no commit yet.
+    const nested = (await nestedRepos(repo.workTree)).map((rel) => `:(exclude,literal)${rel}`);
+    await this.git(repo, ["add", "--all", "--force", "--ignore-errors", "--", ".", ...EXCLUDE, ...nested]);
     const tree = (await this.git(repo, ["write-tree"])).trim();
     const head = (await this.git(repo, ["rev-parse", "-q", "--verify", "HEAD"]).catch(() => "")).trim();
     if (head && (await this.git(repo, ["rev-parse", `${head}^{tree}`])).trim() === tree) return head;
@@ -316,6 +319,23 @@ async function removeEmptyTree(dir: string) {
 }
 
 /** Files and bytes in a folder (skipping .git and protected names), stopping once over the limits. */
+/** Folders below the root that are git repositories of their own (they have a .git), relative, with "/". */
+async function nestedRepos(root: string): Promise<string[]> {
+  const found: string[] = [];
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    if (dir !== root && entries.some((e) => e.name === ".git")) {
+      found.push(path.relative(root, dir).split(path.sep).join("/"));
+      return;
+    }
+    for (const e of entries) {
+      if (e.isDirectory() && !e.isSymbolicLink() && e.name !== ".git") await walk(path.join(dir, e.name));
+    }
+  };
+  await walk(root);
+  return found;
+}
+
 async function measure(root: string): Promise<{ files: number; bytes: number }> {
   const total = { files: 0, bytes: 0 };
   const walk = async (dir: string): Promise<void> => {
