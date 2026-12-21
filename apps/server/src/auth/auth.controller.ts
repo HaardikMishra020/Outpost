@@ -4,7 +4,9 @@ import { z } from "zod";
 import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
 import { WsServer } from "../ws/ws.server.js";
+import { ConversationsService } from "../agent/conversations.service.js";
 import { AuthService, SESSION_COOKIE } from "./auth.service.js";
+import { requireSession } from "./guards.js";
 
 const LoginBody = z.object({
   username: z.string().min(1).max(100),
@@ -18,18 +20,12 @@ export class AuthController {
     private readonly auth: AuthService,
     private readonly audit: AuditService,
     private readonly ws: WsServer,
+    private readonly conversations: ConversationsService,
   ) {}
-
-  /** State-changing requests must come from our own page (on top of SameSite=Strict). */
-  private requireOrigin(req: FastifyRequest) {
-    const origin = req.headers.origin;
-    if (!origin || !this.cfg.allowedOrigins.has(origin)) throw new HttpException("Origin not allowed.", 403);
-  }
 
   @Post("login")
   @HttpCode(200)
   async login(@Req() req: FastifyRequest, @Res({ passthrough: true }) res: FastifyReply, @Body() body: unknown) {
-    this.requireOrigin(req);
     const parsed = LoginBody.safeParse(body);
     if (!parsed.success) throw new HttpException("Username and password are required.", 400);
 
@@ -46,26 +42,26 @@ export class AuthController {
       path: "/",
       maxAge: this.cfg.sessionHours * 3600,
     });
-    return { user: result.session.user };
+    return { user: result.session.user, role: result.session.role };
   }
 
   @Post("logout")
   @HttpCode(200)
   logout(@Req() req: FastifyRequest, @Res({ passthrough: true }) res: FastifyReply) {
-    this.requireOrigin(req);
     const token = req.cookies[SESSION_COOKIE];
     const session = this.auth.validate(token);
     if (session) this.audit.record("logout", { user: session.user });
     if (token) this.ws.closeSession(token);
     this.auth.logout(token);
+    // Logging out of the last session stops anything still running for that user.
+    if (session && this.auth.sessionsOf(session.userId).length === 0) this.conversations.stopAllOf(session.userId);
     res.clearCookie(SESSION_COOKIE, { path: "/" });
     return { ok: true };
   }
 
   @Get("me")
   me(@Req() req: FastifyRequest) {
-    const session = this.auth.validate(req.cookies[SESSION_COOKIE]);
-    if (!session) throw new HttpException("Not logged in.", 401);
-    return { user: session.user };
+    const session = requireSession(this.auth, req);
+    return { user: session.user, role: session.role };
   }
 }

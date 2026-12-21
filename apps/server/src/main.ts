@@ -32,6 +32,14 @@ async function bootstrap() {
   await app.register(fastifyCookie);
 
   const fastify = app.getHttpAdapter().getInstance();
+  // Every state-changing API request must come from our own page (on top of SameSite=Strict cookies).
+  fastify.addHook("onRequest", async (req, reply) => {
+    if (!req.url.startsWith("/api/") || req.method === "GET" || req.method === "HEAD") return;
+    const origin = req.headers.origin;
+    if (!origin || !cfg.allowedOrigins.has(origin)) {
+      return reply.code(403).send({ statusCode: 403, message: "Origin not allowed." });
+    }
+  });
   fastify.addHook("onSend", async (_req, reply, payload) => {
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) reply.header(k, v);
     if (cfg.cookieSecure) reply.header("strict-transport-security", "max-age=31536000");

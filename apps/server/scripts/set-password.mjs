@@ -1,0 +1,73 @@
+// Set a user's password (and optionally make them an active admin) directly in the database.
+// For the machine's operator: e.g. when the only admin forgot their password.
+//   pnpm set-password <username> [--admin]
+// Creates the user if it does not exist. The password is typed, never echoed or stored in plain text.
+import { DatabaseSync } from "node:sqlite";
+import { hashPassword } from "../dist/auth/password.js";
+import { loadConfig } from "../dist/config.js";
+import { Database } from "../dist/db/database.js";
+
+const [username, flag] = process.argv.slice(2);
+if (!username || (flag && flag !== "--admin")) {
+  console.error("Usage: pnpm set-password <username> [--admin]");
+  process.exit(1);
+}
+
+const read = (prompt) =>
+  new Promise((resolve) => {
+    process.stdout.write(prompt);
+    const stdin = process.stdin;
+    if (stdin.isTTY) stdin.setRawMode(true);
+    let value = "";
+    const onData = (buf) => {
+      for (const ch of buf.toString("utf8")) {
+        if (ch === "\r" || ch === "\n") {
+          if (stdin.isTTY) stdin.setRawMode(false);
+          stdin.off("data", onData);
+          stdin.pause();
+          process.stdout.write("\n");
+          return resolve(value);
+        }
+        if (ch === "\u0003") process.exit(130); // Ctrl+C
+        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+        else value += ch;
+      }
+    };
+    stdin.resume();
+    stdin.on("data", onData);
+  });
+
+const cfg = loadConfig();
+if (cfg.dbFile === ":memory:") {
+  console.error("OUTPOST_DB is :memory:; nothing to change.");
+  process.exit(1);
+}
+const first = await read(`New password for ${username} (12+ characters): `);
+const second = await read("Repeat it: ");
+if (first !== second) {
+  console.error("The passwords do not match.");
+  process.exit(1);
+}
+let hash;
+try {
+  hash = await hashPassword(first);
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
+
+new Database(cfg.dbFile).close(); // creates or migrates the file
+const db = new DatabaseSync(cfg.dbFile);
+const now = new Date().toISOString();
+const existing = db.prepare("SELECT id, role FROM users WHERE username = ?").get(username);
+if (existing) {
+  const role = flag ? "admin" : existing.role;
+  db.prepare("UPDATE users SET password_hash = ?, role = ?, disabled = CASE WHEN ? THEN 0 ELSE disabled END, updated_at = ? WHERE id = ?")
+    .run(hash, role, flag ? 1 : 0, now, existing.id);
+  console.log(`Password changed for ${username}${flag ? " (now an active admin)" : ""}. Restart Outpost to end their open sessions.`);
+} else {
+  db.prepare("INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .run(username, hash, flag ? "admin" : "user", now, now);
+  console.log(`Created ${flag ? "admin" : "user"} ${username}.`);
+}
+db.close();

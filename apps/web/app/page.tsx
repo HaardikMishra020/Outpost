@@ -2,7 +2,7 @@
 
 import type { Step } from "@outpost/shared";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { useOutpost, type Approval } from "./useOutpost";
+import { api, formatTokens, useOutpost, type Approval } from "./useOutpost";
 
 const EXAMPLES = [
   "What is in the folder?",
@@ -24,6 +24,7 @@ const STEP_ICON: Record<Step["kind"], string> = {
 export default function Home() {
   const o = useOutpost();
   const [text, setText] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -47,127 +48,238 @@ export default function Home() {
     await fetch("/api/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
     window.location.replace("/login/");
   };
+  const [notice, setNotice] = useState<string | null>(null);
+  const act = async (fn: () => Promise<unknown>) => {
+    setNotice(null);
+    try {
+      await fn();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const rename = () => {
+    if (!o.current) return;
+    const title = window.prompt("Name this conversation:", o.current.title)?.trim();
+    if (title) void act(() => api("PATCH", `/api/conversations/${o.current!.id}`, { title }));
+  };
+  const remove = () => {
+    if (!o.current) return;
+    const ok = window.confirm(`Delete "${o.current.title}" for good? This cannot be undone.`);
+    if (ok) void act(() => api("DELETE", `/api/conversations/${o.current!.id}`));
+  };
+  const openConversation = (id: string) => {
+    o.open(id);
+    setMenuOpen(false);
+  };
+  const startNew = () => {
+    o.newConversation();
+    setMenuOpen(false);
+    inputRef.current?.focus();
+  };
 
   const gatewayState = !o.gateway ? "wait" : o.gateway.usable ? "ok" : "bad";
 
   return (
-    <div className="app">
-      <header className="top">
-        <span className="brand">Outpost</span>
-        <span className="meta">
-          {o.hello && (
-            <>
+    <div className={`shell ${menuOpen ? "menu-open" : ""}`}>
+      <aside className="sidebar" aria-label="Conversations">
+        <button className="primary new" onClick={startNew} disabled={o.connection !== "open"}>
+          + New conversation
+        </button>
+        <nav className="conversations">
+          {o.list.length === 0 && <p className="muted small">Saved conversations appear here.</p>}
+          {o.list.map((c) => (
+            <button
+              key={c.id}
+              className={`conv ${c.id === o.currentId ? "active" : ""}`}
+              onClick={() => openConversation(c.id)}
+              aria-current={c.id === o.currentId ? "true" : undefined}
+            >
+              <span className="title">
+                {c.busy && <span className="pulse" title="Working" />}
+                {c.title}
+              </span>
+              <span className="sub">
+                {timeAgo(c.updatedAt)} · {c.model} · {formatTokens(c.tokens.input + c.tokens.output)} tokens
+              </span>
+            </button>
+          ))}
+        </nav>
+        {o.hello && (
+          <p className="muted small keep">
+            Kept on this server until deleted, or after {o.hello.role === "admin" ? "the" : "the admin's"} retention period of no use.
+          </p>
+        )}
+      </aside>
+
+      <div className="app">
+        <header className="top">
+          <button className="menu" onClick={() => setMenuOpen((v) => !v)} aria-label="Show conversations">
+            ☰
+          </button>
+          <span className="brand">Outpost</span>
+          <span className="meta">
+            {o.hello && (
               <span title="The only folder Outpost may touch">
                 Folder <code>{o.hello.root}</code>
               </span>
-              <span>Model {o.hello.model}</span>
-            </>
-          )}
-          <span title={o.gateway?.reason ?? undefined}>
-            <span className={`dot ${gatewayState}`} />
-            AI {gatewayState === "ok" ? "ready" : gatewayState === "bad" ? "unavailable" : "checking"}
+            )}
+            {o.models && o.model && (
+              <label className="model" title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}>
+                Model
+                <select value={o.model} onChange={(e) => o.setModel(e.target.value)} disabled={o.connection !== "open"}>
+                  {[...new Set([...o.models.allowed, o.model])].map((m) => (
+                    <option key={m} value={m} disabled={!o.models!.allowed.includes(m)}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <span title={o.gateway?.reason ?? undefined}>
+              <span className={`dot ${gatewayState}`} />
+              AI {gatewayState === "ok" ? "ready" : gatewayState === "bad" ? "unavailable" : "checking"}
+            </span>
           </span>
-        </span>
-        <span className="spacer" />
-        {o.hello && <span className="meta">{o.hello.user}</span>}
-        <button onClick={o.reset} disabled={o.busy || o.connection !== "open"} title="Start a new conversation">
-          New
-        </button>
-        <button onClick={logout}>Log out</button>
-      </header>
+          <span className="spacer" />
+          {o.hello?.role === "admin" && (
+            <a className="button" href="/admin/">
+              Admin
+            </a>
+          )}
+          {o.hello && <span className="meta">{o.hello.user}</span>}
+          <button onClick={logout}>Log out</button>
+        </header>
 
-      <div>
-        {o.connection !== "open" && (
-          <div className="banner warn" role="status">
-            {o.connection === "connecting" ? "Connecting…" : "Connection lost. Reconnecting…"}
-          </div>
-        )}
-        {o.gateway && !o.gateway.usable && (
-          <div className="banner bad" role="status">
-            The AI is unavailable{o.gateway.reason ? `: ${o.gateway.reason}` : ""}. Instructions will fail until it is back.
-          </div>
-        )}
-      </div>
-
-      <main className="timeline" aria-live="polite">
-        {o.items.length === 0 && (
-          <div className="empty">
-            <h2>What should change on the server?</h2>
-            Outpost works only inside its folder and asks before changing anything.
-            <div className="examples">
-              {EXAMPLES.map((ex) => (
-                <button
-                  key={ex}
-                  onClick={() => {
-                    setText(ex);
-                    inputRef.current?.focus();
-                  }}
-                >
-                  {ex}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-        {o.items.map((it) => {
-          switch (it.type) {
-            case "user":
-              return (
-                <div key={it.key} className="msg user">
-                  {it.text}
-                </div>
-              );
-            case "reply":
-              return (
-                <div key={it.key} className={`msg reply ${it.status}`}>
-                  <span className="who">Outpost{it.status === "stopped" ? " · stopped" : ""}</span>
-                  {it.text.replace(/\\n/g, "\n")}
-                </div>
-              );
-            case "step":
-              return <StepLine key={it.key} step={it.step} />;
-            case "approval":
-              return <ApprovalCard key={it.key} a={it.approval} answer={o.answer} />;
-            case "notice":
-              return (
-                <div key={it.key} className="banner warn">
-                  {it.text}
-                </div>
-              );
-          }
-        })}
-        <div ref={endRef} />
-      </main>
-
-      <footer className="composer">
-        {o.busy && (
-          <div className="working">
-            <span className="pulse" /> Working…
-            <button className="danger" onClick={o.stop}>
-              Stop
+        {o.current && (
+          <div className="conv-bar">
+            <h1 title={o.current.title}>{o.current.title}</h1>
+            <span
+              className="muted small"
+              title={`${o.current.tokens.input} in (${o.current.tokens.cached} of them cached), ${o.current.tokens.output} out`}
+            >
+              {formatTokens(o.current.tokens.input + o.current.tokens.output)} tokens
+            </span>
+            <button onClick={rename}>Rename</button>
+            <a className="button" href={`/api/conversations/${o.current.id}/export`} download>
+              Export
+            </a>
+            <button className="danger" onClick={remove}>
+              Delete
             </button>
           </div>
         )}
-        <div className="box">
-          <textarea
-            ref={inputRef}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={onKey}
-            placeholder="e.g. Create notes/todo.md with a short checklist"
-            rows={1}
-            maxLength={4000}
-            aria-label="Instruction"
-            disabled={o.connection !== "open"}
-          />
-          <button className="primary" onClick={submit} disabled={!canSend}>
-            Send
-          </button>
+
+        <div>
+          {o.connection !== "open" && (
+            <div className="banner warn" role="status">
+              {o.connection === "connecting" ? "Connecting…" : "Connection lost. Reconnecting…"}
+            </div>
+          )}
+          {o.gateway && !o.gateway.usable && (
+            <div className="banner bad" role="status">
+              The AI is unavailable{o.gateway.reason ? `: ${o.gateway.reason}` : ""}. Instructions will fail until it is back.
+            </div>
+          )}
+          {notice && (
+            <div className="banner bad" role="alert">
+              {notice}
+            </div>
+          )}
         </div>
-        <span className="hint">Enter to send, Shift+Enter for a new line. Everything you send is stored on the AI gateway for 30 days.</span>
-      </footer>
+
+        <main className="timeline" aria-live="polite">
+          {o.items.length === 0 && !o.currentId && (
+            <div className="empty">
+              <h2>What should change on the server?</h2>
+              Outpost works only inside its folder and asks before changing anything.
+              <div className="examples">
+                {EXAMPLES.map((ex) => (
+                  <button
+                    key={ex}
+                    onClick={() => {
+                      setText(ex);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {o.items.map((it) => {
+            switch (it.type) {
+              case "user":
+                return (
+                  <div key={it.key} className="msg user">
+                    {it.text}
+                  </div>
+                );
+              case "reply":
+                return (
+                  <div key={it.key} className={`msg reply ${it.status}`}>
+                    <span className="who">
+                      Outpost{it.status === "stopped" ? " · stopped" : ""}
+                      {it.usage && it.usage.input + it.usage.output > 0 && (
+                        <span className="usage"> · {formatTokens(it.usage.input + it.usage.output)} tokens</span>
+                      )}
+                    </span>
+                    {it.text.replace(/\\n/g, "\n")}
+                  </div>
+                );
+              case "step":
+                return <StepLine key={it.key} step={it.step} />;
+              case "approval":
+                return <ApprovalCard key={it.key} a={it.approval} answer={o.answer} />;
+              case "notice":
+                return (
+                  <div key={it.key} className="banner warn">
+                    {it.text}
+                  </div>
+                );
+            }
+          })}
+          <div ref={endRef} />
+        </main>
+
+        <footer className="composer">
+          {o.busy && (
+            <div className="working">
+              <span className="pulse" /> Working…
+              <button className="danger" onClick={o.stop}>
+                Stop
+              </button>
+            </div>
+          )}
+          <div className="box">
+            <textarea
+              ref={inputRef}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={onKey}
+              placeholder={o.currentId ? "Next instruction…" : "e.g. Create notes/todo.md with a short checklist"}
+              rows={1}
+              maxLength={4000}
+              aria-label="Instruction"
+              disabled={o.connection !== "open"}
+            />
+            <button className="primary" onClick={submit} disabled={!canSend}>
+              Send
+            </button>
+          </div>
+          <span className="hint">Enter to send, Shift+Enter for a new line. Everything you send is stored on the AI gateway for 30 days.</span>
+        </footer>
+      </div>
     </div>
   );
+}
+
+function timeAgo(iso: string) {
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString();
 }
 
 function StepLine({ step }: { step: Step }) {

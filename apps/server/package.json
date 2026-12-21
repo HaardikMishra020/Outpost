@@ -28,6 +28,7 @@
     "start": "node --enable-source-maps dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "hash-password": "node scripts/hash-password.mjs",
-    "test": "tsc -p tsconfig.json && vitest run"
+    "test": "tsc -p tsconfig.json && vitest run",
+    "set-password": "node scripts/set-password.mjs"
   }
 }

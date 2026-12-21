@@ -1,13 +1,21 @@
 /**
- * One conversation per login session: its messages (the gateway keeps none),
- * whether an instruction is running, and the approvals waiting on the user.
- * Every browser tab of the same session sees the same conversation.
+ * One saved conversation while it is loaded: its messages (the gateway keeps
+ * none), whether an instruction is running, the approvals waiting on the user,
+ * and the browser tabs showing it. Every timeline entry is saved as it happens.
+ *
+ * Approvals live only in memory: after a restart they are closed as expired,
+ * never offered again.
  */
 import { randomUUID } from "node:crypto";
 import type { ApprovalRequest, Message } from "@outpost/agent";
-import type { ServerMessage } from "@outpost/shared";
+import type { ConversationSummary, ServerMessage } from "@outpost/shared";
+import type { StoredConversation } from "../db/conversations.js";
 
-export type Sink = { send(msg: ServerMessage): void };
+export type Sink = {
+  send(msg: ServerMessage): void;
+  /** The conversation went away (deleted): the tab should stop showing it. */
+  dropped?(): void;
+};
 export type ApprovalOutcome = "approved" | "rejected" | "expired" | "stopped";
 
 type Pending = { resolve: (outcome: ApprovalOutcome) => void; timer: NodeJS.Timeout };
@@ -15,23 +23,52 @@ type Pending = { resolve: (outcome: ApprovalOutcome) => void; timer: NodeJS.Time
 /** Keep the conversation from growing without bound: oldest turns go first. */
 const MAX_HISTORY_MESSAGES = 60;
 
-/** What the browser shows, kept for replay on reconnect. */
+/** What the browser shows: saved, and replayed when a tab opens the conversation. */
 const TIMELINE = new Set<ServerMessage["type"]>(["user_message", "step", "approval_request", "approval_closed", "reply", "error"]);
 const MAX_TIMELINE = 500;
 
+export type ConversationInit = {
+  meta: StoredConversation;
+  approvalMs: number;
+  history?: Message[];
+  timeline?: ServerMessage[];
+  nextSeq?: number;
+  /** Save one timeline entry. */
+  persist?: (seq: number, msg: ServerMessage) => void;
+};
+
 export class Conversation {
+  meta: StoredConversation;
   history: Message[] = [];
   busy = false;
   abort?: AbortController;
+  private readonly approvalMs: number;
   private readonly pending = new Map<string, Pending>();
   private readonly sinks = new Set<Sink>();
-  private timeline: ServerMessage[] = [];
+  private timeline: ServerMessage[];
+  private seq: number;
+  private readonly persist?: (seq: number, msg: ServerMessage) => void;
 
-  constructor(
-    readonly sessionToken: string,
-    readonly user: string,
-    private readonly approvalMs: number,
-  ) {}
+  constructor(init: ConversationInit) {
+    this.meta = init.meta;
+    this.approvalMs = init.approvalMs;
+    this.history = init.history ?? [];
+    this.timeline = init.timeline ?? [];
+    this.seq = init.nextSeq ?? 1;
+    this.persist = init.persist;
+  }
+
+  get id() {
+    return this.meta.id;
+  }
+  get userId() {
+    return this.meta.userId;
+  }
+
+  summary(): ConversationSummary {
+    const { userId: _u, ...rest } = this.meta;
+    return { ...rest, busy: this.busy };
+  }
 
   attach(sink: Sink) {
     this.sinks.add(sink);
@@ -47,17 +84,38 @@ export class Conversation {
     if (TIMELINE.has(msg.type)) {
       this.timeline.push(msg);
       if (this.timeline.length > MAX_TIMELINE) this.timeline.splice(0, this.timeline.length - MAX_TIMELINE);
+      this.persist?.(this.seq++, msg);
     }
     for (const s of this.sinks) s.send(msg);
   }
 
-  /** Sent to a browser that (re)connects, so a reload shows the conversation and any open approval. */
+  /** Sent to a tab that opens the conversation, so it shows everything, including open approvals. */
   replay(sink: Sink) {
     for (const m of this.timeline) sink.send(m);
   }
 
-  clearTimeline() {
-    this.timeline = [];
+  /** The conversation is gone: tell every tab showing it. */
+  drop() {
+    this.stop();
+    for (const s of [...this.sinks]) s.dropped?.();
+    this.sinks.clear();
+  }
+
+  /**
+   * After a restart: approvals that were open are expired, and an instruction
+   * that was running is marked as stopped. Saved like any other entry.
+   */
+  closeLeftovers(note: string) {
+    const open = new Set<string>();
+    let running = false;
+    for (const m of this.timeline) {
+      if (m.type === "approval_request") open.add(m.id);
+      if (m.type === "approval_closed") open.delete(m.id);
+      if (m.type === "user_message") running = true;
+      if (m.type === "reply") running = false;
+    }
+    for (const id of open) this.broadcast({ type: "approval_closed", id, outcome: "expired" });
+    if (running) this.broadcast({ type: "reply", status: "stopped", text: note, at: new Date().toISOString() });
   }
 
   setHistory(messages: Message[]) {

@@ -1,6 +1,15 @@
 "use client";
 
-import { WS_PATH, type ApprovalPreview, type GatewayStatus, type ServerMessage, type Step } from "@outpost/shared";
+import {
+  WS_PATH,
+  type ApprovalPreview,
+  type ConversationSummary,
+  type GatewayStatus,
+  type ModelChoice,
+  type ServerMessage,
+  type Step,
+  type TokenUsage,
+} from "@outpost/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type Connection = "connecting" | "open" | "reconnecting";
@@ -17,7 +26,7 @@ export type Approval = {
 
 export type Item =
   | { key: string; type: "user"; text: string }
-  | { key: string; type: "reply"; status: "finished" | "stopped"; text: string }
+  | { key: string; type: "reply"; status: "finished" | "stopped"; text: string; usage?: TokenUsage }
   | { key: string; type: "step"; step: Step }
   | { key: string; type: "approval"; approval: Approval }
   | { key: string; type: "notice"; text: string };
@@ -27,16 +36,31 @@ type Hello = Extract<ServerMessage, { type: "hello" }>;
 let counter = 0;
 const key = () => `i${++counter}`;
 
+/** The open conversation is kept in the address (#id), so a reload or a link reopens it. */
+const idFromHash = () => {
+  const h = window.location.hash.slice(1);
+  return /^[0-9a-f-]{36}$/i.test(h) ? h : null;
+};
+const setHash = (id: string | null) => {
+  const url = id ? `#${id}` : window.location.pathname;
+  if ((id ?? "") !== window.location.hash.slice(1)) history.replaceState(null, "", url);
+};
+
 /** The page's live connection to the Outpost server. */
 export function useOutpost() {
   const [connection, setConnection] = useState<Connection>("connecting");
   const [hello, setHello] = useState<Hello | null>(null);
   const [gateway, setGateway] = useState<GatewayStatus | null>(null);
+  const [models, setModels] = useState<ModelChoice | null>(null);
+  const [list, setList] = useState<ConversationSummary[]>([]);
+  const [currentId, setCurrentId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [items, setItems] = useState<Item[]>([]);
+  /** The model for the next new conversation. */
+  const [draftModel, setDraftModel] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  const push = (item: Item) => setItems((list) => [...list, item]);
+  const push = (item: Item) => setItems((l) => [...l, item]);
 
   useEffect(() => {
     let stopped = false;
@@ -64,11 +88,30 @@ export function useOutpost() {
           return;
         }
         switch (msg.type) {
-          case "hello":
-            // The server replays the conversation right after hello: start from a clean slate.
-            setItems([]);
+          case "hello": {
             setHello(msg);
             setGateway(msg.gateway);
+            setModels(msg.models);
+            setDraftModel((d) => (d && msg.models.allowed.includes(d) ? d : msg.models.default));
+            // Reopen what this tab showed before (reload or reconnect).
+            const id = idFromHash();
+            if (id) ws.send(JSON.stringify({ type: "open", id }));
+            else {
+              setCurrentId(null);
+              setItems([]);
+              setBusy(false);
+            }
+            break;
+          }
+          case "conversation_list":
+            setList(msg.items);
+            break;
+          case "conversation":
+            // A conversation is shown (its timeline follows), or none.
+            setItems([]);
+            setCurrentId(msg.conversation?.id ?? null);
+            setHash(msg.conversation?.id ?? null);
+            if (msg.conversation) setList((l) => (l.some((c) => c.id === msg.conversation!.id) ? l : [msg.conversation!, ...l]));
             break;
           case "gateway":
             setGateway(msg.status);
@@ -86,19 +129,14 @@ export function useOutpost() {
             push({ key: key(), type: "approval", approval: { ...msg } });
             break;
           case "approval_closed":
-            setItems((list) =>
-              list.map((it) =>
-                it.type === "approval" && it.approval.id === msg.id
-                  ? { ...it, approval: { ...it.approval, outcome: msg.outcome } }
-                  : it,
+            setItems((l) =>
+              l.map((it) =>
+                it.type === "approval" && it.approval.id === msg.id ? { ...it, approval: { ...it.approval, outcome: msg.outcome } } : it,
               ),
             );
             break;
           case "reply":
-            push({ key: key(), type: "reply", status: msg.status, text: msg.text });
-            break;
-          case "reset_done":
-            setItems([]);
+            push({ key: key(), type: "reply", status: msg.status, text: msg.text, usage: msg.usage });
             break;
           case "error":
             push({ key: key(), type: "notice", text: msg.message });
@@ -141,15 +179,44 @@ export function useOutpost() {
     return true;
   }, []);
 
+  const current = list.find((c) => c.id === currentId) ?? null;
+
   return {
     connection,
     hello,
     gateway,
+    models,
+    list,
+    current,
+    currentId,
     busy,
     items,
-    instruct: (text: string) => send({ type: "instruction", text }),
+    /** The model the next instruction uses: the open conversation's, or the one picked for a new one. */
+    model: current?.model ?? draftModel,
+    instruct: (text: string) => send({ type: "instruction", text, ...(currentId ? {} : { model: draftModel ?? undefined }) }),
     answer: (id: string, approved: boolean) => send({ type: "approval", id, approved }),
     stop: () => send({ type: "stop" }),
-    reset: () => send({ type: "reset" }),
+    open: (id: string) => send({ type: "open", id }),
+    newConversation: () => send({ type: "new" }),
+    setModel: (model: string) => {
+      if (currentId) send({ type: "set_model", model });
+      else setDraftModel(model);
+    },
   };
+}
+
+export async function api(method: string, url: string, body?: unknown) {
+  const res = await fetch(url, {
+    method,
+    credentials: "same-origin",
+    headers: body ? { "content-type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((data as { message?: string } | null)?.message ?? `Request failed (${res.status}).`);
+  return data;
+}
+
+export function formatTokens(n: number) {
+  return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
 }

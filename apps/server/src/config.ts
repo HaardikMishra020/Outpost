@@ -36,11 +36,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     .filter(Boolean);
 
   const allowedRoot = path.resolve(required("OUTPOST_ALLOWED_ROOT"));
-  const auditLog = path.resolve(env.OUTPOST_AUDIT_LOG?.trim() || path.join(REPO_ROOT, "logs", "audit.jsonl"));
-  const rel = path.relative(allowedRoot, auditLog);
-  if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
-    throw new Error("OUTPOST_AUDIT_LOG must be outside OUTPOST_ALLOWED_ROOT, so the agent cannot touch it.");
-  }
+  const outside = (name: string, file: string) => {
+    const rel = path.relative(allowedRoot, file);
+    if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+      throw new Error(`${name} must be outside OUTPOST_ALLOWED_ROOT, so the agent cannot touch it.`);
+    }
+    return file;
+  };
+  const auditLog = outside("OUTPOST_AUDIT_LOG", path.resolve(env.OUTPOST_AUDIT_LOG?.trim() || path.join(REPO_ROOT, "logs", "audit.jsonl")));
+  const dbFile =
+    env.OUTPOST_DB?.trim() === ":memory:"
+      ? ":memory:"
+      : outside("OUTPOST_DB", path.resolve(env.OUTPOST_DB?.trim() || path.join(REPO_ROOT, "data", "outpost.db")));
+
+  const maxRetentionDays = Number(env.OUTPOST_MAX_RETENTION_DAYS ?? 30);
+  if (!Number.isInteger(maxRetentionDays) || maxRetentionDays < 1) throw new Error("OUTPOST_MAX_RETENTION_DAYS must be a whole number of days, 1 or more.");
 
   return {
     host,
@@ -50,8 +60,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     allowedRoot,
     model,
     maxSteps: Number(env.OUTPOST_MAX_STEPS ?? 8),
-    username: required("OUTPOST_USERNAME"),
-    passwordHash: required("OUTPOST_PASSWORD_HASH"),
+    /** Only used to create the first admin when the database has no users yet. */
+    firstAdmin: env.OUTPOST_USERNAME?.trim() && env.OUTPOST_PASSWORD_HASH?.trim()
+      ? { username: env.OUTPOST_USERNAME.trim(), passwordHash: env.OUTPOST_PASSWORD_HASH.trim() }
+      : null,
+    dbFile,
+    /** The longest the admin page may keep conversations. */
+    maxRetentionDays,
     /** Secure cookies need HTTPS; on plain http://localhost turn this off. */
     cookieSecure: (env.OUTPOST_COOKIE_SECURE ?? (host === "127.0.0.1" || host === "localhost" ? "false" : "true")) === "true",
     sessionHours: Number(env.OUTPOST_SESSION_HOURS ?? 8),

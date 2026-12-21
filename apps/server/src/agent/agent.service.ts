@@ -15,16 +15,17 @@ import {
   runAgent,
   type AgentEvent,
   type AgentTool,
+  type Model,
 } from "@outpost/agent";
-import type { Step } from "@outpost/shared";
+import type { Step, TokenUsage } from "@outpost/shared";
 import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
-import { Conversation } from "./conversation.js";
+import type { Conversation } from "./conversation.js";
+import { ConversationsService } from "./conversations.service.js";
 
 @Injectable()
 export class AgentService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger("Agent");
-  private readonly conversations = new Map<string, Conversation>();
   private tools: AgentTool[] = [];
   private bridge?: FilesystemBridge;
   guard!: PathGuard;
@@ -32,6 +33,7 @@ export class AgentService implements OnModuleInit, OnModuleDestroy {
   constructor(
     @Inject(CONFIG) private readonly cfg: ServerConfig,
     private readonly audit: AuditService,
+    private readonly conversations: ConversationsService,
   ) {}
 
   async onModuleInit() {
@@ -71,50 +73,31 @@ export class AgentService implements OnModuleInit, OnModuleDestroy {
     return this.guard.root;
   }
 
-  conversationFor(sessionToken: string, user: string): Conversation {
-    let c = this.conversations.get(sessionToken);
-    if (!c) {
-      c = new Conversation(sessionToken, user, this.cfg.approvalSeconds * 1000);
-      this.conversations.set(sessionToken, c);
-    }
-    return c;
-  }
-
-  allConversations() {
-    return this.conversations.values();
-  }
-
-  endConversation(sessionToken: string) {
-    const c = this.conversations.get(sessionToken);
-    c?.stop();
-    this.conversations.delete(sessionToken);
-  }
-
-  reset(conv: Conversation) {
-    if (conv.busy) return conv.broadcast({ type: "error", message: "Stop the running instruction first." });
-    conv.setHistory([]);
-    conv.clearTimeline();
-    this.audit.record("conversation_reset", { user: conv.user });
-    conv.broadcast({ type: "reset_done" });
-  }
-
-  async run(conv: Conversation, instruction: string) {
+  async run(conv: Conversation, user: string, instruction: string) {
     if (conv.busy) {
       conv.broadcast({ type: "error", message: "Outpost is still working on the last instruction." });
       return;
     }
+    if (!this.conversations.canStart(conv.userId)) {
+      conv.broadcast({ type: "error", message: "You already have instructions running in other conversations. Wait for one to finish." });
+      return;
+    }
+    const model = conv.meta.model as Model;
     conv.busy = true;
     conv.abort = new AbortController();
     conv.broadcast({ type: "busy", busy: true });
     conv.broadcast({ type: "user_message", text: instruction, at: now() });
-    this.audit.record("instruction", { user: conv.user, instruction, root: this.root, model: this.cfg.model });
+    this.conversations.titleFromFirstInstruction(conv, instruction);
+    this.conversations.notifyList(conv.userId);
+    this.audit.record("instruction", { user, conversation: conv.id, instruction, root: this.root, model });
+    const usage: TokenUsage = { input: 0, output: 0, cached: 0 };
 
     const step = (s: Omit<Step, "at">) => conv.broadcast({ type: "step", step: { ...s, at: now() } });
     const gateway = new GatewayClient({
       baseUrl: this.cfg.gatewayUrl,
       apiKey: this.cfg.apiKey,
       onRetry: (n, ms, err) => {
-        this.audit.record("gateway_retry", { user: conv.user, attempt: n, code: err.code });
+        this.audit.record("gateway_retry", { user, conversation: conv.id, attempt: n, code: err.code });
         step({ kind: "retry", step: 0, text: `The AI is busy (${err.code}); trying again in ${ms / 1000}s (${n}/3).` });
       },
     });
@@ -125,24 +108,29 @@ export class AgentService implements OnModuleInit, OnModuleDestroy {
         tools: this.tools,
         instruction,
         history: conv.history,
-        model: this.cfg.model,
+        model,
         maxSteps: this.cfg.maxSteps,
         signal: conv.abort.signal,
         approve: async (req) => {
-          this.audit.record("approval_requested", { user: conv.user, tool: req.tool, args: req.args, preview: req.preview });
+          this.audit.record("approval_requested", { user, conversation: conv.id, tool: req.tool, args: req.args, preview: req.preview });
           const outcome = await conv.requestApproval(req);
-          this.audit.record("approval_answered", { user: conv.user, tool: req.tool, args: req.args, outcome });
+          this.audit.record("approval_answered", { user, conversation: conv.id, tool: req.tool, args: req.args, outcome });
           return outcome === "approved";
         },
         onEvent: (e) => {
-          this.audit.record("agent_event", { user: conv.user, event: e });
+          if (e.type === "model_reply" && e.usage) {
+            usage.input += e.usage.input_tokens ?? 0;
+            usage.output += e.usage.output_tokens ?? 0;
+            usage.cached += e.usage.cached_tokens ?? 0;
+          }
+          this.audit.record("agent_event", { user, conversation: conv.id, event: e });
           const s = toStep(e);
           if (s) step(s);
         },
       });
       conv.setHistory(result.history);
-      conv.broadcast({ type: "reply", status: result.status, text: result.message, at: now() });
-      this.audit.record("reply", { user: conv.user, status: result.status, text: result.message, steps: result.steps });
+      conv.broadcast({ type: "reply", status: result.status, text: result.message, at: now(), usage });
+      this.audit.record("reply", { user, conversation: conv.id, status: result.status, text: result.message, steps: result.steps });
     } catch (err) {
       const stopped = conv.abort.signal.aborted;
       const text = stopped
@@ -151,12 +139,14 @@ export class AgentService implements OnModuleInit, OnModuleDestroy {
           ? `The AI gateway refused the request: ${err.message}`
           : "Something went wrong while talking to the AI. Nothing more was done.";
       if (!stopped) this.logger.warn(`instruction failed: ${String(err)}`);
-      this.audit.record("instruction_failed", { user: conv.user, stopped, error: String(err) });
-      conv.broadcast({ type: "reply", status: "stopped", text, at: now() });
+      this.audit.record("instruction_failed", { user, conversation: conv.id, stopped, error: String(err) });
+      conv.broadcast({ type: "reply", status: "stopped", text, at: now(), usage });
     } finally {
       conv.busy = false;
       conv.abort = undefined;
       conv.broadcast({ type: "busy", busy: false });
+      this.conversations.finishRun(conv, usage);
+      this.conversations.release(conv);
     }
   }
 
