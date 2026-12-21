@@ -9,6 +9,7 @@ import {
   type ServerMessage,
   type Step,
   type TokenUsage,
+  type WorkspaceInfo,
 } from "@outpost/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -58,6 +59,9 @@ export function useOutpost() {
   const [items, setItems] = useState<Item[]>([]);
   /** The model for the next new conversation. */
   const [draftModel, setDraftModel] = useState<string | null>(null);
+  const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
+  /** The workspace for the next new conversation. */
+  const [draftWorkspace, setDraftWorkspace] = useState<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const push = (item: Item) => setItems((l) => [...l, item]);
@@ -93,6 +97,7 @@ export function useOutpost() {
             setGateway(msg.gateway);
             setModels(msg.models);
             setDraftModel((d) => (d && msg.models.allowed.includes(d) ? d : msg.models.default));
+            setWorkspaces(msg.workspaces);
             // Reopen what this tab showed before (reload or reconnect).
             const id = idFromHash();
             if (id) ws.send(JSON.stringify({ type: "open", id }));
@@ -103,6 +108,9 @@ export function useOutpost() {
             }
             break;
           }
+          case "workspaces":
+            setWorkspaces(msg.items);
+            break;
           case "conversation_list":
             setList(msg.items);
             break;
@@ -180,6 +188,10 @@ export function useOutpost() {
   }, []);
 
   const current = list.find((c) => c.id === currentId) ?? null;
+  const usable = workspaces.filter((w) => w.available);
+  // The picked one while it can be used, else the first usable one.
+  const newWorkspace = usable.find((w) => w.id === draftWorkspace) ?? usable[0] ?? null;
+  const workspace = current ? (workspaces.find((w) => w.id === current.workspaceId) ?? null) : newWorkspace;
 
   return {
     connection,
@@ -193,7 +205,20 @@ export function useOutpost() {
     items,
     /** The model the next instruction uses: the open conversation's, or the one picked for a new one. */
     model: current?.model ?? draftModel,
-    instruct: (text: string) => send({ type: "instruction", text, ...(currentId ? {} : { model: draftModel ?? undefined }) }),
+    workspaces,
+    /** The open conversation's workspace, or the one a new conversation will use. */
+    workspace,
+    /** Picking another workspace always starts a new conversation: one conversation, one workspace. */
+    setWorkspace: (id: number) => {
+      setDraftWorkspace(id);
+      if (currentId && current?.workspaceId !== id) send({ type: "new" });
+    },
+    instruct: (text: string) =>
+      send({
+        type: "instruction",
+        text,
+        ...(currentId ? {} : { model: draftModel ?? undefined, workspace: newWorkspace?.id }),
+      }),
     answer: (id: string, approved: boolean) => send({ type: "approval", id, approved }),
     stop: () => send({ type: "stop" }),
     open: (id: string) => send({ type: "open", id }),

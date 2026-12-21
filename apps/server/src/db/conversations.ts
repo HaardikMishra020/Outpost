@@ -9,6 +9,7 @@ import { nowIso, type Database } from "./database.js";
 type Row = {
   id: string;
   user_id: number;
+  workspace_id: number | null;
   title: string;
   model: string;
   history: string;
@@ -24,6 +25,7 @@ export type StoredConversation = Omit<ConversationSummary, "busy"> & { userId: n
 const toStored = (r: Row): StoredConversation => ({
   id: r.id,
   userId: r.user_id,
+  workspaceId: r.workspace_id ?? 0,
   title: r.title,
   model: r.model,
   createdAt: r.created_at,
@@ -37,11 +39,11 @@ export const MAX_TIMELINE = 500;
 export class ConversationsRepo {
   constructor(private readonly d: Database) {}
 
-  create(id: string, userId: number, title: string, model: string): StoredConversation {
+  create(id: string, userId: number, workspaceId: number, title: string, model: string): StoredConversation {
     const t = nowIso();
     this.d.db
-      .prepare("INSERT INTO conversations (id, user_id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(id, userId, title, model, t, t);
+      .prepare("INSERT INTO conversations (id, user_id, workspace_id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, userId, workspaceId, title, model, t, t);
     return this.get(id)!;
   }
 

@@ -1,6 +1,6 @@
 # Outpost
 
-An agent that lives on a server, takes plain-language instructions from a browser, and makes file changes there, inside one allowed folder. It reaches the AI only through our AI gateway (`POST /v1/respond`). The AI only answers in JSON; Outpost's own code checks every request and runs every tool. The plan is in "Remote server agent through the AI gateway MVP plan".
+An agent that lives on a server, takes plain-language instructions from a browser, and makes file changes there, inside the workspace folders an admin set up. It reaches the AI only through our AI gateway (`POST /v1/respond`). The AI only answers in JSON; Outpost's own code checks every request and runs every tool. The plan is in "Remote server agent through the AI gateway MVP plan".
 
 ## Layout
 
@@ -17,10 +17,11 @@ An agent that lives on a server, takes plain-language instructions from a browse
 Requires Node.js 22+ and pnpm.
 
 1. Run `pnpm install`.
-2. Create the folder the agent may touch, e.g. `C:\OutpostSandbox`. Use a test folder, not real documents.
+2. Create the folder the agent may work in, e.g. `C:\OutpostSandbox`. Use a test folder, not real documents.
 3. Copy `.env.example` to `.env` at the repo root and fill it in:
    - `AI_GATEWAY_KEY`: your `air_` key.
-   - `OUTPOST_ALLOWED_ROOT`: the folder from step 2.
+   - `OUTPOST_ALLOWED_ROOT`: the folder from step 2. It becomes the first workspace.
+   - `OUTPOST_WORKSPACE_ROOTS` (optional): the folders that workspaces may be in, comma-separated. Defaults to `OUTPOST_ALLOWED_ROOT`.
    - `OUTPOST_USERNAME`: the first admin's username.
    - `OUTPOST_PASSWORD_HASH`: build once (`pnpm build`), then run `pnpm hash-password` and paste the line it prints.
 
@@ -55,18 +56,28 @@ Then open http://localhost:3000.
 - Conversations not used for the retention period (30 days by default) are deleted automatically.
 - You only ever see your own conversations.
 
+## Workspaces and the file browser
+
+- A **workspace** is a folder Outpost may work in. Pick one in the header before the first instruction. A conversation stays in the workspace it started in; picking another starts a new conversation, so one history never mixes two folders.
+- Each workspace is **read and write** or **read only**. A read-only workspace offers the AI no tools that change anything. A workspace can also allow fewer file types than the server does.
+- Each workspace gets its own path guard and its own Filesystem MCP server, started on first use and stopped after 10 idle minutes.
+- **Files** (header) opens a read-only browser of the workspace: folders, and text files up to 512 KB. It reads straight from the server: no AI call, no tokens, nothing sent to the gateway. The same rules as the AI's tools apply (no `..`, no links out, protected names hidden, secrets in file text hidden). Every file opened is written to the audit log.
+- Admins add, rename, archive or restore workspaces, set read only, and narrow the file types on the admin page. Only folders that already exist inside a workspace root can be added; the roots are set in `.env` (`OUTPOST_WORKSPACE_ROOTS`), never from the browser.
+- Archiving stops new instructions; the workspace's conversations stay readable and exportable, and nothing in the folder is touched. Users see workspace names only, never server paths.
+- On the first start after updating, `OUTPOST_ALLOWED_ROOT` becomes the first workspace and existing conversations move into it.
+
 ## Users, roles and the admin page
 
 - Two roles: **user** (chat, pick a model, approve changes) and **admin** (the same, plus the **Admin** page).
-- The admin page manages users (add, make admin or user, disable, reset password), which models users may pick, and how long conversations are kept.
+- The admin page manages users (add, make admin or user, disable, reset password), workspaces, which models users may pick, and how long conversations are kept.
 - Every admin change asks for your password again and is written to the audit log with the values before and after.
-- The admin page can only work inside the limits set in the server's configuration: it can't raise the retention above `OUTPOST_MAX_RETENTION_DAYS`, add folders or add MCP servers.
+- The admin page can only work inside the limits set in the server's configuration: it can't raise the retention above `OUTPOST_MAX_RETENTION_DAYS`, add a workspace outside the workspace roots, allow file types the server doesn't, or add MCP servers.
 - The last active admin can't be demoted or disabled.
 - Forgot the only admin password? On the server, run `pnpm set-password <username> --admin`. It sets the password straight in the database (and creates the user if needed). This needs access to the machine, on purpose.
 
 ## File tools (MCP bridge)
 
-Outpost starts the official Filesystem MCP server (`@modelcontextprotocol/server-filesystem`, pinned, run with `node` from `node_modules`, never `npx`) as a child process on the same machine, limited to the allowed folder. The bridge offers the AI only these tools:
+Outpost starts the official Filesystem MCP server (`@modelcontextprotocol/server-filesystem`, pinned, run with `node` from `node_modules`, never `npx`) as a child process on the same machine, one per workspace, limited to that folder. The bridge offers the AI only these tools:
 
 - read: `read_text_file`, `read_multiple_files`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files`, `get_file_info`
 - write (each needs approval): `create_directory`, `write_file`, `append_file`, `edit_file`, `move_file`, `copy_file`
@@ -95,13 +106,13 @@ Set `OUTPOST_MCP_FILESYSTEM=false` to use only the two built-in folder tools. If
   - the role and disabled state are read again on every request, so changes take effect at once. Disabling a user or resetting their password closes their open tabs.
 - **Every state-changing `/api` request** must come from the app's own address (`Origin` check), on top of `SameSite=Strict`.
 - **Roles are checked on the server** for every admin route, never only in the page. A user asking for someone else's conversation gets "not found".
-- **Database:** `data/outpost.db` must be outside the allowed folder (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
+- **Database:** `data/outpost.db` must be outside every workspace root (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it and list its address in `OUTPOST_PUBLIC_ORIGINS`.
-- **Audit log:** every login, instruction, AI answer, approval, result, conversation created or deleted, model change and admin change goes to `logs/audit.jsonl`. The log must be outside the allowed folder; the server checks this at start-up.
+- **Audit log:** every login, instruction, AI answer, approval, result, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
 
-Not yet in place: 2FA, git rollback of the allowed folder, running as a limited service user. These are in build step 6 of the plan.
+Not yet in place: 2FA, git rollback of a workspace, running as a limited service user. These are in build step 6 of the plan.
 
 ## Tests
 
@@ -109,7 +120,7 @@ Not yet in place: 2FA, git rollback of the allowed folder, running as a limited 
 pnpm test
 ```
 
-This runs 98 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 51 server tests. The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 98 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 62 server tests. The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

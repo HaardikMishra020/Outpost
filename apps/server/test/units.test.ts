@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import { AuthService, readCookie, SESSION_COOKIE } from "../src/auth/auth.servic
 import { Store } from "../src/db/store.js";
 import { hashPassword, verifyPassword } from "../src/auth/password.js";
 import { loadConfig } from "../src/config.js";
+import { WorkspaceError, WorkspacesService } from "../src/workspaces/workspaces.service.js";
 import { checkUpgrade } from "../src/ws/ws.server.js";
 
 const PASSWORD = "correct horse battery";
@@ -145,12 +147,13 @@ describe("saved conversations", () => {
     const store = memoryStore();
     const owner = store.users.credentials("sneha")!.user.id;
     const other = store.users.create("ravi", hash, "user").id;
-    return { store, owner, other, svc: new ConversationsService(cfg, store, audit) };
+    const ws = store.workspaces.create({ name: "w", path: os.tmpdir(), mode: "write", writeExtensions: null }).id;
+    return { store, owner, other, ws, svc: new ConversationsService(cfg, store, audit) };
   };
 
   it("saves the timeline and history, and only the owner can open it", () => {
-    const { store, owner, other, svc } = setup();
-    const c = svc.create(owner, "small");
+    const { store, owner, other, ws, svc } = setup();
+    const c = svc.create(owner, ws, "small");
     c.broadcast({ type: "user_message", text: "hi", at: "t" });
     c.broadcast({ type: "busy", busy: true }); // not part of the timeline
     c.broadcast({ type: "reply", status: "finished", text: "done", at: "t" });
@@ -174,8 +177,8 @@ describe("saved conversations", () => {
   });
 
   it("after a restart, open approvals are expired and a running instruction is marked stopped", () => {
-    const { store, owner, svc } = setup();
-    const c = svc.create(owner, "small");
+    const { store, owner, ws, svc } = setup();
+    const c = svc.create(owner, ws, "small");
     c.broadcast({ type: "user_message", text: "make it", at: "t" });
     c.broadcast({ type: "approval_request", id: "a1", tool: "write_file", args: {}, why: "", expiresAt: "t" });
     // ...the server stops here.
@@ -189,8 +192,8 @@ describe("saved conversations", () => {
   });
 
   it("names a conversation after its first instruction, and can be renamed", () => {
-    const { owner, svc } = setup();
-    const c = svc.create(owner, "small");
+    const { owner, ws, svc } = setup();
+    const c = svc.create(owner, ws, "small");
     expect(c.meta.title).toBe(DEFAULT_TITLE);
     svc.titleFromFirstInstruction(c, "Create notes/todo.md\nwith a list");
     expect(svc.list(owner)[0]!.title).toBe("Create notes/todo.md");
@@ -201,8 +204,8 @@ describe("saved conversations", () => {
   });
 
   it("delete stops it, tells the tabs, and removes it for good", () => {
-    const { store, owner, svc } = setup();
-    const c = svc.create(owner, "small");
+    const { store, owner, ws, svc } = setup();
+    const c = svc.create(owner, ws, "small");
     c.broadcast({ type: "user_message", text: "secret-ish", at: "t" });
     let dropped = false;
     c.attach({ send: () => undefined, dropped: () => (dropped = true) });
@@ -213,9 +216,9 @@ describe("saved conversations", () => {
   });
 
   it("deletes conversations older than the retention period", () => {
-    const { store, owner, svc } = setup();
-    const old = svc.create(owner, "small");
-    const recent = svc.create(owner, "small");
+    const { store, owner, ws, svc } = setup();
+    const old = svc.create(owner, ws, "small");
+    const recent = svc.create(owner, ws, "small");
     svc.release(old);
     store.database.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", old.id);
     svc.cleanup();
@@ -224,8 +227,8 @@ describe("saved conversations", () => {
   });
 
   it("exports Markdown", () => {
-    const { owner, svc } = setup();
-    const c = svc.create(owner, "small");
+    const { owner, ws, svc } = setup();
+    const c = svc.create(owner, ws, "small");
     c.broadcast({ type: "user_message", text: "List files", at: "t1" });
     c.broadcast({ type: "reply", status: "finished", text: "Two files.", at: "t2" });
     const out = svc.exportMarkdown(c.id, owner)!;
@@ -306,6 +309,107 @@ describe("Conversation approvals", () => {
   });
 });
 
+describe("workspaces", () => {
+  const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-ws-")));
+  const setup = async (opts: { first?: string | null; roots?: string[]; writeExtensions?: string[] } = {}) => {
+    const base = tmp();
+    const root = path.join(base, "root");
+    fs.mkdirSync(path.join(root, "a", "b"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.mkdirSync(path.join(base, "outside"));
+    fs.writeFileSync(path.join(root, "file.txt"), "x");
+    fs.symlinkSync(path.join(base, "outside"), path.join(root, "link-out"), "junction");
+    const store = memoryStore();
+    const cfg = {
+      workspaceRoots: opts.roots ?? [root],
+      firstWorkspace: opts.first === undefined ? root : opts.first,
+      mcpFilesystem: false,
+      writeExtensions: opts.writeExtensions ?? ["md", "txt"],
+    } as any;
+    const svc = new WorkspacesService(cfg, store);
+    await svc.onModuleInit();
+    return { base, root, store, svc };
+  };
+  const refusal = async (p: Promise<unknown>) => {
+    const err = await p.catch((e) => e);
+    expect(err).toBeInstanceOf(WorkspaceError);
+    return (err as WorkspaceError).message;
+  };
+
+  it("creates the first workspace from OUTPOST_ALLOWED_ROOT and gives it the older conversations", async () => {
+    const store = memoryStore();
+    const owner = store.users.credentials("sneha")!.user.id;
+    // A conversation from before workspaces existed.
+    store.database.db.prepare("INSERT INTO conversations (id, user_id, title, model, created_at, updated_at) VALUES ('old', ?, 't', 'small', 'x', 'x')").run(owner);
+    const base = tmp();
+    const svc = new WorkspacesService({ workspaceRoots: [base], firstWorkspace: base, mcpFilesystem: false, writeExtensions: [] } as any, store);
+    await svc.onModuleInit();
+    const [w] = store.workspaces.list();
+    expect(w).toMatchObject({ name: path.basename(base), path: base, mode: "write", archived: false });
+    expect(store.conversations.get("old")!.workspaceId).toBe(w!.id);
+    // A second start does not add another.
+    await new WorkspacesService({ workspaceRoots: [base], firstWorkspace: base, mcpFilesystem: false, writeExtensions: [] } as any, store).onModuleInit();
+    expect(store.workspaces.count()).toBe(1);
+  });
+
+  it("accepts only existing folders inside a root, refusing links out and protected names", async () => {
+    const { base, root, svc } = await setup();
+    expect(await svc.checkPath(path.join(root, "a", "b"))).toBe(path.join(root, "a", "b"));
+    expect(await svc.checkPath(root)).toBe(root);
+    expect(await refusal(svc.checkPath(path.join(base, "outside")))).toMatch(/not inside a workspace root/);
+    expect(await refusal(svc.checkPath(path.join(root, "link-out")))).toMatch(/not inside a workspace root/);
+    expect(await refusal(svc.checkPath(path.join(root, "a", "..", "..", "outside")))).toMatch(/not inside/);
+    expect(await refusal(svc.checkPath(path.join(root, ".git")))).toMatch(/protected/);
+    expect(await refusal(svc.checkPath(path.join(root, "missing")))).toMatch(/does not exist/);
+    expect(await refusal(svc.checkPath(path.join(root, "file.txt")))).toMatch(/not a folder/);
+    expect(await refusal(svc.checkPath("a/b"))).toMatch(/full path/);
+    expect(await refusal(svc.checkPath(path.parse(root).root))).toMatch(/root/);
+  });
+
+  it("keeps names and folders unique and file types within the server's list", async () => {
+    const { root, svc } = await setup();
+    const name = path.basename(root);
+    expect(await refusal(svc.create({ name: "Again", path: root, mode: "write", writeExtensions: null }))).toMatch(/already a workspace/);
+    expect(await refusal(svc.create({ name, path: path.join(root, "a"), mode: "write", writeExtensions: null }))).toMatch(/name/);
+    expect(await refusal(svc.create({ name: "bad/name", path: path.join(root, "a"), mode: "write", writeExtensions: null }))).toMatch(/letters/);
+    expect(await refusal(svc.create({ name: "A", path: path.join(root, "a"), mode: "write", writeExtensions: ["md", "exe"] }))).toMatch(/exe/);
+    const a = await svc.create({ name: "A", path: path.join(root, "a"), mode: "write", writeExtensions: [".MD"] });
+    expect(a.writeExtensions).toEqual(["md"]);
+    expect(() => svc.update(a.id, { name: name })).toThrow(/name/);
+  });
+
+  it("read-only workspaces get no tools that write; changes apply to the next instruction", async () => {
+    const { root, svc } = await setup();
+    const a = await svc.create({ name: "A", path: path.join(root, "a"), mode: "read", writeExtensions: null });
+    const rt = await svc.acquire(a.id);
+    expect(rt.tools.length).toBeGreaterThan(0);
+    expect(rt.tools.some((t) => t.writes)).toBe(false);
+    expect(rt.guard.root).toBe(path.join(root, "a"));
+    svc.release(rt);
+
+    svc.update(a.id, { mode: "write" });
+    const rt2 = await svc.acquire(a.id);
+    expect(rt2.tools.some((t) => t.writes)).toBe(true);
+    svc.release(rt2);
+
+    svc.update(a.id, { archived: true });
+    expect(await refusal(svc.acquire(a.id))).toMatch(/archived/);
+    expect(await svc.pickForNew(a.id)).toBeNull();
+    expect((await svc.pickForNew())!.name).toBe(path.basename(root));
+    expect((await svc.infos()).find((w) => w.id === a.id)).toEqual({ id: a.id, name: "A", mode: "write", archived: true, available: false });
+  });
+
+  it("a workspace whose root was removed from the config is unavailable", async () => {
+    const { root, store } = await setup();
+    const other = tmp();
+    const svc = new WorkspacesService({ workspaceRoots: [other], firstWorkspace: null, mcpFilesystem: false, writeExtensions: [] } as any, store);
+    await svc.onModuleInit();
+    const [info] = await svc.infos();
+    expect(info).toMatchObject({ name: path.basename(root), available: false });
+    expect(await svc.pickForNew()).toBeNull();
+  });
+});
+
 describe("config", () => {
   const base = {
     AI_GATEWAY_KEY: "air_x",
@@ -315,6 +419,18 @@ describe("config", () => {
   };
   it("refuses an audit log inside the allowed folder", () => {
     expect(() => loadConfig({ ...base, OUTPOST_AUDIT_LOG: path.join(os.tmpdir(), "sandbox", "audit.jsonl") })).toThrow(/outside/);
+  });
+  it("uses the workspace roots, falling back to the allowed folder, and keeps the database out of them", () => {
+    const roots = [path.join(os.tmpdir(), "r1"), path.join(os.tmpdir(), "r2")];
+    expect(loadConfig(base).workspaceRoots).toEqual([path.join(os.tmpdir(), "sandbox")]);
+    const cfg = loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(",") });
+    expect(cfg.workspaceRoots).toEqual(roots);
+    expect(cfg.firstWorkspace).toBe(path.join(os.tmpdir(), "sandbox"));
+    expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(","), OUTPOST_DB: path.join(roots[1]!, "x.db") })).toThrow(/outside/);
+    expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: "relative/path" })).toThrow(/absolute/);
+    const { OUTPOST_ALLOWED_ROOT: _r, ...noRoot } = base;
+    expect(() => loadConfig(noRoot)).toThrow(/OUTPOST_WORKSPACE_ROOTS/);
+    expect(loadConfig({ ...noRoot, OUTPOST_WORKSPACE_ROOTS: roots[0] }).firstWorkspace).toBeNull();
   });
   it("allows only local origins unless public ones are listed", () => {
     const cfg = loadConfig({ ...base, OUTPOST_PORT: "3000" });

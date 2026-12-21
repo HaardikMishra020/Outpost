@@ -78,8 +78,8 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
     return conv;
   }
 
-  create(userId: number, model: string): Conversation {
-    const meta = this.store.conversations.create(randomUUID(), userId, DEFAULT_TITLE, model);
+  create(userId: number, workspaceId: number, model: string): Conversation {
+    const meta = this.store.conversations.create(randomUUID(), userId, workspaceId, DEFAULT_TITLE, model);
     const conv = new Conversation({
       meta,
       approvalMs: this.cfg.approvalSeconds * 1000,
@@ -159,7 +159,13 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
   exportMarkdown(id: string, userId: number): { title: string; markdown: string } | null {
     const meta = this.store.conversations.getOwned(id, userId);
     if (!meta) return null;
-    const lines = [`# ${meta.title}`, "", `Model: ${meta.model} · Started: ${meta.createdAt} · Tokens: ${meta.tokens.input} in, ${meta.tokens.output} out`, ""];
+    const workspace = this.store.workspaces.byId(meta.workspaceId)?.name ?? "unknown";
+    const lines = [
+      `# ${meta.title}`,
+      "",
+      `Workspace: ${workspace} · Model: ${meta.model} · Started: ${meta.createdAt} · Tokens: ${meta.tokens.input} in, ${meta.tokens.output} out`,
+      "",
+    ];
     for (const m of this.store.conversations.fullTimeline(id)) lines.push(...toMarkdown(m));
     return { title: meta.title, markdown: lines.join("\n") };
   }

@@ -251,7 +251,10 @@ describe("Outpost server end to end", () => {
   it("says hello with the role, the models offered, and an empty list", async () => {
     const s = openSocket(cookie);
     const hello = await s.next((m) => m.type === "hello", 0);
-    expect(hello).toMatchObject({ user: "tester", role: "admin", root: "sandbox" });
+    expect(hello).toMatchObject({ user: "tester", role: "admin" });
+    // The first workspace comes from OUTPOST_ALLOWED_ROOT; users see its name, never its path.
+    expect(hello.workspaces).toEqual([{ id: 1, name: "sandbox", mode: "write", available: true, archived: false }]);
+    expect(JSON.stringify(hello)).not.toContain(base);
     // The key may use small and medium (from /health); the admin allowed everything.
     expect(hello.models).toEqual({ allowed: ["small", "medium"], default: "small" });
     expect((await s.next((m) => m.type === "conversation_list", 0)).items).toEqual([]);
@@ -266,6 +269,7 @@ describe("Outpost server end to end", () => {
     const conv = await s.next((m) => m.type === "conversation" && m.conversation, 0);
     firstId = conv.conversation.id;
     expect(conv.conversation.model).toBe("small");
+    expect(conv.conversation.workspaceId).toBe(1);
     const approval = await s.next((m) => m.type === "approval_request", 0);
     expect(approval.preview).toMatchObject({ action: "Create file", target: "First.md", detail: "hello from First" });
     expect(fs.existsSync(path.join(root, "First.md"))).toBe(false); // nothing before approval
@@ -446,6 +450,130 @@ describe("Outpost server end to end", () => {
     });
   });
 
+  describe("workspaces and the file browser", () => {
+    let meena = "";
+    let docsId = 0;
+    const files = (cookie: string, id: number, p: string) => api("GET", `/api/workspaces/${id}/files?path=${encodeURIComponent(p)}`, cookie);
+    const file = (cookie: string, id: number, p: string) => api("GET", `/api/workspaces/${id}/file?path=${encodeURIComponent(p)}`, cookie);
+
+    beforeAll(async () => {
+      fs.mkdirSync(path.join(root, "docs", "deep"), { recursive: true });
+      fs.writeFileSync(path.join(root, "docs", "readme.md"), "# Docs\napi_key = sk-live-abcdefghijklmnopqrstuvwxyz123456\n");
+      fs.writeFileSync(path.join(root, "docs", ".env"), "SECRET=1");
+      fs.writeFileSync(path.join(root, "docs", "image.bin"), Buffer.from([1, 0, 2, 0, 3]));
+      fs.mkdirSync(path.join(base, "elsewhere"));
+      fs.writeFileSync(path.join(base, "elsewhere", "secret.txt"), "TOP-SECRET-OUTSIDE");
+      // A junction inside the workspace that leads out of it.
+      fs.symlinkSync(path.join(base, "elsewhere"), path.join(root, "docs", "escape"), "junction");
+      const res = await api("POST", "/api/admin/users", cookie, {
+        username: "meena",
+        password: RAVI_PASSWORD,
+        role: "user",
+        confirmPassword: PASSWORD,
+      });
+      expect(res.status).toBe(201);
+      meena = await loginCookie("meena", RAVI_PASSWORD);
+    });
+
+    it("lists folders and reads text files, hiding protected names and links that lead out", async () => {
+      expect((await files("", 1, "")).status).toBe(401);
+      const top = await (await files(meena, 1, "")).json();
+      expect(top.path).toBe("");
+      expect(top.entries.find((e: any) => e.name === "docs")).toMatchObject({ type: "dir", size: null });
+      expect(top.entries.find((e: any) => e.name === "First.md")).toMatchObject({ type: "file", size: 16 });
+
+      const docs = await (await files(meena, 1, "docs")).json();
+      expect(docs.entries.map((e: any) => e.name)).toEqual(["deep", "image.bin", "readme.md"]); // folders first; no .env, no escape
+      expect(docs.hidden).toBe(2);
+
+      const readme = await (await file(meena, 1, "docs/readme.md")).json();
+      expect(readme).toMatchObject({ path: "docs/readme.md", kind: "text" });
+      expect(readme.redacted).toBeGreaterThan(0);
+      expect(readme.text).toContain("# Docs");
+      expect(readme.text).not.toContain("sk-live");
+      expect(await (await file(meena, 1, "docs/image.bin")).json()).toMatchObject({ kind: "binary", size: 5 });
+    });
+
+    it("refuses every way out of the workspace", async () => {
+      for (const p of ["docs/.env", "../elsewhere/secret.txt", path.join(base, "elsewhere", "secret.txt"), "docs/escape/secret.txt"]) {
+        const res = await file(meena, 1, p);
+        expect(res.status, p).toBe(403);
+        expect(await res.text()).not.toContain("TOP-SECRET");
+      }
+      expect((await files(meena, 1, "docs/escape")).status).toBe(403);
+      expect((await files(meena, 1, "..")).status).toBe(403);
+      expect((await files(meena, 99, "")).status).toBe(404);
+      expect((await file(meena, 1, "docs/missing.md")).status).toBe(404);
+    });
+
+    it("admins add workspaces only inside the roots, with the password again", async () => {
+      const add = (body: object, c = cookie) => api("POST", "/api/admin/workspaces", c, { confirmPassword: PASSWORD, writeExtensions: null, ...body });
+      expect((await api("GET", "/api/admin/workspaces", meena)).status).toBe(403);
+      expect((await add({ name: "Docs", path: path.join(root, "docs"), mode: "read" }, meena)).status).toBe(403);
+      expect((await add({ name: "Docs", path: path.join(root, "docs"), mode: "read", confirmPassword: "nope nope nope" })).status).toBe(403);
+
+      const outside = await add({ name: "Elsewhere", path: path.join(base, "elsewhere"), mode: "write" });
+      expect(outside.status).toBe(400);
+      expect((await outside.json()).message).toMatch(/not inside a workspace root/);
+      expect((await add({ name: "Escape", path: path.join(root, "docs", "escape"), mode: "write" })).status).toBe(400); // junction out
+      expect((await add({ name: "Missing", path: path.join(root, "nope"), mode: "write" })).status).toBe(400);
+      expect((await add({ name: "Relative", path: "docs", mode: "write" })).status).toBe(400);
+      expect((await add({ name: "Again", path: root, mode: "write" })).status).toBe(409);
+      expect((await add({ name: "Exe", path: path.join(root, "docs"), mode: "write", writeExtensions: ["exe"] })).status).toBe(400);
+
+      const tabs = openSocket(meena);
+      await tabs.next((m) => m.type === "hello", 0);
+      const res = await add({ name: "Docs", path: path.join(root, "docs"), mode: "read" });
+      expect(res.status).toBe(201);
+      const view = await res.json();
+      const docs = view.items.find((w: any) => w.name === "Docs");
+      docsId = docs.id;
+      expect(docs).toMatchObject({ mode: "read", available: true, path: fs.realpathSync(path.join(root, "docs")) });
+      expect(view.roots).toEqual([fs.realpathSync(root)]);
+      // Open tabs are told, by name only.
+      const pushed = await tabs.next((m) => m.type === "workspaces" && m.items.length === 2, 0);
+      expect(JSON.stringify(pushed)).not.toContain(base);
+      tabs.ws.close();
+    });
+
+    it("a read-only workspace offers no tools that write", async () => {
+      const s = openSocket(meena);
+      await s.next((m) => m.type === "hello", 0);
+      const callsBefore = gatewayCalls.length;
+      await s.send({ type: "instruction", text: "Write a file named ReadOnly", workspace: docsId });
+      const conv = await s.next((m) => m.type === "conversation" && m.conversation, 0);
+      expect(conv.conversation.workspaceId).toBe(docsId);
+      await s.next((m) => m.type === "reply", 0);
+      expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false);
+      expect(fs.existsSync(path.join(root, "docs", "ReadOnly.md"))).toBe(false);
+      const sent = gatewayCalls[callsBefore];
+      expect(sent.instructions).toContain("list_directory");
+      expect(sent.instructions).not.toMatch(/- (write_file|edit_file|create_directory|move_file):/);
+      s.ws.close();
+    });
+
+    it("an archived workspace takes no new instructions, but its conversations stay readable", async () => {
+      const s = openSocket(meena);
+      const list = await s.next((m) => m.type === "conversation_list" && m.items.length === 1, 0);
+      const id = list.items[0].id;
+
+      const res = await api("PATCH", `/api/admin/workspaces/${docsId}`, cookie, { archived: true, confirmPassword: PASSWORD });
+      expect(res.status).toBe(200);
+      const pushed = await s.next((m) => m.type === "workspaces" && m.items.some((w: any) => w.id === docsId && w.archived), 0);
+      expect(pushed.items.find((w: any) => w.id === docsId).available).toBe(false);
+
+      await openConversation(s, id);
+      expect(s.inbox.some((m) => m.type === "user_message")).toBe(true);
+      await s.send({ type: "instruction", text: "Write a file named Archived" });
+      await s.next((m) => m.type === "error" && m.message.includes("workspace can't be used"), 0);
+      await s.send({ type: "new" });
+      await s.send({ type: "instruction", text: "Write a file named Archived", workspace: docsId });
+      await s.next((m) => m.type === "error" && m.message.includes("Pick another one"), 0);
+      expect((await files(meena, docsId, "")).status).toBe(409);
+      s.ws.close();
+    });
+  });
+
   it("logout closes the socket and ends the session", async () => {
     const s = openSocket(cookie);
     await s.next((m) => m.type === "hello", 0);
@@ -473,6 +601,9 @@ describe("Outpost server end to end", () => {
       "approval_answered",
       "reply",
       "model_changed",
+      "admin_workspace_created",
+      "admin_workspace_updated",
+      "file_viewed",
       "conversation_deleted",
       "admin_confirm_failed",
       "admin_user_created",

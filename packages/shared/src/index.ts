@@ -16,7 +16,13 @@ const ConversationId = z.string().uuid();
 
 export const ClientMessage = z.discriminatedUnion("type", [
   /** Runs in the open conversation; with none open, starts a new one (with this model, if given). */
-  z.object({ type: z.literal("instruction"), text: z.string().trim().min(1).max(MAX_INSTRUCTION_LENGTH), model: ModelField.optional() }),
+  z.object({
+    type: z.literal("instruction"),
+    text: z.string().trim().min(1).max(MAX_INSTRUCTION_LENGTH),
+    model: ModelField.optional(),
+    /** For a new conversation: the workspace it works in. */
+    workspace: z.number().int().positive().optional(),
+  }),
   z.object({ type: z.literal("approval"), id: z.string().min(1).max(64), approved: z.boolean() }),
   z.object({ type: z.literal("stop") }),
   /** Show a saved conversation in this tab. */
@@ -63,6 +69,8 @@ export type Role = "admin" | "user";
 
 export type ConversationSummary = {
   id: string;
+  /** The workspace it works in; fixed for the life of the conversation. */
+  workspaceId: number;
   title: string;
   model: string;
   createdAt: string;
@@ -73,8 +81,24 @@ export type ConversationSummary = {
 
 export type ModelChoice = { allowed: string[]; default: string };
 
+/** A workspace as users see it: a name, never the path on the server. */
+export type WorkspaceInfo = {
+  id: number;
+  name: string;
+  mode: "read" | "write";
+  /** False when it is archived, or its folder is missing or no longer inside a workspace root. */
+  available: boolean;
+  /** Archived workspaces are listed only so their conversations can still be read. */
+  archived: boolean;
+};
+
+/** One entry in the file browser. */
+export type FileEntry = { name: string; type: "file" | "dir"; size: number | null; modified: string | null };
+
 export type ServerMessage =
-  | { type: "hello"; user: string; role: Role; root: string; models: ModelChoice; gateway: GatewayStatus | null }
+  | { type: "hello"; user: string; role: Role; workspaces: WorkspaceInfo[]; models: ModelChoice; gateway: GatewayStatus | null }
+  /** The workspaces changed (admin page). */
+  | { type: "workspaces"; items: WorkspaceInfo[] }
   /** The user's saved conversations, newest first. Sent on connect and whenever one changes. */
   | { type: "conversation_list"; items: ConversationSummary[] }
   /** The conversation this tab shows (null: none yet). The timeline is replayed right after it. */

@@ -219,3 +219,37 @@ a.button:hover { border-color: var(--muted); }
 .confirm .actions { display: flex; gap: 8px; justify-content: flex-end; }
 @media (max-width: 640px) { .add-user { grid-template-columns: 1fr; } }
 .settings select { max-width: 240px; }
+
+/* ---------- files panel ---------- */
+.shell.files-open { grid-template-columns: 270px 1fr 360px; }
+.files { border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.files header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.files header h2 { margin: 0; font-size: 15px; }
+.files header button { padding: 2px 8px; }
+.files .crumbs { padding: 8px 12px; font-size: 13px; display: flex; flex-wrap: wrap; align-items: center; }
+.files .crumbs button { background: none; border: none; padding: 0; color: var(--accent, inherit); cursor: pointer; font: inherit; text-decoration: underline; }
+.files .error { color: var(--bad); padding: 0 12px 8px; }
+.files .entries { list-style: none; margin: 0; padding: 0 6px; overflow-y: auto; flex: 1; min-height: 0; }
+.files .entries li { margin: 0; }
+.files .entries li.muted { padding: 6px 8px; }
+.files .entries button { width: 100%; display: flex; gap: 8px; align-items: center; text-align: left; background: none; border: none; border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 14px; color: inherit; cursor: pointer; }
+.files .entries button:hover { background: var(--bg); }
+.files .entries .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files .viewer { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0 12px; gap: 6px; }
+.files .viewer-top { display: flex; gap: 8px; align-items: center; }
+.files .viewer-top code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files .viewer pre { flex: 1; min-height: 0; overflow: auto; margin: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+.files .foot { padding: 8px 12px; margin: 0; border-top: 1px solid var(--line); }
+.top button.on { background: var(--user-bg); }
+@media (max-width: 1100px) {
+  .shell.files-open { grid-template-columns: 270px 1fr; }
+  .shell.files-open .files { position: fixed; right: 0; top: 0; bottom: 0; width: min(380px, 92vw); z-index: 20; box-shadow: -8px 0 24px rgb(0 0 0 / 0.3); }
+}
+@media (max-width: 800px) { .shell.files-open { grid-template-columns: 1fr; } }
+.card code.path { font-size: 12.5px; word-break: break-all; }
+.card .bad { color: var(--bad); }
+.add-workspace { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: end; }
+.add-workspace label { display: grid; gap: 4px; font-size: 13.5px; }
+.add-workspace .wide { grid-column: span 1; }
+.add-workspace button { justify-self: start; }
+@media (max-width: 640px) { .add-workspace { grid-template-columns: 1fr; } }

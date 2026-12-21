@@ -9,6 +9,8 @@ import { AuthController } from "./auth/auth.controller.js";
 import { AuthService } from "./auth/auth.service.js";
 import { CONFIG, type ServerConfig } from "./config.js";
 import { Store } from "./db/store.js";
+import { FilesController } from "./workspaces/files.controller.js";
+import { WorkspacesService } from "./workspaces/workspaces.service.js";
 import { WsServer } from "./ws/ws.server.js";
 
 @Module({})
@@ -16,7 +18,7 @@ export class AppModule {
   static forConfig(cfg: ServerConfig): DynamicModule {
     return {
       module: AppModule,
-      controllers: [AuthController, ConversationsController, AdminController],
+      controllers: [AuthController, ConversationsController, AdminController, FilesController],
       providers: [
         { provide: CONFIG, useValue: cfg },
         { provide: Store, useFactory: () => Store.open(cfg) },
@@ -27,6 +29,7 @@ export class AppModule {
         },
         AuditService,
         ConversationsService,
+        WorkspacesService,
         AgentService,
         GatewayStatusService,
         WsServer,

@@ -9,6 +9,17 @@ type Settings = {
   retentionDays: number;
   maxRetentionDays: number;
 };
+type AdminWorkspace = {
+  id: number;
+  name: string;
+  path: string;
+  mode: "read" | "write";
+  writeExtensions: string[] | null;
+  archived: boolean;
+  available: boolean;
+  problem: string | null;
+};
+type Workspaces = { roots: string[]; serverWriteExtensions: string[]; items: AdminWorkspace[]; suggestions: string[] };
 type Pending = { label: string; run: (confirmPassword: string) => Promise<unknown> };
 
 /**
@@ -19,13 +30,19 @@ export default function AdminPage() {
   const [me, setMe] = useState<{ user: string; role: string } | null>(null);
   const [users, setUsers] = useState<User[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [workspaces, setWorkspaces] = useState<Workspaces | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
 
   const load = useCallback(async () => {
-    const [u, s] = await Promise.all([api("GET", "/api/admin/users"), api("GET", "/api/admin/settings")]);
+    const [u, s, w] = await Promise.all([
+      api("GET", "/api/admin/users"),
+      api("GET", "/api/admin/settings"),
+      api("GET", "/api/admin/workspaces"),
+    ]);
     setUsers(u as User[]);
     setSettings(s as Settings);
+    setWorkspaces(w as Workspaces);
   }, []);
 
   useEffect(() => {
@@ -66,8 +83,8 @@ export default function AdminPage() {
         </a>
       </header>
       <p className="muted">
-        Changes here need your password again and are written to the audit log. Folders, MCP servers and the outer limits are set in
-        the server&rsquo;s configuration, not here.
+        Changes here need your password again and are written to the audit log. The workspace roots, MCP servers and the outer limits
+        are set in the server&rsquo;s configuration, not here.
       </p>
       {message && (
         <div className={`banner ${message.ok ? "ok" : "bad"}`} role="status">
@@ -76,6 +93,7 @@ export default function AdminPage() {
       )}
 
       <Users users={users} me={me.user} confirm={confirm} />
+      {workspaces && <WorkspacesCard data={workspaces} confirm={confirm} />}
       {settings && <SettingsForm settings={settings} confirm={confirm} />}
 
       {pending && (
@@ -175,6 +193,134 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
             <option value="user">user</option>
             <option value="admin">admin</option>
           </select>
+        </label>
+        <button className="primary" type="submit">
+          Add
+        </button>
+      </form>
+    </section>
+  );
+}
+
+function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: string, r: Pending["run"]) => void }) {
+  const types = (w: { writeExtensions: string[] | null }) => (w.writeExtensions ? w.writeExtensions.join(", ") : "all the server allows");
+  const parseTypes = (raw: string) => {
+    const list = raw.split(/[\s,]+/).filter(Boolean);
+    return list.length ? list : null;
+  };
+  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "archived">>) =>
+    confirm(`${label} (${w.name})`, (confirmPassword) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, confirmPassword }));
+
+  const add = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const f = new FormData(form);
+    const name = String(f.get("name") ?? "").trim();
+    const body = {
+      name,
+      path: String(f.get("path") ?? "").trim(),
+      mode: String(f.get("mode") ?? "write"),
+      writeExtensions: parseTypes(String(f.get("types") ?? "")),
+    };
+    confirm(`Add workspace ${name}`, async (confirmPassword) => {
+      await api("POST", "/api/admin/workspaces", { ...body, confirmPassword });
+      form.reset();
+    });
+  };
+
+  return (
+    <section className="card">
+      <h2>Workspaces</h2>
+      <p className="muted small">
+        The folders conversations work in. Each conversation stays in the workspace it started in. A workspace must be a folder that already
+        exists inside {data.roots.length === 1 ? "the workspace root" : "one of the workspace roots"}:{" "}
+        {data.roots.map((r) => (
+          <code key={r}>{r} </code>
+        ))}
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Folder</th>
+            <th>Access</th>
+            <th>File types it may write</th>
+            <th>Status</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {data.items.map((w) => (
+            <tr key={w.id} className={w.archived ? "disabled" : undefined}>
+              <td>{w.name}</td>
+              <td>
+                <code className="path" title={w.path}>
+                  {w.path}
+                </code>
+              </td>
+              <td>
+                <select value={w.mode} onChange={(e) => update(w, e.target.value === "read" ? "Make read only" : "Allow changes", { mode: e.target.value as AdminWorkspace["mode"] })}>
+                  <option value="write">read and write</option>
+                  <option value="read">read only</option>
+                </select>
+              </td>
+              <td className="small">{w.mode === "read" ? <span className="muted">none (read only)</span> : types(w)}</td>
+              <td className="small">{w.archived ? "Archived" : w.available ? "Active" : <span className="bad">{w.problem}</span>}</td>
+              <td className="row-actions">
+                <button
+                  onClick={() => {
+                    const name = window.prompt("New name:", w.name)?.trim();
+                    if (name && name !== w.name) update(w, "Rename", { name });
+                  }}
+                >
+                  Rename
+                </button>
+                <button
+                  onClick={() => {
+                    const raw = window.prompt(
+                      `File types the agent may write here, separated by commas. Leave empty for all the server allows (${data.serverWriteExtensions.join(", ")}).`,
+                      w.writeExtensions?.join(", ") ?? "",
+                    );
+                    if (raw !== null) update(w, "Change file types", { writeExtensions: parseTypes(raw) });
+                  }}
+                >
+                  File types
+                </button>
+                <button onClick={() => update(w, w.archived ? "Restore" : "Archive", { archived: !w.archived })}>{w.archived ? "Restore" : "Archive"}</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted small">
+        Archiving stops new instructions in a workspace. Its conversations stay readable, and nothing in the folder is deleted.
+      </p>
+
+      <form className="add-workspace" onSubmit={add}>
+        <h3>Add a workspace</h3>
+        <label>
+          Name
+          <input name="name" required maxLength={40} pattern="[\p{L}\p{N} ._\-]{1,40}" autoComplete="off" />
+        </label>
+        <label className="wide">
+          Folder (full path)
+          <input name="path" required list="workspace-folders" autoComplete="off" placeholder={data.roots[0]} />
+          <datalist id="workspace-folders">
+            {data.suggestions.map((p) => (
+              <option key={p} value={p} />
+            ))}
+          </datalist>
+        </label>
+        <label>
+          Access
+          <select name="mode" defaultValue="write">
+            <option value="write">read and write</option>
+            <option value="read">read only</option>
+          </select>
+        </label>
+        <label className="wide">
+          File types it may write <span className="muted small">(empty: all the server allows)</span>
+          <input name="types" autoComplete="off" placeholder={data.serverWriteExtensions.join(", ")} />
         </label>
         <button className="primary" type="submit">
           Add

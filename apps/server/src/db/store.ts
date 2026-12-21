@@ -6,16 +6,19 @@ import { ConversationsRepo } from "./conversations.js";
 import { Database } from "./database.js";
 import { SettingsRepo } from "./settings.js";
 import { UsersRepo } from "./users.js";
+import { WorkspacesRepo } from "./workspaces.js";
 
 export class Store implements OnModuleDestroy {
   readonly users: UsersRepo;
   readonly conversations: ConversationsRepo;
   readonly settings: SettingsRepo;
+  readonly workspaces: WorkspacesRepo;
 
   constructor(readonly database: Database, limits: { configModel: ModelName; maxRetentionDays: number }) {
     this.users = new UsersRepo(database);
     this.conversations = new ConversationsRepo(database);
     this.settings = new SettingsRepo(database, limits);
+    this.workspaces = new WorkspacesRepo(database);
   }
 
   static open(cfg: Pick<ServerConfig, "dbFile" | "model" | "maxRetentionDays" | "firstAdmin">): Store {

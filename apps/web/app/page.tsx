@@ -2,6 +2,7 @@
 
 import type { Step } from "@outpost/shared";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { FilesPanel } from "./FilesPanel";
 import { api, formatTokens, useOutpost, type Approval } from "./useOutpost";
 
 const EXAMPLES = [
@@ -25,6 +26,9 @@ export default function Home() {
   const o = useOutpost();
   const [text, setText] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  // Refresh the file panel after every reply, so changes show up.
+  const replies = o.items.filter((i) => i.type === "reply").length;
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -80,7 +84,7 @@ export default function Home() {
   const gatewayState = !o.gateway ? "wait" : o.gateway.usable ? "ok" : "bad";
 
   return (
-    <div className={`shell ${menuOpen ? "menu-open" : ""}`}>
+    <div className={`shell ${menuOpen ? "menu-open" : ""} ${filesOpen && o.workspace ? "files-open" : ""}`}>
       <aside className="sidebar" aria-label="Conversations">
         <button className="primary new" onClick={startNew} disabled={o.connection !== "open"}>
           + New conversation
@@ -99,7 +103,9 @@ export default function Home() {
                 {c.title}
               </span>
               <span className="sub">
-                {timeAgo(c.updatedAt)} · {c.model} · {formatTokens(c.tokens.input + c.tokens.output)} tokens
+                {timeAgo(c.updatedAt)} ·{" "}
+                {o.workspaces.length > 1 && `${o.workspaces.find((w) => w.id === c.workspaceId)?.name ?? "?"} · `}
+                {c.model} · {formatTokens(c.tokens.input + c.tokens.output)} tokens
               </span>
             </button>
           ))}
@@ -119,9 +125,37 @@ export default function Home() {
           <span className="brand">Outpost</span>
           <span className="meta">
             {o.hello && (
-              <span title="The only folder Outpost may touch">
-                Folder <code>{o.hello.root}</code>
-              </span>
+              <label
+                className="model"
+                title={
+                  o.current
+                    ? "This conversation's workspace. Picking another starts a new conversation."
+                    : "The folder the new conversation works in"
+                }
+              >
+                Workspace
+                <select
+                  value={o.workspace?.id ?? ""}
+                  onChange={(e) => o.setWorkspace(Number(e.target.value))}
+                  disabled={o.connection !== "open" || o.busy}
+                >
+                  {!o.workspace && <option value="">none</option>}
+                  {o.workspaces
+                    .filter((w) => w.available || w.id === o.workspace?.id)
+                    .map((w) => (
+                      <option key={w.id} value={w.id} disabled={!w.available}>
+                        {w.name}
+                        {w.mode === "read" ? " (read only)" : ""}
+                        {w.available ? "" : " (unavailable)"}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            )}
+            {o.workspace && (
+              <button className={filesOpen ? "on" : ""} onClick={() => setFilesOpen((v) => !v)} aria-pressed={filesOpen}>
+                Files
+              </button>
             )}
             {o.models && o.model && (
               <label className="model" title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}>
@@ -180,6 +214,24 @@ export default function Home() {
               The AI is unavailable{o.gateway.reason ? `: ${o.gateway.reason}` : ""}. Instructions will fail until it is back.
             </div>
           )}
+          {o.hello && o.current && o.workspace && !o.workspace.available && (
+            <div className="banner warn" role="status">
+              This conversation&rsquo;s workspace, {o.workspace.name}, {o.workspace.archived ? "was archived" : "can't be used now"}. You can still read and
+              export it; pick a workspace to start a new conversation.
+            </div>
+          )}
+          {o.hello && !o.current && !o.workspace && (
+            <div className="banner warn" role="status">
+              There is no workspace to work in yet.{" "}
+              {o.hello.role === "admin" ? (
+                <>
+                  Add one on the <a href="/admin/">admin page</a>.
+                </>
+              ) : (
+                "Ask an admin to add one."
+              )}
+            </div>
+          )}
           {notice && (
             <div className="banner bad" role="alert">
               {notice}
@@ -191,7 +243,8 @@ export default function Home() {
           {o.items.length === 0 && !o.currentId && (
             <div className="empty">
               <h2>What should change on the server?</h2>
-              Outpost works only inside its folder and asks before changing anything.
+              Outpost works only inside {o.workspace ? <strong>{o.workspace.name}</strong> : "its workspace"}
+              {o.workspace?.mode === "read" ? ", which is read only." : " and asks before changing anything."}
               <div className="examples">
                 {EXAMPLES.map((ex) => (
                   <button
@@ -270,6 +323,7 @@ export default function Home() {
           <span className="hint">Enter to send, Shift+Enter for a new line. Everything you send is stored on the AI gateway for 30 days.</span>
         </footer>
       </div>
+      {filesOpen && o.workspace && <FilesPanel workspace={o.workspace} onClose={() => setFilesOpen(false)} refreshKey={replies} />}
     </div>
   );
 }

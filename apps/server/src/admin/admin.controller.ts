@@ -1,12 +1,16 @@
 /**
- * The admin area: users and roles, which models users may pick, and how long
- * conversations are kept. Only inside the limits set in the server config;
- * nothing here can add programs, folders or widen a limit.
+ * The admin area: users and roles, workspaces, which models users may pick,
+ * and how long conversations are kept. Only inside the limits set in the server
+ * config: workspaces only inside the workspace roots, file types only from the
+ * server's list. Nothing here can add programs or widen a limit.
  *
  * Every change needs the admin's password again (confirmPassword) and is
  * audited with the values before and after.
  */
+import fs from "node:fs/promises";
+import path from "node:path";
 import { Body, Controller, Get, HttpCode, HttpException, Param, Patch, Post, Put, Req } from "@nestjs/common";
+import { isProtectedName } from "@outpost/agent";
 import { MODEL_NAMES } from "@outpost/shared";
 import type { FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -18,6 +22,8 @@ import { requireAdmin } from "../auth/guards.js";
 import { hashPassword } from "../auth/password.js";
 import { Store } from "../db/store.js";
 import { USERNAME_RE, type User } from "../db/users.js";
+import type { Workspace } from "../db/workspaces.js";
+import { WorkspaceError, WorkspacesService } from "../workspaces/workspaces.service.js";
 import { WsServer } from "../ws/ws.server.js";
 
 const Confirm = { confirmPassword: z.string().min(1).max(200) };
@@ -43,6 +49,25 @@ const UpdateSettings = z.object({
   retentionDays: z.number().int(),
 });
 
+const Mode = z.enum(["read", "write"]);
+const Extensions = z.array(z.string().max(16)).max(50).nullable();
+const CreateWorkspace = z.object({
+  ...Confirm,
+  name: z.string().max(100),
+  path: z.string().min(1, "Give the full path of the folder.").max(1024),
+  mode: Mode,
+  writeExtensions: Extensions,
+});
+const UpdateWorkspace = z.object({
+  ...Confirm,
+  name: z.string().max(100).optional(),
+  mode: Mode.optional(),
+  writeExtensions: Extensions.optional(),
+  archived: z.boolean().optional(),
+});
+
+const workspaceAudit = (w: Workspace) => ({ name: w.name, path: w.path, mode: w.mode, writeExtensions: w.writeExtensions, archived: w.archived });
+
 const publicUser = (u: User) => ({ id: u.id, username: u.username, role: u.role, disabled: u.disabled, createdAt: u.createdAt });
 
 @Controller("api/admin")
@@ -54,6 +79,7 @@ export class AdminController {
     private readonly ws: WsServer,
     private readonly conversations: ConversationsService,
     private readonly gatewayStatus: GatewayStatusService,
+    private readonly workspaces: WorkspacesService,
   ) {}
 
   /** Admin role, a valid body, and the admin's password typed again. */
@@ -113,6 +139,62 @@ export class AdminController {
     if (data.disabled === true || data.password) this.endSessions(after.id, session);
     if (data.disabled === true) this.conversations.stopAllOf(after.id);
     return publicUser(after);
+  }
+
+  @Get("workspaces")
+  async listWorkspaces(@Req() req: FastifyRequest) {
+    requireAdmin(this.auth, req);
+    return this.workspacesView();
+  }
+
+  @Post("workspaces")
+  @HttpCode(201)
+  async createWorkspace(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const { session, data } = await this.authorize(req, CreateWorkspace, body);
+    const w = await this.workspaceChange(() =>
+      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions }),
+    );
+    this.audit.record("admin_workspace_created", { user: session.user, workspace: workspaceAudit(w) });
+    return this.workspacesView();
+  }
+
+  @Patch("workspaces/:id")
+  async updateWorkspace(@Req() req: FastifyRequest, @Param("id") rawId: string, @Body() body: unknown) {
+    const { session, data } = await this.authorize(req, UpdateWorkspace, body);
+    const { confirmPassword: _c, ...changes } = data;
+    const { before, after } = await this.workspaceChange(() => this.workspaces.update(Number(rawId), changes));
+    this.audit.record("admin_workspace_updated", { user: session.user, before: workspaceAudit(before), after: workspaceAudit(after) });
+    return this.workspacesView();
+  }
+
+  private async workspaceChange<T>(fn: () => T | Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof WorkspaceError) throw new HttpException(err.message, err.status);
+      throw err;
+    }
+  }
+
+  /** Workspaces with their server paths (admins only), the roots, and folders in the roots that could become one. */
+  private async workspacesView() {
+    const items = await this.workspaces.adminList();
+    const used = new Set(items.map((w) => w.path));
+    const suggestions: string[] = [];
+    for (const root of this.workspaces.roots) {
+      if (!used.has(root)) suggestions.push(root);
+      const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+      for (const e of entries) {
+        const full = path.join(root, e.name);
+        if (e.isDirectory() && !isProtectedName(e.name) && !used.has(full)) suggestions.push(full);
+      }
+    }
+    return {
+      roots: this.workspaces.roots,
+      serverWriteExtensions: this.workspaces.serverWriteExtensions,
+      items,
+      suggestions: suggestions.slice(0, 200),
+    };
   }
 
   @Get("settings")

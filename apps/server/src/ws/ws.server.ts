@@ -18,12 +18,13 @@ import { GatewayStatusService } from "../agent/gateway-status.service.js";
 import { AuditService } from "../audit/audit.service.js";
 import { AuthService, SESSION_COOKIE, readCookie, type Session } from "../auth/auth.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
+import { WorkspacesService } from "../workspaces/workspaces.service.js";
 
 const MAX_MESSAGE_BYTES = 16 * 1024;
 const MAX_MESSAGES_PER_10S = 30;
 
 /** One browser tab: its socket, its login and the conversation it shows. */
-type Tab = { ws: WebSocket; session: Session; current: Conversation | null; sink: Sink };
+type Tab = { ws: WebSocket; session: Session; current: Conversation | null; sink: Sink; creating: boolean };
 
 export type UpgradeVerdict = { ok: true; session: Session } | { ok: false; status: 400 | 401 | 403 | 404; reason: string };
 
@@ -59,6 +60,7 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly gatewayStatus: GatewayStatusService,
     private readonly audit: AuditService,
     private readonly store: Store,
+    private readonly workspaces: WorkspacesService,
   ) {}
 
   onApplicationBootstrap() {
@@ -71,6 +73,12 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
       if (!tabs?.size) return;
       const msg = JSON.stringify({ type: "conversation_list", items: this.conversations.list(userId) } satisfies ServerMessage);
       for (const t of tabs) if (t.ws.readyState === t.ws.OPEN) t.ws.send(msg);
+    });
+    this.workspaces.onChange(() => {
+      void this.workspaces.infos().then((items) => {
+        const msg = JSON.stringify({ type: "workspaces", items } satisfies ServerMessage);
+        for (const ws of this.wss.clients) if (ws.readyState === ws.OPEN) ws.send(msg);
+      });
     });
     this.gatewayStatus.onChange((status) => {
       const msg = JSON.stringify({ type: "gateway", status } satisfies ServerMessage);
@@ -119,7 +127,7 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
     this.alive.set(ws, true);
     ws.on("pong", () => this.alive.set(ws, true));
 
-    const tab: Tab = { ws, session, current: null, sink: null as unknown as Sink };
+    const tab: Tab = { ws, session, current: null, sink: null as unknown as Sink, creating: false };
     const send = (msg: ServerMessage) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
     tab.sink = {
       send,
@@ -131,15 +139,17 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
     };
     this.track(tab);
 
-    send({
-      type: "hello",
-      user: session.user,
-      role: session.role,
-      root: this.agent.displayRoot(),
-      models: this.models(),
-      gateway: this.gatewayStatus.status,
+    void this.workspaces.infos().then((workspaces) => {
+      send({
+        type: "hello",
+        user: session.user,
+        role: session.role,
+        workspaces,
+        models: this.models(),
+        gateway: this.gatewayStatus.status,
+      });
+      send({ type: "conversation_list", items: this.conversations.list(session.userId) });
     });
-    send({ type: "conversation_list", items: this.conversations.list(session.userId) });
 
     const times: number[] = [];
     ws.on("message", (data, isBinary) => {
@@ -158,7 +168,10 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
         return send({ type: "error", message: "Message was not JSON." });
       }
       if (!parsed.success) return send({ type: "error", message: "Message not understood." });
-      this.handle(tab, parsed.data);
+      void this.handle(tab, parsed.data).catch((err) => {
+        this.logger.warn(`message failed: ${String(err)}`);
+        send({ type: "error", message: "Something went wrong on the server." });
+      });
     });
     ws.on("close", () => {
       this.leave(tab);
@@ -167,18 +180,39 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
     ws.on("error", (err) => this.logger.warn(`socket error: ${err.message}`));
   }
 
-  private handle(tab: Tab, msg: ClientMessage) {
+  private async handle(tab: Tab, msg: ClientMessage) {
     const { session, sink } = tab;
     const conv = tab.current;
     switch (msg.type) {
       case "instruction": {
         let target = conv;
         if (!target) {
-          const choice = this.models();
-          const model = msg.model && choice.allowed.includes(msg.model) ? msg.model : choice.default;
-          target = this.conversations.create(session.userId, model);
-          this.audit.record("conversation_created", { user: session.user, conversation: target.id, model });
-          this.show(tab, target);
+          if (tab.creating) {
+            sink.send({ type: "error", message: "Outpost is still starting that conversation." });
+            break;
+          }
+          tab.creating = true;
+          try {
+            const workspace = await this.workspaces.pickForNew(msg.workspace);
+            if (!workspace) {
+              sink.send({
+                type: "error",
+                message:
+                  msg.workspace === undefined
+                    ? "There is no workspace to work in yet. An admin can add one on the admin page."
+                    : "That workspace can't be used now. Pick another one.",
+              });
+              break;
+            }
+            const choice = this.models();
+            const model = msg.model && choice.allowed.includes(msg.model) ? msg.model : choice.default;
+            target = this.conversations.create(session.userId, workspace.id, model);
+            this.audit.record("conversation_created", { user: session.user, conversation: target.id, workspace: workspace.name, model });
+            if (tab.ws.readyState !== tab.ws.OPEN) break;
+            this.show(tab, target);
+          } finally {
+            tab.creating = false;
+          }
         }
         void this.agent.run(target, session.user, msg.text);
         break;

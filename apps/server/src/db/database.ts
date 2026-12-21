@@ -46,6 +46,20 @@ const MIGRATIONS: string[] = [
     value TEXT NOT NULL
   );
   `,
+  // 2: workspaces; every conversation belongs to one
+  `
+  CREATE TABLE workspaces (
+    id               INTEGER PRIMARY KEY,
+    name             TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    path             TEXT NOT NULL UNIQUE,
+    mode             TEXT NOT NULL CHECK (mode IN ('read', 'write')),
+    write_extensions TEXT,
+    archived         INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+  );
+  ALTER TABLE conversations ADD COLUMN workspace_id INTEGER REFERENCES workspaces(id);
+  `,
 ];
 
 export class Database {
