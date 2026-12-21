@@ -274,6 +274,7 @@ export default function Home() {
                     key={it.key}
                     files={it.change.files}
                     dirs={it.change.createdDirs}
+                    deletedDirs={it.change.deletedDirs ?? []}
                     undone={it.undone}
                     disabled={o.busy || o.connection !== "open"}
                     onUndo={() => {
@@ -383,7 +384,10 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
 
   const open = !a.outcome && left > 0;
   return (
-    <section className={`approval ${open ? "" : "closed"}`} aria-label="Approval needed">
+    <section
+      className={`approval ${open ? "" : "closed"} ${a.tool === "delete_path" ? "delete" : ""}`}
+      aria-label="Approval needed"
+    >
       <h3>{a.preview?.action ?? a.tool}</h3>
       {a.preview ? (
         <div className="target">{a.preview.target}</div>
@@ -419,23 +423,32 @@ const STATUS_WORD: Record<ChangedFile["status"], string> = { added: "new", modif
 function ChangeCard({
   files,
   dirs,
+  deletedDirs,
   undone,
   disabled,
   onUndo,
 }: {
   files: ChangedFile[];
   dirs: string[];
+  deletedDirs: string[];
   undone: boolean;
   disabled: boolean;
   onUndo: () => void;
 }) {
   const shown = files.slice(0, 8);
+  // Only the top deleted folders; what was inside them is listed as files.
+  const topDeleted = deletedDirs.filter((d) => !deletedDirs.some((o) => o !== d && d.startsWith(`${o}/`)));
   return (
     <div className={`change ${undone ? "undone" : ""}`}>
       <ul>
         {dirs.map((d) => (
           <li key={`d:${d}`}>
             <code>{d}/</code> <span className="muted small">new folder</span>
+          </li>
+        ))}
+        {topDeleted.map((d) => (
+          <li key={`x:${d}`}>
+            <code>{d}/</code> <span className="muted small deleted">folder deleted</span>
           </li>
         ))}
         {shown.map((f) => (

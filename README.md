@@ -64,6 +64,7 @@ Then open http://localhost:3000.
 - The snapshots live outside the workspace, in `data/snapshots` (`OUTPOST_SNAPSHOTS_DIR`), one git repository per workspace. The workspace gets no `.git` folder, and a workspace that already is a git repository is left alone. Secrets (`.env`, keys...) are never copied into a snapshot.
 - Undo needs git on the server. Workspaces with more than 20,000 files or 500 MB get no snapshots; their approval cards say so.
 - Each undo is written to the audit log and kept in the conversation, so it still shows after a restart.
+- Undoing a delete brings back the files and the folders, empty ones included.
 - Not covered: files inside a nested git repository in the workspace, and an empty folder moved on its own.
 
 ## Workspaces and the file browser
@@ -92,7 +93,17 @@ Outpost starts the official Filesystem MCP server (`@modelcontextprotocol/server
 - read: `read_text_file`, `read_multiple_files`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files`, `get_file_info`
 - write (each needs approval): `create_directory`, `write_file`, `append_file`, `edit_file`, `move_file`, `copy_file`
 
-Not offered: delete, binary reads, and `list_allowed_directories` (it would show the real local path).
+Not offered: the MCP server's own tools for binary reads and `list_allowed_directories` (it would show the real local path).
+
+Outpost adds its own **`delete_path`** (one file, or one folder with everything in it). It is offered only in read-and-write workspaces where undo works, so every delete can be undone. It needs approval like every write; the card shows the file's content or the list of files in the folder. It refuses, without asking:
+
+- links, and folders with a link inside;
+- protected names (`.env`, `.git`, keys...) and folders holding one: snapshots never copy those, so they could not come back;
+- file types the workspace may not change, and folders holding one;
+- folders with more than 200 files; delete smaller parts;
+- the workspace folder itself.
+
+Everything is checked again just before deleting, in case the folder changed while the approval was open.
 
 Outpost is the barrier, not the MCP server:
 
@@ -122,7 +133,7 @@ Set `OUTPOST_MCP_FILESYSTEM=false` to use only the two built-in folder tools. If
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it and list its address in `OUTPOST_PUBLIC_ORIGINS`.
 - **Audit log:** every login, instruction, AI answer, approval, result, recorded change, undo, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
 
-Not yet in place: 2FA, a delete tool (it waits on undo, which is now in), running as a limited service user. These are in build step 6 of the plan.
+Not yet in place: 2FA, running as a limited service user. These are in build step 6 of the plan.
 
 ## Tests
 
@@ -130,7 +141,7 @@ Not yet in place: 2FA, a delete tool (it waits on undo, which is now in), runnin
 pnpm test
 ```
 
-This runs 98 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 70 server tests (7 of them run undo against real git in a temp folder). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 102 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks) and 73 server tests (9 of them run undo against real git in a temp folder). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

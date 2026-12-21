@@ -261,3 +261,6 @@ a.button:hover { border-color: var(--muted); }
 .change button { font-size: 13px; padding: 3px 10px; flex-shrink: 0; }
 .change.undone { border-left-color: var(--line); opacity: 0.7; }
 .change.undone code { text-decoration: line-through; }
+.approval.delete:not(.closed) { border-color: var(--bad); }
+.approval.delete h3 { color: var(--bad); }
+.change .deleted { color: var(--bad); }

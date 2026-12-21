@@ -56,9 +56,12 @@ function startFakeGateway(port: number) {
         const last = parsed.input.at(-1).content as string;
         const instruction = parsed.input.filter((m: any) => m.role === "user" && !m.content.startsWith("TOOL")).at(-1).content as string;
         const name = /named (\w+)/.exec(instruction)?.[1] ?? "E2E";
+        const del = /^Delete (\S+)/.exec(instruction)?.[1];
         const reply = last.startsWith("TOOL RESULT")
           ? { action: "finish", tool: "", arguments: "{}", message: "Done." }
-          : { action: "call_tool", tool: "write_file", arguments: JSON.stringify({ path: `${name}.md`, content: `hello from ${name}` }), message: "Creating it." };
+          : del
+            ? { action: "call_tool", tool: "delete_path", arguments: JSON.stringify({ path: del }), message: "Deleting it." }
+            : { action: "call_tool", tool: "write_file", arguments: JSON.stringify({ path: `${name}.md`, content: `hello from ${name}` }), message: "Creating it." };
         json(200, {
           id: "x",
           model: parsed.model,
@@ -183,6 +186,13 @@ const refusedStatus = (cookie: string | null, wsOrigin = origin) =>
     ws.on("open", () => resolve(101));
     ws.on("error", () => undefined);
   });
+
+/** Wait until the running instruction has ended: its reply, then busy false after it. */
+async function finished(s: ReturnType<typeof openSocket>) {
+  await s.next((m) => m.type === "reply", 0);
+  const at = s.inbox.findLastIndex((m) => m.type === "reply");
+  await s.next((m) => m.type === "busy" && !m.busy, at);
+}
 
 /** Open a conversation in a tab and wait until its whole timeline has been replayed (busy comes last). */
 async function openConversation(s: ReturnType<typeof openSocket>, id: string) {
@@ -316,7 +326,7 @@ describe("Outpost server end to end", () => {
     const { change } = await s.next((m) => m.type === "change", 0);
     expect(change).toMatchObject({ tool: "write_file", files: [{ path: "Undoable.md", status: "added" }], createdDirs: [] });
     await s.next((m) => m.type === "reply", 0);
-    await s.next((m) => m.type === "busy" && !m.busy, 0);
+    await finished(s);
     expect(fs.readFileSync(path.join(root, "Undoable.md"), "utf8")).toBe("hello from Undoable");
 
     // Not from another conversation.
@@ -342,6 +352,41 @@ describe("Outpost server end to end", () => {
     await openConversation(tab, conv);
     expect(tab.inbox.filter((m) => m.type === "change" || m.type === "change_undone").map((m) => m.type)).toEqual(["change", "change_undone"]);
     tab.ws.close();
+    s.ws.close();
+  });
+
+  it("deletes only after approval, and the delete can be undone", async () => {
+    fs.mkdirSync(path.join(root, "old", "empty"), { recursive: true });
+    fs.writeFileSync(path.join(root, "old", "notes.md"), "old notes");
+    const s = openSocket(cookie);
+    await s.next((m) => m.type === "hello", 0);
+    const callsBefore = gatewayCalls.length;
+    await s.send({ type: "instruction", text: "Delete old" });
+    const approval = await s.next((m) => m.type === "approval_request", 0);
+    expect(gatewayCalls[callsBefore].instructions).toContain("- delete_path:");
+    expect(approval.preview).toMatchObject({ action: "Delete folder", target: "old", warning: "Deletes 1 file and 1 folder inside it." });
+    expect(approval.undo).toEqual({ available: true });
+    expect(fs.existsSync(path.join(root, "old", "notes.md"))).toBe(true); // nothing before approval
+
+    await s.send({ type: "approval", id: approval.id, approved: true });
+    const { change } = await s.next((m) => m.type === "change", 0);
+    expect(change.files).toEqual([{ path: "old/notes.md", status: "deleted" }]);
+    await finished(s);
+    expect(fs.existsSync(path.join(root, "old"))).toBe(false);
+
+    await s.send({ type: "undo", id: change.id });
+    await s.next((m) => m.type === "change_undone", 0);
+    expect(fs.readFileSync(path.join(root, "old", "notes.md"), "utf8")).toBe("old notes");
+    expect(fs.existsSync(path.join(root, "old", "empty"))).toBe(true);
+
+    // Protected names are never deleted, so the user isn't even asked.
+    fs.writeFileSync(path.join(root, "old", ".env"), "S=1");
+    await s.send({ type: "instruction", text: "Delete old" });
+    const blocked = await s.next((m) => m.type === "step" && m.step.kind === "blocked", 0);
+    expect(blocked.step.text).toMatch(/protected/);
+    await s.next((m) => m.type === "reply", 0);
+    expect(s.inbox.filter((m) => m.type === "approval_request")).toHaveLength(1);
+    expect(fs.existsSync(path.join(root, "old", ".env"))).toBe(true);
     s.ws.close();
   });
 
@@ -388,7 +433,6 @@ describe("Outpost server end to end", () => {
     await t.send({ type: "open", id: firstId });
     const busy = await t.next((m) => m.type === "busy", 0);
     expect(busy.busy).toBe(false);
-    console.log("DEBUG", JSON.stringify(t.inbox.map((m) => [m.type, m.text ?? m.id ?? ""])));
     expect(t.inbox.filter((m) => m.type === "user_message")).toHaveLength(3);
     expect(t.inbox.find((m) => m.type === "approval_closed" && m.id === approval.id)?.outcome).toBe("expired");
     expect(t.inbox.filter((m) => m.type === "reply").at(-1)).toMatchObject({ status: "stopped", text: expect.stringMatching(/restarted/) });
@@ -588,7 +632,7 @@ describe("Outpost server end to end", () => {
       expect(fs.existsSync(path.join(root, "docs", "ReadOnly.md"))).toBe(false);
       const sent = gatewayCalls[callsBefore];
       expect(sent.instructions).toContain("list_directory");
-      expect(sent.instructions).not.toMatch(/- (write_file|edit_file|create_directory|move_file):/);
+      expect(sent.instructions).not.toMatch(/- (write_file|edit_file|create_directory|move_file|delete_path):/);
       s.ws.close();
     });
 

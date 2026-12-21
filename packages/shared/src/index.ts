@@ -103,6 +103,8 @@ export type ChangeInfo = {
   files: ChangedFile[];
   /** Folders the change created (git keeps no empty folders, so they are listed apart). */
   createdDirs: string[];
+  /** Folders the change deleted, for the same reason. */
+  deletedDirs: string[];
   at: string;
 };
 

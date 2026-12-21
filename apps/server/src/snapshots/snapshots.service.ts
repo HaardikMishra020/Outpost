@@ -44,7 +44,7 @@ const GIT_CONFIG = [
 export class UndoError extends Error {}
 
 export type SnapshotStatus = { available: true } | { available: false; reason: string };
-export type Recorded = { before: string; after: string; files: ChangedFile[]; createdDirs: string[] };
+export type Recorded = { before: string; after: string; files: ChangedFile[]; createdDirs: string[]; deletedDirs: string[] };
 
 type Repo = { gitDir: string; workTree: string; status: Promise<SnapshotStatus> };
 
@@ -96,14 +96,18 @@ export class SnapshotsService implements OnModuleInit {
       }
       // git keeps no empty folders: note the top folder a create_directory makes.
       const newDir = tool === "create_directory" && typeof args.path === "string" ? await topMissing(guard, args.path) : null;
+      // ...nor deleted ones: note every folder a delete may remove.
+      const dirsBefore = tool === "delete_path" && typeof args.path === "string" ? await foldersUnder(guard, args.path) : [];
 
       const result = await change();
       try {
         const after = await this.snapshot(repo, `after ${tool}`);
         const files = await this.diff(repo, before, after);
         const createdDirs = newDir && (await isDir(newDir)) ? [rel(guard.root, newDir)] : [];
-        if (!files.length && !createdDirs.length) return { result, recorded: null };
-        return { result, recorded: { before, after, files, createdDirs } };
+        const deletedDirs: string[] = [];
+        for (const d of dirsBefore) if (!(await isDir(path.join(guard.root, d)))) deletedDirs.push(d);
+        if (!files.length && !createdDirs.length && !deletedDirs.length) return { result, recorded: null };
+        return { result, recorded: { before, after, files, createdDirs, deletedDirs } };
       } catch (err) {
         this.logger.warn(`snapshot after ${tool} in "${workspace.name}" failed: ${String(err)}`);
         return { result, recorded: null };
@@ -131,9 +135,17 @@ export class SnapshotsService implements OnModuleInit {
         if ((await isDir(abs)) && (await hasFiles(abs))) throw new UndoError(`The folder ${dir} has files in it now, so it can't be undone.`);
       }
 
+      for (const dir of change.deletedDirs) {
+        const abs = await checked(guard, dir);
+        const s = await fs.lstat(abs).catch(() => null);
+        if (s && !s.isDirectory()) throw new UndoError(`${dir} is now a file, so the deleted folder can't be put back.`);
+      }
+
       // Every path goes through the workspace's guard again before anything is written.
       const resolved = new Map<string, string>();
       for (const p of paths) resolved.set(p, await checked(guard, p));
+      // Deleted folders first (parents before children), so empty ones come back too.
+      for (const dir of [...change.deletedDirs].sort((a, b) => a.length - b.length)) await fs.mkdir(path.join(guard.root, dir), { recursive: true });
 
       const restore = change.files.filter((f) => f.status !== "added").map((f) => `:(literal)${f.path}`);
       for (let i = 0; i < restore.length; i += 100) {
@@ -264,6 +276,21 @@ async function checked(guard: PathGuard, p: string): Promise<string> {
   const r = await guard.check(p);
   if (!r.ok) throw new UndoError(`Undo refused for ${p}: ${r.reason}.`);
   return r.resolved;
+}
+
+/** `p` and every folder inside it, workspace-relative, if `p` is a folder. */
+async function foldersUnder(guard: PathGuard, p: string): Promise<string[]> {
+  const r = await guard.check(p);
+  if (!r.ok || r.resolved === guard.root || !(await isDir(r.resolved))) return [];
+  const out: string[] = [];
+  const walk = async (dir: string) => {
+    out.push(rel(guard.root, dir));
+    for (const e of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      if (e.isDirectory() && !e.isSymbolicLink()) await walk(path.join(dir, e.name));
+    }
+  };
+  await walk(r.resolved);
+  return out;
 }
 
 /** The highest folder on the way to `p` that does not exist yet (what create_directory will make). */

@@ -4,7 +4,16 @@
  */
 import { randomUUID } from "node:crypto";
 import { Inject, Injectable, Logger } from "@nestjs/common";
-import { GatewayClient, GatewayError, runAgent, type AgentEvent, type AgentTool, type Model } from "@outpost/agent";
+import {
+  DEFAULT_DELETE_MAX_FILES,
+  deleteTool,
+  GatewayClient,
+  GatewayError,
+  runAgent,
+  type AgentEvent,
+  type AgentTool,
+  type Model,
+} from "@outpost/agent";
 import type { ServerMessage, Step, TokenUsage } from "@outpost/shared";
 import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
@@ -71,7 +80,18 @@ export class AgentService {
     // Every approved write runs between two snapshots and is recorded, so it can be undone.
     // The change is shown right after the tool's result line.
     let recordedChange: ServerMessage | null = null;
-    const tools: AgentTool[] = rt.tools.map((t) =>
+    // Deleting is offered only where it can be undone, and only in workspaces that allow changes.
+    const offered: AgentTool[] =
+      rt.workspace.mode === "write" && undo.available
+        ? [
+            ...rt.tools,
+            deleteTool(rt.guard, {
+              writeExtensions: rt.workspace.writeExtensions ?? this.workspaces.serverWriteExtensions,
+              maxFiles: DEFAULT_DELETE_MAX_FILES,
+            }) as AgentTool,
+          ]
+        : rt.tools;
+    const tools: AgentTool[] = offered.map((t) =>
       !t.writes
         ? t
         : {

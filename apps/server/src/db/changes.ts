@@ -19,6 +19,7 @@ type Row = {
   after_commit: string;
   files: string;
   created_dirs: string;
+  deleted_dirs: string;
   created_at: string;
   undone_at: string | null;
 };
@@ -32,11 +33,19 @@ const toChange = (r: Row): Change => ({
   after: r.after_commit,
   files: JSON.parse(r.files) as ChangedFile[],
   createdDirs: JSON.parse(r.created_dirs) as string[],
+  deletedDirs: JSON.parse(r.deleted_dirs) as string[],
   at: r.created_at,
   undoneAt: r.undone_at,
 });
 
-export const changeInfo = (c: Change): ChangeInfo => ({ id: c.id, tool: c.tool, files: c.files, createdDirs: c.createdDirs, at: c.at });
+export const changeInfo = (c: Change): ChangeInfo => ({
+  id: c.id,
+  tool: c.tool,
+  files: c.files,
+  createdDirs: c.createdDirs,
+  deletedDirs: c.deletedDirs,
+  at: c.at,
+});
 
 export class ChangesRepo {
   constructor(private readonly d: Database) {}
@@ -44,9 +53,20 @@ export class ChangesRepo {
   create(c: Omit<Change, "at" | "undoneAt">): Change {
     this.d.db
       .prepare(
-        "INSERT INTO changes (id, conversation_id, workspace_id, tool, before_commit, after_commit, files, created_dirs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO changes (id, conversation_id, workspace_id, tool, before_commit, after_commit, files, created_dirs, deleted_dirs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(c.id, c.conversationId, c.workspaceId, c.tool, c.before, c.after, JSON.stringify(c.files), JSON.stringify(c.createdDirs), nowIso());
+      .run(
+        c.id,
+        c.conversationId,
+        c.workspaceId,
+        c.tool,
+        c.before,
+        c.after,
+        JSON.stringify(c.files),
+        JSON.stringify(c.createdDirs),
+        JSON.stringify(c.deletedDirs),
+        nowIso(),
+      );
     return this.get(c.id)!;
   }
 

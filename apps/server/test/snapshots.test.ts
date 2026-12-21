@@ -125,6 +125,30 @@ describe("undo snapshots", () => {
     expect(read(".env")).toBe("SECRET=2"); // untouched by undo
   });
 
+  it("undoes a deleted folder, empty folders included", async () => {
+    write("drafts/a.md", "A");
+    write("drafts/sub/b.md", "B");
+    fs.mkdirSync(path.join(root, "drafts", "empty", "deeper"), { recursive: true });
+    const c = await change("delete_path", { path: "drafts" }, () => fs.rmSync(path.join(root, "drafts"), { recursive: true }));
+    expect(c.files).toEqual([
+      { path: "drafts/a.md", status: "deleted" },
+      { path: "drafts/sub/b.md", status: "deleted" },
+    ]);
+    expect(c.deletedDirs.sort()).toEqual(["drafts", "drafts/empty", "drafts/empty/deeper", "drafts/sub"]);
+    await svc.undo(c, ws, guard);
+    expect(read("drafts/a.md")).toBe("A");
+    expect(read("drafts/sub/b.md")).toBe("B");
+    expect(fs.statSync(path.join(root, "drafts", "empty", "deeper")).isDirectory()).toBe(true);
+  });
+
+  it("won't undo a delete over a file made since in its place", async () => {
+    write("old.md", "old");
+    const c = await change("delete_path", { path: "old.md" }, () => fs.rmSync(path.join(root, "old.md")));
+    write("old.md", "new work");
+    await expect(svc.undo(c, ws, guard)).rejects.toThrow(/changed after this change/);
+    expect(read("old.md")).toBe("new work");
+  });
+
   it("records nothing when a change changed nothing", async () => {
     const { recorded } = await svc.around(ws, guard, "write_file", { path: "keep.md" }, async () => write("keep.md", "keep"));
     expect(recorded).toBeNull();

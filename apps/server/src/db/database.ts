@@ -76,6 +76,10 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX changes_by_conversation ON changes (conversation_id);
   `,
+  // 4: folders a change deleted (for the delete tool's undo)
+  `
+  ALTER TABLE changes ADD COLUMN deleted_dirs TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export class Database {
