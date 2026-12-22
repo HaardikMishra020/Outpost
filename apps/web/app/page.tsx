@@ -318,19 +318,19 @@ export default function Home() {
                 <p className="ready">
                   {o.workspace ? (
                     <>
-                      Outpost works only inside <strong>{o.workspace.name}</strong>
+                      Outpost starts in <strong>{o.workspace.name}</strong>
                       {o.workspace.mode === "read"
-                        ? ", which is read only."
+                        ? ", which is read only: it can look, not change."
                         : o.mode.mode === "ask"
                           ? " and asks before changing anything."
                           : o.mode.mode === "plan"
                             ? ". In Plan only it reads and proposes; it changes nothing."
                             : o.mode.mode === "auto"
-                              ? ". In Auto it changes files without asking; every change can still be undone."
-                              : ". It asks before deleting, or before anything that can't be undone."}
+                              ? ". In Auto it works without asking, except for critical changes (SSH, users, the firewall...)."
+                              : ". It asks before deleting, before anything that can't be undone, and before changes outside it."}
                     </>
                   ) : (
-                    "Outpost works only inside its workspace."
+                    "Outpost starts in its workspace."
                   )}
                 </p>
                 <h2>What should change on the server?</h2>
@@ -365,6 +365,7 @@ export default function Home() {
                       files={it.change.files}
                       dirs={it.change.createdDirs}
                       deletedDirs={it.change.deletedDirs ?? []}
+                      area={it.change.area}
                       undone={it.undone}
                       disabled={o.busy || o.connection !== "open"}
                       onUndo={() => {
@@ -568,6 +569,17 @@ function commandText(json: string): string | null {
   }
 }
 
+/** "$ systemctl status nginx" for a shell call, from its arguments. */
+function shellText(json: string): string | null {
+  try {
+    const a = JSON.parse(json) as { command?: unknown; cwd?: unknown };
+    if (typeof a.command !== "string") return null;
+    return `$ ${a.command}${typeof a.cwd === "string" && a.cwd !== "." && a.cwd ? `   (in ${a.cwd})` : ""}`;
+  } catch {
+    return null;
+  }
+}
+
 /** One line for a call to a program tool: what it does, from its arguments. */
 function processCallText(tool: string, json: string): string | null {
   if (tool === "start_process") {
@@ -594,7 +606,9 @@ function StepLine({ step }: { step: Step }) {
   const command =
     step.kind === "tool_call" && step.tool === "run_command"
       ? commandText(step.text)
-      : step.kind === "tool_call" && step.tool && PROCESS_TOOLS.has(step.tool)
+      : step.kind === "tool_call" && step.tool === "shell"
+        ? shellText(step.text)
+        : step.kind === "tool_call" && step.tool && PROCESS_TOOLS.has(step.tool)
         ? processCallText(step.tool, step.text)
         : null;
   if (command) {
@@ -608,7 +622,7 @@ function StepLine({ step }: { step: Step }) {
     );
   }
   // A command's result: "Exit code: 0 (3.0 s)", with the output below (its first line repeats the command).
-  if ((step.kind === "tool_ok" || step.kind === "tool_error") && step.tool === "run_command" && step.text.startsWith("$ ")) {
+  if ((step.kind === "tool_ok" || step.kind === "tool_error") && (step.tool === "run_command" || step.tool === "shell") && step.text.startsWith("$ ")) {
     const [, ...rest] = step.text.split("\n");
     const head = rest.findIndex((l) => l.startsWith("Exit code:"));
     return (
@@ -739,6 +753,7 @@ function ChangeCard({
   files,
   dirs,
   deletedDirs,
+  area,
   undone,
   disabled,
   onUndo,
@@ -746,6 +761,8 @@ function ChangeCard({
   files: ChangedFile[];
   dirs: string[];
   deletedDirs: string[];
+  /** A system folder (like /etc) the files are in, outside the working folder. */
+  area?: string;
   undone: boolean;
   disabled: boolean;
   onUndo: () => void;
@@ -753,22 +770,24 @@ function ChangeCard({
   const shown = files.slice(0, 8);
   // Only the top deleted folders; what was inside them is listed as files.
   const topDeleted = deletedDirs.filter((d) => !deletedDirs.some((o) => o !== d && d.startsWith(`${o}/`)));
+  const at = (p: string) => (area ? `${area.replace(/[\\/]+$/, "")}/${p}` : p);
   return (
     <div className={`change ${undone ? "undone" : ""}`}>
       <ul>
+        {area && <li className="muted small">Outside the working folder, in {area}</li>}
         {dirs.map((d) => (
           <li key={`d:${d}`}>
-            <span className="tag added">New folder</span> <code>{d}/</code>
+            <span className="tag added">New folder</span> <code>{at(d)}/</code>
           </li>
         ))}
         {topDeleted.map((d) => (
           <li key={`x:${d}`}>
-            <span className="tag deleted">Folder removed</span> <code>{d}/</code>
+            <span className="tag deleted">Folder removed</span> <code>{at(d)}/</code>
           </li>
         ))}
         {shown.map((f) => (
           <li key={f.path}>
-            <span className={`tag ${f.status}`}>{STATUS_WORD[f.status]}</span> <code>{f.path}</code>
+            <span className={`tag ${f.status}`}>{STATUS_WORD[f.status]}</span> <code>{at(f.path)}</code>
           </li>
         ))}
         {files.length > shown.length && <li className="muted small">and {files.length - shown.length} more</li>}

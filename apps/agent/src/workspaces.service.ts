@@ -12,6 +12,7 @@
  * turned on for it; all are stopped again when it has been idle for a while.
  */
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Inject, Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import {
@@ -26,6 +27,7 @@ import {
   PathGuard,
   PolicyBridge,
   capLimits,
+  type AccessScope,
   type AgentTool,
   type TaskLimits,
 } from "@outpost/agent";
@@ -35,6 +37,8 @@ import { hostAllowed } from "./commands/net-gate.js";
 import { Sandbox } from "./commands/sandbox.js";
 import { CONFIG, type ServerConfig } from "./config.js";
 import { loadMcpConfig, type McpServerDef } from "./mcp-config.js";
+import { RulesService } from "./rules.service.js";
+import { findShell, shellTool } from "./commands/shell-tool.js";
 
 export type Workspace = WorkspaceDef;
 
@@ -76,8 +80,18 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
   private mcpDefs: McpServerDef[] = [];
   private idleTimer?: NodeJS.Timeout;
   private sandbox: Sandbox | null = null;
+  private shell: { path: string; reason?: undefined } | { path: null; reason: string } = { path: null, reason: "starting" };
+  private scope: AccessScope = { roots: [], floor: [], secretsAllowed: [] };
 
-  constructor(@Inject(CONFIG) private readonly cfg: ServerConfig) {}
+  constructor(
+    @Inject(CONFIG) private readonly cfg: ServerConfig,
+    private readonly rules: RulesService,
+  ) {
+    // New rules apply from the next instruction: every workspace gets fresh guards and tools.
+    this.rules.onChange(() => {
+      for (const id of [...this.runtimes.keys()]) this.invalidate(id);
+    });
+  }
 
   async onModuleInit() {
     // A broken mcp.json stops the start: better than silently running without its policies.
@@ -90,7 +104,16 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
       if (real) this.realRoots.push(real);
       else this.logger.warn(`Workspace root ${root} does not exist; workspaces inside it are unavailable.`);
     }
-    this.logger.log(`Workspace roots: ${this.realRoots.join(", ") || "(none)"}`);
+    const real = async (p: string) => (await fs.realpath(p).catch(() => null)) ?? path.resolve(p);
+    this.scope = {
+      roots: this.realRoots,
+      floor: [...new Set([...this.cfg.floor, ...(await Promise.all(this.cfg.floor.map(real)))])],
+      secretsAllowed: await Promise.all(this.cfg.secretsAllowed.map(real)),
+    };
+    this.logger.log(`Scope (what Outpost may reach): ${this.realRoots.join(", ") || "(none)"}; never: Outpost's own files (${this.scope.floor.length} paths)`);
+    if (this.scope.secretsAllowed.length) this.logger.warn(`Secrets the AI may read (OUTPOST_SECRETS_ALLOW): ${this.scope.secretsAllowed.join(", ")}`);
+    this.shell = await findShell(this.cfg.shell);
+    this.logger.log(this.shell.path ? `Shell tool: ${this.shell.path}, as ${os.userInfo().username}` : `Shell tool is off: ${this.shell.reason}.`);
     if (this.cfg.oldMaxSteps) {
       this.logger.warn("OUTPOST_MAX_STEPS is no longer used: task limits are set per workspace on the admin page, within OUTPOST_TASK_MAX_STEPS.");
     }
@@ -155,12 +178,18 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
   async suggestions(): Promise<string[]> {
     const used = new Set([...this.defs.values()].map((w) => w.path));
     const out: string[] = [];
+    const ok = (p: string) => !used.has(p) && !this.scope.floor.some((f) => isInside(f, p) || isInside(p, f));
     for (const root of this.realRoots) {
-      if (!used.has(root)) out.push(root);
-      const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
-      for (const e of entries) {
-        const full = path.join(root, e.name);
-        if (e.isDirectory() && !isProtectedName(e.name) && !used.has(full)) out.push(full);
+      // With the whole system in scope, suggest where projects usually live.
+      const bases = path.parse(root).root === root ? ["/srv", "/var/www", "/opt", "/home"].map((b) => path.resolve(root, b)) : [root];
+      for (const base of bases) {
+        if (base !== root && ok(base) && (await fs.stat(base).then((s) => s.isDirectory(), () => false))) out.push(base);
+        else if (base === root && ok(root)) out.push(root);
+        const entries = await fs.readdir(base, { withFileTypes: true }).catch(() => []);
+        for (const e of entries) {
+          const full = path.join(base, e.name);
+          if (e.isDirectory() && !isProtectedName(e.name) && ok(full)) out.push(full);
+        }
       }
     }
     return out.slice(0, 200);
@@ -179,7 +208,9 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     taskLimits?: TaskLimits | null;
   }) {
     const commands = input.commands ?? false;
-    if (commands && !this.sandbox?.available) throw new WorkspaceError(`Commands can't be turned on: ${this.sandbox?.reason ?? "not ready"}.`);
+    if (commands && !this.sandbox?.available && !this.shell.path) {
+      throw new WorkspaceError(`Commands can't be turned on: ${this.sandbox?.reason ?? "not ready"}; and the shell: ${this.shell.reason}.`);
+    }
     return {
       path: input.path === undefined ? null : await this.checkPath(input.path),
       writeExtensions: this.checkExtensions(input.writeExtensions),
@@ -229,7 +260,34 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
   /** What the admin page shows about commands on this server. */
   get commands() {
     const s = this.sandbox;
-    return { sandbox: s?.kind ?? "off", reason: s?.reason ?? null, hosts: this.cfg.commandHosts, maxSeconds: this.cfg.commandMaxSeconds };
+    return {
+      sandbox: s?.kind ?? "off",
+      reason: s?.reason ?? null,
+      hosts: this.cfg.commandHosts,
+      maxSeconds: this.cfg.commandMaxSeconds,
+      shell: this.shell.path ? { available: true, user: os.userInfo().username } : { available: false, reason: this.shell.reason },
+    };
+  }
+
+  /** What the admin page shows about access: the scope, the floor, allowed secrets and system folders with undo. */
+  get access() {
+    return {
+      scope: this.scope.roots,
+      floor: this.scope.floor.filter((p, i, all) => all.indexOf(p) === i),
+      secretsAllowed: this.scope.secretsAllowed,
+      systemSnapshots: this.cfg.systemSnapshots,
+      runsAs: os.userInfo().username,
+    };
+  }
+
+  /** The scope, floor and allowed secrets (real paths). */
+  get accessScope(): AccessScope {
+    return this.scope;
+  }
+
+  /** A guard for a system folder (undo of a change there). */
+  areaGuard(area: string): Promise<PathGuard> {
+    return PathGuard.create(area, { ...this.scope, roots: [area] }, null);
   }
 
   /** File types the server allows the agent to write; a workspace can only narrow this. */
@@ -259,12 +317,16 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     if (path.parse(real).root === real) throw new WorkspaceError("A drive or file-system root cannot be a workspace.");
     const root = this.realRoots.find((r) => isInside(r, real));
     if (!root) {
-      throw new WorkspaceError(
-        "That folder is not inside a workspace root. The roots are set in the server's configuration (OUTPOST_WORKSPACE_ROOTS).",
-      );
+      throw new WorkspaceError("That folder is outside what this server lets Outpost reach (OUTPOST_SCOPE in its settings).");
     }
+    // Outpost's own files: never a working folder, and never inside one (its snapshots would copy them).
+    if (this.scope.floor.some((f) => isInside(f, real))) throw new WorkspaceError("That folder is Outpost's own, so it can't be a workspace.");
+    if (this.scope.floor.some((f) => isInside(real, f) && f !== real)) {
+      throw new WorkspaceError("That folder holds Outpost's own files, so it can't be a workspace. Pick a folder inside it.");
+    }
+    const strict = this.realRoots.length === 1 && path.parse(this.realRoots[0]!).root !== this.realRoots[0];
     for (const segment of path.relative(root, real).split(path.sep).filter(Boolean)) {
-      const bad = checkName(segment);
+      const bad = strict ? checkName(segment) : isProtectedName(segment) ? `"${segment}" is a protected name` : null;
       if (bad) throw new WorkspaceError(`That folder cannot be used: ${bad}.`);
     }
     return real;
@@ -286,7 +348,8 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     if (list === null) return null;
     const clean = [...new Set(list.map((e) => e.trim().replace(/^\./, "").toLowerCase()).filter(Boolean))];
     const server = this.serverWriteExtensions;
-    const extra = clean.filter((e) => !server.includes(e));
+    // "*" on the server: any type may be listed (a workspace narrows it); "*" in a workspace only if the server has it.
+    const extra = server.includes("*") ? [] : clean.filter((e) => !server.includes(e));
     if (extra.length) throw new WorkspaceError(`The server does not allow writing these file types: ${extra.join(", ")}.`);
     if (!clean.length) throw new WorkspaceError("Pick at least one file type, or make the workspace read-only.");
     return clean;
@@ -308,7 +371,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     if (!w) throw new WorkspaceError("No such workspace.", 404);
     const problem = await this.problem(w);
     if (problem) throw new WorkspaceError(`This workspace can't be used: ${problem}.`, 409);
-    return { workspace: w, guard: await PathGuard.create(w.path) };
+    return { workspace: w, guard: await PathGuard.create(w.path, this.scope, this.rules.set) };
   }
 
   /** The guard and tools for running an instruction. Always pair with release(). */
@@ -337,8 +400,9 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     let tools: AgentTool[] | null = null;
     const bridges: { close(): Promise<void> }[] = [];
     if (this.cfg.mcpFilesystem) {
+      // The file tools reach the whole scope; Outpost's guard decides every path before the server sees it.
       const b = new FilesystemBridge(
-        filesystemServer(guard.root, (line) => this.logger.log(`[${workspace.name}] ${line}`)),
+        filesystemServer(this.scope.roots, (line) => this.logger.log(`[${workspace.name}] ${line}`), guard.root),
         guard,
         limits,
       );
@@ -359,6 +423,20 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
       const hosts = workspace.commandHosts.filter((h) => this.cfg.commandHosts.includes(h) || (!h.startsWith(".") && hostAllowed(h, this.cfg.commandHosts)));
       commands = { sandbox: this.sandbox, guard, hosts, maxSeconds: this.cfg.commandMaxSeconds };
       tools = [...tools, checkEnvironmentTool(commands), runCommandTool(commands)];
+    }
+    if (workspace.commands && workspace.mode === "write" && this.shell.path) {
+      tools = [
+        ...tools,
+        shellTool({
+          shell: this.shell.path,
+          guard,
+          scope: this.scope,
+          rules: () => this.rules.set,
+          home: this.cfg.commandHome,
+          maxSeconds: this.cfg.commandMaxSeconds,
+          user: os.userInfo().username,
+        }),
+      ];
     }
     this.logger.log(`Workspace "${workspace.name}" (${workspace.mode}): ${tools.map((t) => t.name).join(", ")}`);
     return { workspace, guard, tools, commands, bridges, users: 0, lastUsed: Date.now(), stale: false };

@@ -35,18 +35,18 @@ const BLOCKED = new Set([
 ]);
 
 /** Programs that only read or report. */
-const SAFE = new Set(["ls", "dir", "cat", "head", "tail", "wc", "pwd", "echo", "which", "whoami", "uname", "date", "grep", "tree", "du", "df", "file", "stat", "sort", "uniq", "diff", "cmp", "realpath", "basename", "dirname", "true", "false"]);
+export const SAFE = new Set(["ls", "dir", "cat", "head", "tail", "wc", "pwd", "echo", "which", "whoami", "uname", "date", "grep", "tree", "du", "df", "file", "stat", "sort", "uniq", "diff", "cmp", "realpath", "basename", "dirname", "true", "false"]);
 
 /** Ordinary work in the workspace. */
-const NORMAL = new Set(["mkdir", "touch", "cp", "mv", "pytest", "black", "ruff", "flake8", "mypy", "pylint", "tsc", "eslint", "prettier"]);
+export const NORMAL = new Set(["mkdir", "touch", "cp", "mv", "pytest", "black", "ruff", "flake8", "mypy", "pylint", "tsc", "eslint", "prettier"]);
 
 /** Interpreters: normal when they run a file or a module, risky with inline code. */
-const INTERPRETERS = new Set(["python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "php"]);
+export const INTERPRETERS = new Set(["python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "php"]);
 const INLINE_FLAGS = new Set(["-c", "-e", "--eval", "-p", "--print", "-r", "-E"]);
 
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "env", "xargs", "nohup", "timeout", "nice", "time", "watch", "script", "expect", "eval", "exec", "source"]);
-const DELETERS = new Set(["rm", "rmdir", "del", "erase", "rd", "shred", "unlink", "truncate", "dd", "wipe", "srm"]);
-const NETWORK = new Set(["curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "git-remote-http"]);
+export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "env", "xargs", "nohup", "timeout", "nice", "time", "watch", "script", "expect", "eval", "exec", "source"]);
+export const DELETERS = new Set(["rm", "rmdir", "del", "erase", "rd", "shred", "unlink", "truncate", "dd", "wipe", "srm"]);
+export const NETWORK = new Set(["curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "git-remote-http"]);
 
 /** Git subcommands that only read. */
 const GIT_READ = new Set(["status", "log", "diff", "show", "branch", "rev-parse", "ls-files", "blame", "describe", "shortlog", "tag"]);
@@ -86,6 +86,12 @@ export function classifyCommand(c: CommandCall): CommandVerdict {
     const p = pathProblem(a);
     if (p) return { blocked: `an argument is not allowed: ${p}` };
   }
+  return classifyProgram(c);
+}
+
+/** The rules for project work, without the path and privilege checks (the shell tool does its own). */
+export function classifyProgram(c: CommandCall): { risk: Risk; reason: string } {
+  const name = programName(c.program);
   const [first = "", second = ""] = c.args;
 
   if (SHELLS.has(name)) return { risk: "risky", reason: `${name} can run any other command` };
@@ -127,7 +133,7 @@ export function classifyCommand(c: CommandCall): CommandVerdict {
   return { risk: "risky", reason: `${name} is not on Outpost's list of known commands` };
 }
 
-function pip(args: string[]): CommandVerdict {
+function pip(args: string[]): { risk: Risk; reason: string } {
   const [sub = ""] = args;
   if (PIP_READ.has(sub)) return { risk: "safe", reason: "it only reports packages" };
   if (sub === "install") {

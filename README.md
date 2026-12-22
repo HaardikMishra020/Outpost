@@ -1,6 +1,6 @@
 # Outpost
 
-An agent that lives on a server, takes plain-language instructions from a browser, and makes file changes there, inside the workspace folders an admin set up. It reaches the AI only through our AI gateway (`POST /v1/respond`). The AI only answers in JSON; Outpost's own code checks every request and runs every tool. The plan is in "Remote server agent through the AI gateway MVP plan".
+An agent that lives on a server, takes plain-language instructions from a browser, and does the work there: it starts in a workspace folder an admin set up, and can reach the rest of the server, narrowed by permissions (see "Access and rules"). It reaches the AI only through our AI gateway (`POST /v1/respond`). The AI only answers in JSON; Outpost's own code checks every request and runs every tool. The plan is in "Remote server agent through the AI gateway MVP plan".
 
 ## Layout
 
@@ -36,7 +36,7 @@ Requires Node.js 22+ and pnpm. On a laptop the gateway and the agent run togethe
 3. Copy `.env.example` to `.env` at the repo root and fill it in:
    - `AI_GATEWAY_KEY`: your `air_` key. Only the agent uses it.
    - `OUTPOST_ALLOWED_ROOT`: the folder from step 2. It becomes the first workspace when the agent first connects.
-   - `OUTPOST_WORKSPACE_ROOTS` (optional): the folders that workspaces may be in, comma-separated. Defaults to `OUTPOST_ALLOWED_ROOT`.
+   - `OUTPOST_SCOPE` (optional): what the agent may reach, comma-separated. On a Linux server it defaults to the whole system, `/`; on a laptop it defaults to `OUTPOST_WORKSPACE_ROOTS`, then `OUTPOST_ALLOWED_ROOT`, so it stays in the test folder.
    - `OUTPOST_USERNAME`: the first admin's username.
    - `OUTPOST_PASSWORD_HASH`: build once (`pnpm build`), then run `pnpm hash-password` and paste the line it prints.
 
@@ -74,7 +74,7 @@ Each conversation has a mode, picked next to the model in the message box. It ap
 | **Ask for risky only** (default) | Reading, and changes that can be undone (create, write, edit, append, move, copy) | Deleting, any change that can't be undone (no snapshots in that workspace), and any tool that changes something but isn't on Outpost's list |
 | **Auto for 15 minutes, 30 minutes or 1 hour** | Every change | Nothing; it switches back to the previous mode when the time is up, and the header shows the time left |
 
-- The risk of each tool is a fixed rule in Outpost's code; the AI never judges its own risk. What the guard refuses (paths outside the workspace, protected files, file types the workspace may not change) is refused in every mode, Auto included.
+- The risk of each tool is a fixed rule in Outpost's code; the AI never judges its own risk. What the guard refuses (Outpost's own files, secrets, paths outside the scope, file types the workspace may not change) is refused in every mode, Auto included. Critical changes (below) ask in every mode, Auto included.
 - Changes that ran without asking show in the step log with a » mark and "ran without asking (mode)", go into the audit log with the mode that allowed them, and can be undone like any other change.
 - Admins set a **permission limit** per workspace (Ask every time, Ask for risky only, or Auto allowed); users can pick any mode up to it. New workspaces get Ask for risky only. Lowering the limit lowers every conversation above it straight away, with a note in each.
 - Mode changes, Auto ending, and the limit lowering a conversation are all noted in the conversation and the audit log.
@@ -93,14 +93,33 @@ Approving a change, and turning on Auto, need your **passkey** (fingerprint, fac
 - `OUTPOST_SIGNED_APPROVALS=off` on the agent turns this off (the gateway's word is enough, as before).
 - What it doesn't cover: the gateway also serves the page, so a gateway taken over could show one change and have you sign another. It stops approvals made without you, not a page that misleads you.
 
+## Access and rules
+
+Like a developer's own agent, Outpost starts with broad access and is narrowed by permissions; it doesn't start locked in and get widened. On a server the agent runs as root and may reach the whole system (`OUTPOST_SCOPE`, default `/`). A workspace is the folder it starts in, not a cage: relative paths start there, and changes there are ordinary work that can be undone. Every action is checked in this order, strongest first:
+
+| Layer | What | Can it be loosened? |
+| --- | --- | --- |
+| **Never** | Outpost's own files: its code, settings, databases, keys, snapshots, audit logs, systemd units and the `outpost-admin` helper (`OUTPOST_FLOOR` adds more). Secrets: protected names (`.env`, keys), `/etc/shadow`, SSH host keys, TLS private keys, `/proc/*/environ`, `.aws`, `.kube`, `.docker`, `.netrc`, `.pgpass`... The cloud metadata service | Secrets only, by path, in the agent's settings (`OUTPOST_SECRETS_ALLOW`) |
+| **Always asks**, even in Auto | **Critical:** SSH access, sudoers, users and groups, PAM, `/etc/fstab`, the network and firewall, `/boot`, GRUB, `/dev`, `/proc`, `/sys`, rebooting, disks, and any command line Outpost can't check part by part (`$(...)`, backticks, loops, a variable as the program, piping into a shell, `eval`) | No |
+| **Rules** | The admins' allow / ask / deny rules (admin page, **Access and rules**): `Command(apt install *)`, `Write(/etc/nginx/**)`, `Read(/var/lib/postgresql/**)` (deny only), `Host(github.com)`. Deny beats ask beats allow; an allow only counts when it covers every part of the action, and never skips a critical one. The package mirrors, PyPI and npm come allowed | Adding an allow, or removing a deny or ask, needs the admin's passkey, checked on the agent |
+| **Mode** | Each conversation's permission mode (above). Outside the working folder a change counts as risky | Up to the workspace's limit |
+
+- **Kept on the agent.** The rules live in `agent.db` and every change is in the agent's audit log. A gateway taken over could tighten them, never loosen them.
+- **Undo outside workspaces.** Changes in `/etc` (`OUTPOST_SYSTEM_SNAPSHOTS`) are snapshotted and can be undone like work in a workspace; `/etc`'s secrets and Outpost's own settings are never copied. Other changes outside workspaces (packages, services, data) can't be undone, and approval cards say so.
+- **The AI key** is read from the env file and removed from the agent's environment at start, so no command it runs can see it.
+- **Honestly:** the "never" layer is Outpost's checks plus a few guards the kernel keeps (read-only code and settings, no metadata service). Against a root shell they are not a wall. What keeps the AI from getting one is that every command line is checked part by part, and that anything it can't check asks, with an approval signed by your passkey.
+- Not yet: rules per workspace (they are per server), and a list of everything touched outside workspaces.
+
 ## Commands
 
-Where an admin turns commands on for a workspace (admin page, **Commands** column), the AI gets two more tools:
+Where an admin turns commands on for a workspace (admin page, **Commands** column), the AI gets more tools:
+
+- `shell`: a bash command line on the server itself, as the agent's user, not sandboxed: installing packages, restarting services, editing config, reading logs. Pipes, `&&`, `;` and redirections work. Outpost checks each part of the line (the program, its arguments, the files it reads and writes, the sites it reaches) against the layers in "Access and rules", and the approval card lists every part with its verdict. It runs with a clean environment (no AI key, no credentials), non-interactively (`DEBIAN_FRONTEND=noninteractive`, no pagers; editors and `&` are refused), with a time limit. `OUTPOST_SHELL` on the agent: `auto` (bash if it is there), `off`, or a path. Changes it makes in the workspace or `/etc` can be undone.
 
 - `check_environment`: the system, Python and whether venv and pip work, Node, git, free disk and the network rules. It changes nothing.
-- `run_command`: one program and its arguments, for example `python3 app.py` or `.venv/bin/pip install flask`. There is no shell, so no pipes, `&&`, `;`, `$(...)` or redirection; the AI runs steps one by one.
+- `run_command`: one program and its arguments in the workspace's sandbox, for example `python3 app.py` or `.venv/bin/pip install flask`. There is no shell, so no pipes, `&&`, `;`, `$(...)` or redirection; the AI runs steps one by one. This is for the project's own programs and tests.
 
-**Fixed rules judge every command** (`packages/agent/src/commands.ts`), and the permission mode decides whether to ask:
+**Fixed rules judge every sandboxed command** (`packages/agent/src/commands.ts`), and the permission mode decides whether to ask:
 
 | Risk | Examples | Asks in |
 | --- | --- | --- |
@@ -111,7 +130,7 @@ Where an admin turns commands on for a workspace (admin page, **Commands** colum
 
 Without undo in that workspace, a normal command counts as risky.
 
-**The sandbox (bubblewrap, Linux).** Each command runs in fresh namespaces as the agent's unprivileged user:
+**The sandbox (bubblewrap, Linux).** Each sandboxed command runs in fresh namespaces, with no capabilities even though the agent runs as root:
 
 - the system is read-only, and home folders and the rest of the machine aren't there;
 - `/tmp` is empty;
@@ -172,7 +191,7 @@ A task is one instruction and the steps the AI takes for it. Fixed code on the a
 - Each workspace is **read and write** or **read only**. A read-only workspace offers the AI no tools that change anything. A workspace can also allow fewer file types than the server does.
 - Each workspace gets its own path guard and its own Filesystem MCP server, started on first use and stopped after 10 idle minutes.
 - **Files** (header) opens a read-only browser of the workspace: folders, and text files up to 512 KB. It reads straight from the server: no AI call, no tokens, nothing sent to the gateway. The same rules as the AI's tools apply (no `..`, no links out, protected names hidden, secrets in file text hidden). Every file opened is written to the audit log.
-- Admins add, rename, archive or restore workspaces, set read only, and narrow the file types on the admin page. Only folders that already exist inside a workspace root can be added; the roots are set in `.env` (`OUTPOST_WORKSPACE_ROOTS`), never from the browser.
+- Admins add, rename, archive or restore workspaces, set read only, and narrow the file types on the admin page (by default the AI may write any text file). Only folders that already exist inside the scope can be added, never one of Outpost's own; the scope is set in the agent's settings (`OUTPOST_SCOPE`), never from the browser.
 - Archiving stops new instructions; the workspace's conversations stay readable and exportable, and nothing in the folder is touched. Users see workspace names only, never server paths.
 - On the first start after updating, `OUTPOST_ALLOWED_ROOT` becomes the first workspace and existing conversations move into it.
 
@@ -277,7 +296,7 @@ The Git server's environment turns off what a repository's own `.git/config` cou
 
 ## Run on a Linux server
 
-Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd (see "Linux check" below). Outpost runs as the limited user `outpost`, under two sandboxed systemd services: `outpost` (the gateway) and `outpost-agent` (the agent, the only one that may write to `/srv/outpost`). Both listen on `127.0.0.1` only. Browsers reach the gateway through a tunnel or VPN, which is set up separately. For now both run on the same server; moving the gateway to its own instance is plan step 8.
+Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd (see "Linux check" below). Two systemd services: `outpost` (the gateway), sandboxed as the limited user `outpost`, and `outpost-agent` (the agent), which runs as root with broad access narrowed by permissions (see "Access and rules"). The first workspace is `/srv/outpost/main`. Both listen on `127.0.0.1` only. Browsers reach the gateway through a tunnel or VPN, which is set up separately. For now both run on the same server; the one-line install and moving the gateway to its own instance are plan step 9.
 
 **What it needs on the server:**
 
@@ -337,15 +356,18 @@ It also installs the `outpost` (gateway) and `outpost-agent` systemd services an
 
 **Day to day:**
 
-- **Logs:** `journalctl -u outpost -u outpost-agent`. The audit logs are `/var/log/outpost/audit.jsonl` (gateway) and `agent-audit.jsonl` (agent).
+- **Logs:** `journalctl -u outpost -u outpost-agent`. The audit logs are `/var/log/outpost/audit.jsonl` (gateway) and `/var/log/outpost/agent/audit.jsonl` (agent, root only).
 - **Update:** unpack the new version and run `install.sh` again. If the new version doesn't start, the installer puts the previous one back.
 - **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]`.
 - **Passkeys for approvals:** `sudo outpost-admin passkey-code <user>` makes a one-time code; `sudo outpost-admin passkeys` lists them. Set `OUTPOST_APPROVAL_ORIGINS` to the https address people use.
 - **Enrol the agent with a gateway elsewhere:** `sudo outpost-admin enrol <code> --replace`, then `sudo systemctl restart outpost-agent`.
 - **Back up** `/var/lib/outpost` and `/etc/outpost`.
-- **Workspaces outside `/srv/outpost`:** add the folder to `OUTPOST_WORKSPACE_ROOTS`. Also add it to `ReadWritePaths` with `sudo systemctl edit outpost-agent`, otherwise the sandbox keeps it read-only.
+- **Narrow what the agent reaches:** `OUTPOST_SCOPE=/srv,/var/www` in the env file, then `sudo systemctl restart outpost-agent`. Workspaces can be any existing folder inside it.
+- **The agent's own files** are in `/var/lib/outpost/agent` and `/var/log/outpost/agent` (root only, 0700); the gateway's user can't read them. An older install's agent files are moved there by `install.sh`.
 
-**The service's sandbox.** `systemd-analyze security outpost` rates it 1.3 ("OK"; 0 is best, 10 worst). It:
+**The agent's service** runs as root. The kernel keeps a few guards for it and everything it runs: `/opt/outpost`, `/etc/outpost`, the units and the helper are read-only, the cloud metadata address is blocked, and memory (4 GB) and tasks (2048) are capped. The rest is Outpost's own checks (see "Access and rules").
+
+**The gateway's sandbox.** `systemd-analyze security outpost` rates it 1.3 ("OK"; 0 is best, 10 worst). It:
 
 - runs with no capabilities and can't gain any;
 - has a system-call filter;
@@ -387,14 +409,15 @@ docker run --rm outpost-linux-check
 - **Every state-changing `/api` request** must come from the app's own address (`Origin` check), on top of `SameSite=Strict`.
 - **Roles are checked on the server** for every admin route, never only in the page. A user asking for someone else's conversation gets "not found".
 - **Gateway and agent:** the gateway holds no AI key and never touches workspace files. The agent connects out to it over mutual TLS 1.3 with certificates from the gateway's own CA (enrolled with a one-time code it checks against the CA's fingerprint, renewed automatically, revocable from the admin page), accepts only the fixed numbered link messages, validated with zod, and checks every workspace, mode and change itself. While both run on one machine as one user, the agent could read the CA key; step 8 puts them on separate machines.
-- **Database:** `data/outpost.db` (gateway) and `data/agent.db` (agent) must be outside every workspace root (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
+- **Database:** `data/outpost.db` (gateway) and `data/agent.db` (agent) are among Outpost's own files, which the AI never reads or changes, wherever they are. Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it, list its address in `OUTPOST_PUBLIC_ORIGINS` and set `OUTPOST_TRUST_PROXY=true`.
-- **On a Linux server:** a limited user, read-only code and a sandboxed systemd service (see "Run on a Linux server").
-- **Audit logs:** the gateway's `logs/audit.jsonl` has who did what: every login, instruction, approval, result, undo, conversation created or deleted, model and mode change, file opened in the file browser, admin change, and the agent connecting or being refused. The agent's `logs/agent-audit.jsonl` has what ran: every instruction, AI answer, tool call, change made without asking, recorded change and undo. Both must be outside every workspace root, checked at start-up.
+- **On a Linux server:** the gateway as a limited user in a sandboxed service; the agent as root with read-only code and settings and no metadata service (see "Run on a Linux server").
+- **Broad access, narrowed:** Outpost's own files and secrets are never touched, critical changes always ask, admins' rules are kept on the agent and loosening them needs a passkey (see "Access and rules").
+- **Audit logs:** the gateway's `logs/audit.jsonl` has who did what: every login, instruction, approval, result, undo, conversation created or deleted, model and mode change, file opened in the file browser, admin change, and the agent connecting or being refused. The agent's `logs/agent-audit.jsonl` has what ran: every instruction, AI answer, tool call, change made without asking, recorded change and undo. Both are among Outpost's own files, which the AI never reads or changes.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
-- **Commands:** off until an admin turns them on per workspace; one program at a time with no shell, judged by fixed rules, in a bubblewrap sandbox with no network except the sites allowed (see "Commands"). A file-type limit doesn't stop a command from writing other files in the workspace.
+- **Commands:** off until an admin turns them on per workspace. System commands go through `shell`, each part of each line checked; project programs through `run_command`, one at a time with no shell, in a bubblewrap sandbox with no network except the sites allowed (see "Commands"). A file-type limit doesn't stop a command from writing other files.
 - **Long tasks:** every task stops at its workspace's step, token and time limits, and when it repeats itself; a reply's proof is the agent's own record of the last run, not the AI's claim (see "Long tasks").
 
 - **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
@@ -409,9 +432,9 @@ pnpm test
 
 This runs:
 
-- 135 tests of the agent library (`packages/agent`): 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed; 6 cover the command rules; 13 cover long tasks (each limit, sending back a finish without proof, repeats, trimming and shortening the conversation, the short tool descriptions).
-- 65 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, 20 for commands, and 10 for programs that keep running (a web app started, checked through its own network, read and stopped; one that ends at once; the limit of 3, stopping all at the end; the output buffer; the rules). Thirteen of those need Linux with bubblewrap; besides the five program ones, under bubblewrap the app's port must not be open on the server itself, only through the check socket: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
-- 96 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off; the reply's proof of the last run and progress while it runs; task limits set per workspace within the agent's caps, with a task stopping at them; and a web app started (asking, as risky), checked over HTTP as proof, its file changes recorded and undone, and stopped when the task ends. No key is needed.
+- 164 tests of the agent library (`packages/agent`): 17 check shell lines part by part (wrappers, `bash -c`, packages, services, the firewall, hosts and uploads, what can't be checked) and 12 check the scope, Outpost's own files, secrets, the critical list and rules; 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed; 6 cover the command rules; 13 cover long tasks (each limit, sending back a finish without proof, repeats, trimming and shortening the conversation, the short tool descriptions).
+- 70 agent app tests (`apps/agent`): the scope and Outpost's own files in the settings, rules (tightening freely, loosening only with a passkey signature for exactly that change), `/etc`-style snapshots that leave secrets and Outpost's settings out and undo, the shell tool running a checked line (refusing Outpost's files, asking for what it can't check, no AI key in its environment), workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, 20 for commands, and 10 for programs that keep running (a web app started, checked through its own network, read and stopped; one that ends at once; the limit of 3, stopping all at the end; the output buffer; the rules). Thirteen of those need Linux with bubblewrap; besides the five program ones, under bubblewrap the app's port must not be open on the server itself, only through the check socket: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
+- 97 gateway tests (`apps/gateway`): the admin rules routes (the password again, the passkey for loosening, checked on the agent); 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off; the reply's proof of the last run and progress while it runs; task limits set per workspace within the agent's caps, with a task stopping at them; and a web app started (asking, as risky), checked over HTTP as proof, its file changes recorded and undone, and stopped when the task ends. No key is needed.
 
 On Linux, with the sandbox (Docker's default profiles block the namespaces bubblewrap needs; a real server doesn't need these flags):
 

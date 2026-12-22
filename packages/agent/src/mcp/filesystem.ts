@@ -15,10 +15,17 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { createTwoFilesPatch } from "diff";
 import { z } from "zod";
+import { criticalPath } from "../access.js";
 import type { PathGuard } from "../guard.js";
+import type { Risk } from "../permissions.js";
 import type { AgentTool, ToolPreview, ToolResult } from "../tools.js";
 import { McpServer, type McpToolInfo } from "./client.js";
 import { cap, dropProtectedLines, dropProtectedTree, hasProtectedSegment, redactSecrets, relativizePaths, shownPath } from "./sanitize.js";
+
+function isInsideRoot(root: string, p: string) {
+  const rel = path.relative(root, p);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
 
 export type FilesystemLimits = {
   /** File types the agent may create or change. */
@@ -27,10 +34,17 @@ export type FilesystemLimits = {
   maxWriteBytes: number;
 };
 
+/** "*": any type of text file (the default since step 8); an admin may narrow it to a list. */
 export const DEFAULT_LIMITS: FilesystemLimits = {
-  writeExtensions: ["txt", "md", "csv", "tsv", "json", "yaml", "yml", "xml", "log"],
+  writeExtensions: ["*"],
   maxWriteBytes: 1_000_000,
 };
+
+/** Whether a file of this name may be written under the list ("*" allows every type). */
+export function extensionAllowed(list: string[], file: string): boolean {
+  if (list.includes("*")) return true;
+  return list.includes(path.extname(file).slice(1).toLowerCase());
+}
 
 type Kind = "read" | "write";
 type Output = "text" | "listing" | "tree" | "content";
@@ -102,14 +116,20 @@ const MAX_READ_BYTES = 2_000_000;
 /** After relativizing, anything still absolute points outside the allowed folder. */
 const ABSOLUTE = /(^|[\s"'[(])([a-zA-Z]:[\\/]|\\\\|\/(?:home|etc|usr|var|root|tmp|Users|mnt|opt)\b)/;
 
-/** Start the Filesystem MCP server from the locally installed, pinned package (no npx). */
-export function filesystemServer(root: string, log?: (line: string) => void): McpServer {
+/**
+ * Start the Filesystem MCP server from the locally installed, pinned package (no npx).
+ * `roots` are the folders it may reach: the working folder, or the server's whole scope.
+ */
+export function filesystemServer(roots: string | string[], log?: (line: string) => void, cwd?: string): McpServer {
+  const list = Array.isArray(roots) ? roots : [roots];
   const require = createRequire(import.meta.url);
   const entry = require.resolve("@modelcontextprotocol/server-filesystem/dist/index.js");
-  return new McpServer({ name: "filesystem", command: process.execPath, args: [entry, root], cwd: root, log });
+  return new McpServer({ name: "filesystem", command: process.execPath, args: [entry, ...list], cwd: cwd ?? list[0]!, log });
 }
 
-type Checked = { args: Record<string, unknown>; shown: Record<string, string> } | { error: string };
+type Checked =
+  | { args: Record<string, unknown>; shown: Record<string, string>; written: string[]; read: string[] }
+  | { error: string };
 
 /** A glob may not climb out or be absolute. */
 function badGlob(g: string): string | null {
@@ -165,13 +185,18 @@ export class FilesystemBridge {
   private async check(name: string, policy: Policy, raw: Record<string, unknown>): Promise<Checked> {
     const args: Record<string, unknown> = { ...raw };
     const shown: Record<string, string> = {};
+    const written: string[] = [];
+    const read: string[] = [];
     for (const h of policy.hide ?? []) delete args[h];
 
     for (const key of policy.paths) {
       const v = args[key];
       if (typeof v !== "string") continue;
-      const verdict = await this.guard.check(v);
+      // copy_file only reads its source; every other path of a write tool is changed.
+      const writes = policy.kind === "write" && !(name === "copy_file" && key === "source");
+      const verdict = await this.guard.check(v, writes);
       if (!verdict.ok) return { error: `${key}: ${verdict.reason}` };
+      (writes ? written : read).push(verdict.resolved);
       if (policy.kind === "write" && verdict.resolved === this.guard.root && name !== "create_directory") {
         return { error: `${key}: the allowed folder itself cannot be changed` };
       }
@@ -187,6 +212,7 @@ export class FilesystemBridge {
         const verdict = await this.guard.check(String(p));
         if (!verdict.ok) return { error: `${key}: ${String(p)}: ${verdict.reason}` };
         out.push(verdict.resolved);
+        read.push(verdict.resolved);
       }
       args[key] = out;
       shown[key] = out.map((p) => shownPath(this.guard.root, p)).join(", ");
@@ -210,11 +236,9 @@ export class FilesystemBridge {
     if (policy.kind === "write") {
       const target = (args.destination ?? args.path) as string | undefined;
       const isDirOp = name === "create_directory" || (name === "move_file" && (await isDirectory(args.source as string)));
-      if (target && !isDirOp) {
+      if (target && !isDirOp && !extensionAllowed(this.limits.writeExtensions, target)) {
         const ext = path.extname(target).slice(1).toLowerCase();
-        if (!this.limits.writeExtensions.includes(ext)) {
-          return { error: `file type ".${ext || "(none)"}" may not be written; allowed: ${this.limits.writeExtensions.join(", ")}` };
-        }
+        return { error: `file type ".${ext || "(none)"}" may not be written; allowed: ${this.limits.writeExtensions.join(", ")}` };
       }
       const content = typeof args.content === "string" ? args.content : undefined;
       if (content !== undefined && Buffer.byteLength(content) > this.limits.maxWriteBytes) {
@@ -225,12 +249,35 @@ export class FilesystemBridge {
         if (Buffer.byteLength(edits) > this.limits.maxWriteBytes) return { error: "edits are too large" };
       }
     }
-    return { args, shown };
+    return { args, shown, written, read };
+  }
+
+  /** Where the change lands decides its risk: a critical place always asks, outside the working folder is risky. */
+  private placement(written: string[]): { risk?: Risk; note?: string } {
+    for (const p of written) {
+      const what = criticalPath(p);
+      if (what) return { risk: "critical", note: `Always asks: this changes ${what} (${p}).` };
+    }
+    const outside = written.filter((p) => !isInsideRoot(this.guard.root, p));
+    if (outside.length) return { risk: "risky", note: `Outside the working folder: ${outside.join(", ")}.` };
+    return {};
   }
 
   private async preview(name: string, policy: Policy, raw: Record<string, unknown>): Promise<ToolPreview> {
     const c = await this.check(name, policy, raw);
     if ("error" in c) return { ok: false, reason: c.error };
+    const place = this.placement(c.written);
+    const p = await this.describe(name, policy, c);
+    if (!p.ok) return p;
+    return {
+      ...p,
+      risk: place.risk,
+      warning: [place.note, p.warning].filter(Boolean).join(" ") || undefined,
+      subjects: { writes: c.written, reads: c.read },
+    };
+  }
+
+  private async describe(name: string, policy: Policy, c: Exclude<Checked, { error: string }>): Promise<ToolPreview> {
     const { args, shown } = c;
     const action = policy.action ?? name;
     const root = this.guard.root;
@@ -303,7 +350,8 @@ export class FilesystemBridge {
     if (output === "listing") {
       const r = dropProtectedLines(text);
       const lines = r.text.split("\n");
-      const inside = lines.filter((l) => !ABSOLUTE.test(l));
+      // With broad access (a scope) the rest of the system may be listed; without one, only the folder.
+      const inside = this.guard.scope ? lines : lines.filter((l) => !ABSOLUTE.test(l));
       text = inside.join("\n");
       const outside = lines.length - inside.length;
       if (r.hidden) notes.push(`${r.hidden} protected entr${r.hidden === 1 ? "y" : "ies"} hidden`);

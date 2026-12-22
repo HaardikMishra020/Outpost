@@ -11,7 +11,7 @@
  */
 import fs from "node:fs";
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
-import { DEFAULT_DELETE_MAX_FILES, deleteTool, type AgentTool } from "@outpost/agent";
+import { DEFAULT_DELETE_MAX_FILES, RULE_EFFECTS, RULE_KINDS, deleteTool, ruleText, type AgentTool } from "@outpost/agent";
 import {
   GatewayFrame,
   LinkPeer,
@@ -33,6 +33,7 @@ import { listFiles, readFile } from "./files.js";
 import { certExpiry, enrol, loadIdentity, renewKey, saveIdentity, withNewCert, type Identity } from "./identity.js";
 import { SnapshotsService, UndoError } from "./snapshots.service.js";
 import { PasskeysService } from "./passkeys.service.js";
+import { RuleError, RulesService, type RuleChange } from "./rules.service.js";
 import { ApproveError, TasksService } from "./tasks.service.js";
 import { WebAuthnError } from "./webauthn.js";
 import { ProcessSet, processTools } from "./commands/process-tools.js";
@@ -64,6 +65,10 @@ const CheckParams = z.object({
   taskLimits: z.object({ steps: z.number(), tokens: z.number(), minutes: z.number() }).nullable().optional(),
 });
 const UserParams = z.object({ user: z.string().min(1).max(100) });
+const RuleChangeParams = z.union([
+  z.object({ op: z.literal("add"), rule: z.object({ effect: z.enum(RULE_EFFECTS), kind: z.enum(RULE_KINDS), pattern: z.string().max(300) }) }),
+  z.object({ op: z.literal("remove"), id: z.string().max(64) }),
+]);
 const AutoParams = UserParams.extend({ workspaceId: z.number().int().positive(), minutes: z.union([z.literal(15), z.literal(30), z.literal(60)]) });
 const UndoParams = z.object({ changeId: z.string().uuid(), conversationId: z.string().max(64) });
 
@@ -100,6 +105,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly store: AgentStore,
     private readonly aiStatus: AiStatusService,
     private readonly passkeys: PasskeysService,
+    private readonly rules: RulesService,
   ) {}
 
   onApplicationBootstrap() {
@@ -345,9 +351,9 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
           const result = await this.request(msg.method, msg.params);
           this.send({ type: "response", id: msg.id, ok: true, result });
         } catch (err) {
-          const known = err instanceof RequestError || err instanceof WorkspaceError || err instanceof UndoError;
+          const known = err instanceof RequestError || err instanceof WorkspaceError || err instanceof UndoError || err instanceof RuleError;
           if (!known) this.logger.warn(`${msg.method} failed: ${String(err)}`);
-          const status = err instanceof RequestError || err instanceof WorkspaceError ? err.status : err instanceof UndoError ? 409 : 500;
+          const status = err instanceof RequestError || err instanceof WorkspaceError || err instanceof RuleError ? err.status : err instanceof UndoError ? 409 : 500;
           this.send({ type: "response", id: msg.id, ok: false, status, message: known ? (err as Error).message : msg.method === "undo" ? PARTWAY : "The server's agent failed to do that." });
         }
         break;
@@ -441,6 +447,18 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         const p = parse(AutoParams.extend({ challenge: z.string().max(100), assertion: PasskeyAssertion }), params);
         return this.passkeyCall(() => ({ until: this.passkeys.grantAuto(p.user, p.workspaceId, p.minutes, p.challenge, p.assertion).toISOString() }));
       }
+      case "rules_list":
+        return { rules: this.rules.list().map((r) => ({ ...r, text: ruleText(r) })), access: this.workspaces.access };
+      case "rules_challenge": {
+        const p = parse(UserParams.extend({ change: RuleChangeParams }), params);
+        return this.rules.challenge(p.user, p.change as RuleChange);
+      }
+      case "rules_change": {
+        const p = parse(UserParams.extend({ change: RuleChangeParams, challenge: z.string().max(100).optional(), assertion: PasskeyAssertion.optional() }), params);
+        const signed = p.challenge && p.assertion ? { challenge: p.challenge, assertion: p.assertion } : undefined;
+        const rules = this.rules.apply(p.user, p.change as RuleChange, signed);
+        return { rules: rules.map((r) => ({ ...r, text: ruleText(r) })) };
+      }
       default:
         throw new RequestError(400, "Unknown request.");
     }
@@ -461,6 +479,13 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     const change = this.store.changes.get(p.changeId);
     if (!change || change.conversationId !== p.conversationId) throw new RequestError(404, "That change is not part of this conversation, or this server no longer has it.");
     if (change.undoneAt) throw new RequestError(409, "That change was already undone.");
+    if (change.area) {
+      // A change in a system folder (like /etc), outside the working folder.
+      await this.snapshots.undoArea(change, await this.workspaces.areaGuard(change.area));
+      const at = this.store.changes.markUndone(change.id);
+      this.audit.record("change_undone", { conversation: p.conversationId, change: change.id, area: change.area, files: change.files });
+      return { at, workspace: change.area, files: change.files, createdDirs: change.createdDirs };
+    }
     const { workspace, guard } = await this.workspaces.guard(change.workspaceId);
     await this.snapshots.undo(change, workspace, guard);
     const at = this.store.changes.markUndone(change.id);

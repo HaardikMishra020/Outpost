@@ -11,6 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { isProtectedName, type PathGuard } from "./guard.js";
+import { extensionAllowed } from "./mcp/filesystem.js";
 import { cap, redactSecrets } from "./mcp/sanitize.js";
 import { defineTool } from "./tools.js";
 
@@ -31,8 +32,10 @@ const toShown = (root: string, abs: string) => path.relative(root, abs).split(pa
 
 /** Everything a delete of `requested` would remove, or why it may not. */
 export async function inspectDelete(guard: PathGuard, requested: string, limits: DeleteLimits): Promise<Inspected> {
-  const verdict = await guard.check(requested);
+  const verdict = await guard.check(requested, true);
   if (!verdict.ok) return { ok: false, reason: verdict.reason };
+  // Deleting is for the working folder, where it can be undone. Elsewhere, the shell (which asks) does it.
+  if (verdict.outside) return { ok: false, reason: "delete_path works only inside the working folder, where it can be undone" };
   const resolved = verdict.resolved;
   if (resolved === guard.root) return { ok: false, reason: "the workspace folder itself cannot be deleted" };
   const shown = toShown(guard.root, resolved);
@@ -41,10 +44,7 @@ export async function inspectDelete(guard: PathGuard, requested: string, limits:
   if (!stat) return { ok: false, reason: `${shown} does not exist` };
   if (stat.isSymbolicLink()) return { ok: false, reason: `${shown} is a link; links are not deleted` };
 
-  const typeOk = (file: string) => {
-    const ext = path.extname(file).slice(1).toLowerCase();
-    return limits.writeExtensions.includes(ext);
-  };
+  const typeOk = (file: string) => extensionAllowed(limits.writeExtensions, file);
 
   if (stat.isFile()) {
     if (!typeOk(resolved)) {

@@ -10,6 +10,7 @@
 import { z } from "zod";
 import type { GatewayClient, Message, Model, RespondResponse } from "./gateway.js";
 import type { Risk } from "./permissions.js";
+import type { Subjects } from "./rules.js";
 import type { AgentTool } from "./tools.js";
 import {
   capResult,
@@ -77,8 +78,10 @@ export type ApprovalRequest = {
   why: string;
   /** What our code says will actually happen. */
   preview?: { action: string; target: string; warning?: string; detail?: string };
-  /** For tools whose risk depends on the call (commands), the fixed rules' verdict. */
+  /** For calls whose risk depends on the call (commands, where a file lands), the fixed rules' verdict. */
   risk?: Risk;
+  /** What the call touches, for the admins' rules. */
+  subjects?: Subjects;
 };
 
 export type RunOptions = {
@@ -348,6 +351,8 @@ async function runToolCall(
 
   if (tool.writes && approve) {
     let preview: ApprovalRequest["preview"];
+    let risk = tool.risk?.(args.data);
+    let subjects: Subjects | undefined;
     if (tool.preview) {
       const p = await tool.preview(args.data);
       if (!p.ok) {
@@ -356,8 +361,10 @@ async function runToolCall(
         return refused(tool.name, `Refused: ${p.reason}.`);
       }
       preview = { action: p.action, target: p.target, warning: p.warning, detail: p.detail };
+      risk = p.risk ?? risk;
+      subjects = p.subjects;
     }
-    const ok = await approve({ step, tool: tool.name, args: args.data, why: reply.message, preview, risk: tool.risk?.(args.data) });
+    const ok = await approve({ step, tool: tool.name, args: args.data, why: reply.message, preview, risk, subjects });
     if (typeof ok === "object") {
       emit({ type: "blocked", step, tool: tool.name, reason: ok.refused });
       return refused(tool.name, `Refused: ${ok.refused}. Do not retry it; tell the user.`);

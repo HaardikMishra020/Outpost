@@ -1036,12 +1036,12 @@ describe("Outpost server end to end", () => {
 
       const outside = await add({ name: "Elsewhere", path: path.join(base, "elsewhere"), mode: "write" });
       expect(outside.status).toBe(400);
-      expect((await outside.json()).message).toMatch(/not inside a workspace root/);
+      expect((await outside.json()).message).toMatch(/outside what this server lets Outpost reach/);
       expect((await add({ name: "Escape", path: path.join(root, "docs", "escape"), mode: "write" })).status).toBe(400); // junction out
       expect((await add({ name: "Missing", path: path.join(root, "nope"), mode: "write" })).status).toBe(400);
       expect((await add({ name: "Relative", path: "docs", mode: "write" })).status).toBe(400);
       expect((await add({ name: "Again", path: root, mode: "write" })).status).toBe(409);
-      expect((await add({ name: "Exe", path: path.join(root, "docs"), mode: "write", writeExtensions: ["exe"] })).status).toBe(400);
+      expect((await add({ name: "Exe", path: path.join(root, "docs"), mode: "write", writeExtensions: [] })).status).toBe(400); // none: read only is the way
 
       const tabs = openSocket(meena);
       await tabs.next((m) => m.type === "hello", 0);
@@ -1294,6 +1294,42 @@ describe("Outpost server end to end", () => {
       expect((await patch({ taskLimits: null })).status).toBe(200);
       const after = await (await api("GET", "/api/admin/workspaces", cookie)).json();
       expect(after.items.find((w: any) => w.id === 1).taskLimits).toBeNull();
+    });
+
+    it("admins see the access and rules; tightening needs the password, loosening the passkey too, checked on the agent", async () => {
+      const listed = await (await api("GET", "/api/admin/rules", cookie)).json();
+      expect(listed.access.scope.length).toBeGreaterThan(0);
+      expect(listed.access.floor.length).toBeGreaterThan(0);
+      expect(listed.rules.some((r: any) => r.effect === "allow" && r.kind === "host" && r.pattern === "pypi.org")).toBe(true);
+      expect((await api("GET", "/api/admin/rules", meena)).status).toBe(403);
+
+      const change = (body: object, c = cookie) => api("POST", "/api/admin/rules", c, { confirmPassword: PASSWORD, ...body });
+      const deny = { op: "add", rule: { effect: "deny", kind: "command", pattern: "shutdown *" } };
+      expect((await change({ change: deny, confirmPassword: "nope nope nope" })).status).toBe(403);
+      expect(await (await api("POST", "/api/admin/rules/challenge", cookie, { change: deny })).json()).toEqual({ required: false });
+      expect((await change({ change: deny })).status).toBe(200);
+
+      // An allow rule: refused without the passkey, and with a signature made for another change.
+      const allow = { op: "add", rule: { effect: "allow", kind: "command", pattern: "systemctl restart nginx" } };
+      const unsigned = await change({ change: allow });
+      expect(unsigned.status).toBe(403);
+      expect((await unsigned.json()).message).toMatch(/passkey/);
+      const ch = await (await api("POST", "/api/admin/rules/challenge", cookie, { change: allow })).json();
+      expect(ch).toMatchObject({ required: true, challenge: expect.any(String), credentials: [passkey.id] });
+      const other = { op: "add", rule: { effect: "allow", kind: "command", pattern: "rm *" } };
+      expect((await change({ change: other, challenge: ch.challenge, assertion: passkey.sign(ch.challenge, { origin }) })).status).toBe(403);
+      const ch2 = await (await api("POST", "/api/admin/rules/challenge", cookie, { change: allow })).json();
+      const ok = await change({ change: allow, challenge: ch2.challenge, assertion: passkey.sign(ch2.challenge, { origin }) });
+      expect(ok.status).toBe(200);
+      const after = (await ok.json()).rules as any[];
+      expect(after.find((r) => r.pattern === "systemctl restart nginx")).toMatchObject({ effect: "allow", signed: true, createdBy: "tester" });
+
+      // Removing the deny rule loosens too; removing the allow rule doesn't.
+      const denyId = after.find((r) => r.pattern === "shutdown *").id;
+      expect((await change({ change: { op: "remove", id: denyId } })).status).toBe(403);
+      const allowId = after.find((r) => r.pattern === "systemctl restart nginx").id;
+      expect((await change({ change: { op: "remove", id: allowId } })).status).toBe(200);
+      expect(fs.readFileSync(agentAudit, "utf8")).toMatch(/rule_added[\s\S]*rule_removed/);
     });
 
     it("admins see every tool, in plain words, and which workspaces offer it", async () => {

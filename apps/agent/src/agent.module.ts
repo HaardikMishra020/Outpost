@@ -6,6 +6,7 @@ import { AgentStore } from "./db/store.js";
 import { LinkService } from "./link.service.js";
 import { SnapshotsService } from "./snapshots.service.js";
 import { PasskeysService } from "./passkeys.service.js";
+import { RulesService } from "./rules.service.js";
 import { TasksService } from "./tasks.service.js";
 import { WorkspacesService } from "./workspaces.service.js";
 
@@ -22,6 +23,7 @@ export class AgentModule {
         SnapshotsService,
         AiStatusService,
         PasskeysService,
+        RulesService,
         TasksService,
         LinkService,
       ],

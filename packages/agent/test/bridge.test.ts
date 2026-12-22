@@ -36,7 +36,12 @@ const run = async (name: string, args: Record<string, unknown>) => {
   if (!parsed.success) return { ok: false, text: `invalid: ${parsed.error.message}` };
   return noLeak(await t.run(parsed.data));
 };
-const preview = async (name: string, args: Record<string, unknown>) => noLeak(await tool(name).preview!(args));
+// Subjects (absolute paths for the admins' rules) stay on the agent: only the rest is shown or sent.
+const preview = async (name: string, args: Record<string, unknown>) => {
+  const p = await tool(name).preview!(args);
+  if (p.ok) delete p.subjects;
+  return noLeak(p);
+};
 
 beforeAll(async () => {
   base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-bridge-")));
@@ -51,7 +56,9 @@ beforeAll(async () => {
   fs.symlinkSync(outside, path.join(root, "link-out"), isWindows ? "junction" : "dir");
 
   const guard = await PathGuard.create(root);
-  bridge = new FilesystemBridge(filesystemServer(guard.root, (l) => logs.push(l)), guard);
+  // The file types allowed before step 8, to keep checking that a narrowed list is enforced.
+  const narrowed = { writeExtensions: ["txt", "md", "csv", "tsv", "json", "yaml", "yml", "xml", "log"], maxWriteBytes: 1_000_000 };
+  bridge = new FilesystemBridge(filesystemServer(guard.root, (l) => logs.push(l)), guard, narrowed);
   tools = new Map((await bridge.tools()).map((t) => [t.name, t]));
 }, 30_000);
 

@@ -10,3 +10,6 @@ export * from "./mcp/policy.js";
 export * from "./permissions.js";
 export * from "./commands.js";
 export * from "./long-tasks.js";
+export * from "./access.js";
+export * from "./rules.js";
+export * from "./shell.js";

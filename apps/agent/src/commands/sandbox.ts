@@ -218,6 +218,8 @@ export class Sandbox {
     const cwd = path.join(ws, spec.cwd);
     const a: string[] = [
       "--unshare-all",
+      // The agent runs as root on a server (broad access): commands in the sandbox keep no capabilities.
+      ...(process.getuid?.() === 0 ? ["--cap-drop", "ALL"] : []),
       "--die-with-parent",
       "--new-session",
       "--clearenv",
@@ -294,6 +296,50 @@ export class Sandbox {
       detached: process.platform !== "win32",
     });
   }
+}
+
+export type HostRunSpec = {
+  /** The shell (bash) that runs the line. */
+  shell: string;
+  line: string;
+  /** Absolute folder to start in. */
+  cwd: string;
+  home: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onOutput?(text: string): void;
+};
+
+/**
+ * Run a checked command line on the server itself, outside any sandbox (the
+ * shell tool): its own process group, no input, and a short environment that
+ * holds none of Outpost's settings (the AI key never reaches a command).
+ */
+export function runOnHost(spec: HostRunSpec): Promise<RunOutcome> {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.platform === "win32" ? process.env.PATH : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    HOME: spec.home,
+    LANG: "C.UTF-8",
+    TERM: "dumb",
+    PAGER: "cat",
+    GIT_PAGER: "cat",
+    SYSTEMD_PAGER: "",
+    SYSTEMD_COLORS: "0",
+    DEBIAN_FRONTEND: "noninteractive",
+    NEEDRESTART_MODE: "a",
+    PYTHONUNBUFFERED: "1",
+    PIP_DISABLE_PIP_VERSION_CHECK: "1",
+  };
+  if (process.platform === "win32") for (const k of ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "PATHEXT"]) if (process.env[k]) env[k] = process.env[k];
+  const started = Date.now();
+  const child = spawn(spec.shell, ["-c", spec.line], {
+    cwd: spec.cwd,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  });
+  return collect(child, { root: spec.cwd, cwd: ".", program: path.basename(spec.shell), args: [], timeoutMs: spec.timeoutMs, hosts: [], signal: spec.signal, onOutput: spec.onOutput }, started, null, "none");
 }
 
 /** Protected names in the workspace (folders end with a separator), up to the scan limit. */

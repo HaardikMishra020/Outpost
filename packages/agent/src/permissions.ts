@@ -18,7 +18,19 @@ export type MaxMode = (typeof MAX_MODES)[number];
 export const DEFAULT_MODE: PermissionMode = "risky";
 export const AUTO_MINUTES = [15, 30, 60] as const;
 
-export type Risk = "safe" | "normal" | "risky";
+/**
+ * critical: changes where a mistake can lock the owner out or break the server
+ * (SSH, sudo, users, firewall, network, disks, rebooting), or a command line
+ * Outpost can't check part by part. It always asks, in every mode, even Auto.
+ */
+export type Risk = "safe" | "normal" | "risky" | "critical";
+
+export const RISK_ORDER: Risk[] = ["safe", "normal", "risky", "critical"];
+
+/** The higher of two risks. */
+export function maxRisk(a: Risk, b: Risk): Risk {
+  return RISK_ORDER.indexOf(a) >= RISK_ORDER.indexOf(b) ? a : b;
+}
 
 const rank = (m: PermissionMode) => PERMISSION_MODES.indexOf(m);
 
@@ -54,6 +66,7 @@ export function riskOf(tool: Pick<AgentTool, "name" | "writes">, ctx: { undo: bo
 
 /** Whether this call waits for the user in this mode. */
 export function needsApproval(mode: PermissionMode, risk: Risk): boolean {
+  if (risk === "critical") return true;
   switch (mode) {
     case "plan":
     case "ask":

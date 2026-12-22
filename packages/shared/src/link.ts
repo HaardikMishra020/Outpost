@@ -71,6 +71,10 @@ export const REQUEST_METHODS = [
   "approve",
   "auto_challenge",
   "auto_grant",
+  // Broad access (step 8): the admins' allow / ask / deny rules, kept and checked on the agent.
+  "rules_list",
+  "rules_challenge",
+  "rules_change",
 ] as const;
 export type RequestMethod = (typeof REQUEST_METHODS)[number];
 

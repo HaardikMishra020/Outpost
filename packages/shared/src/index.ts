@@ -153,6 +153,8 @@ export type ChangeInfo = {
   /** Folders the change deleted, for the same reason. */
   deletedDirs: string[];
   at: string;
+  /** A system folder (like /etc) the files are in, when the change was outside the working folder. */
+  area?: string;
 };
 
 /** One entry in the file browser. */

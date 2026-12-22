@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PathGuard } from "@outpost/agent";
+import { PathGuard, RuleSet } from "@outpost/agent";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { certExpiry, enrol, loadIdentity, saveIdentity } from "../src/identity.js";
@@ -34,7 +34,12 @@ describe("workspaces on the agent", () => {
       commandHosts: ["pypi.org", ".pythonhosted.org"],
       commandMaxSeconds: 60,
       taskLimitCaps: { steps: 50, tokens: 1_000_000, minutes: 30 },
-    } as any);
+      floor: [path.join(base, "outpost")],
+      secretsAllowed: [],
+      shell: "off",
+      commandHome: base,
+      systemSnapshots: [],
+    } as any, { onChange() {}, set: new RuleSet([]) } as any);
     await svc.onModuleInit();
     return { base, root, svc };
   };
@@ -55,9 +60,9 @@ describe("workspaces on the agent", () => {
     const { base, root, svc } = await setup();
     expect(await svc.checkPath(path.join(root, "a", "b"))).toBe(path.join(root, "a", "b"));
     expect(await svc.checkPath(root)).toBe(root);
-    expect(await refusal(svc.checkPath(path.join(base, "outside")))).toMatch(/not inside a workspace root/);
-    expect(await refusal(svc.checkPath(path.join(root, "link-out")))).toMatch(/not inside a workspace root/);
-    expect(await refusal(svc.checkPath(path.join(root, "a", "..", "..", "outside")))).toMatch(/not inside/);
+    expect(await refusal(svc.checkPath(path.join(base, "outside")))).toMatch(/outside what this server lets Outpost reach/);
+    expect(await refusal(svc.checkPath(path.join(root, "link-out")))).toMatch(/outside what this server/);
+    expect(await refusal(svc.checkPath(path.join(root, "a", "..", "..", "outside")))).toMatch(/outside what/);
     expect(await refusal(svc.checkPath(path.join(root, ".git")))).toMatch(/protected/);
     expect(await refusal(svc.checkPath(path.join(root, "missing")))).toMatch(/does not exist/);
     expect(await refusal(svc.checkPath(path.join(root, "file.txt")))).toMatch(/not a folder/);
@@ -67,6 +72,10 @@ describe("workspaces on the agent", () => {
 
   it("checks what the gateway wants to save: file types within its list, MCP servers from its mcp.json", async () => {
     const { root, svc } = await setup();
+    // A server that allows any type ("*", the default): a workspace may narrow it to any list.
+    const any = (await setup({ writeExtensions: ["*"] })).svc;
+    expect(any.checkExtensions(["py", ".Conf"])).toEqual(["py", "conf"]);
+    expect(() => svc.checkExtensions(["*"])).toThrow(/does not allow/);
     expect(await svc.check({ path: path.join(root, "a"), writeExtensions: [".MD"], mcpServers: [] })).toEqual({
       path: path.join(root, "a"),
       writeExtensions: ["md"],
@@ -137,8 +146,8 @@ describe("workspaces on the agent", () => {
     svc.release(rt);
 
     // A folder the gateway stored but outside this agent's roots: refused here.
-    expect(await refusal(svc.acquire(2))).toMatch(/not inside a workspace root/);
-    expect(await svc.problems()).toMatchObject({ 1: null, 2: expect.stringMatching(/not inside/) });
+    expect(await refusal(svc.acquire(2))).toMatch(/outside what this server lets Outpost reach/);
+    expect(await svc.problems()).toMatchObject({ 1: null, 2: expect.stringMatching(/outside what/) });
 
     // A changed definition applies to the next instruction.
     svc.setDefinitions([def({ id: 1, path: path.join(root, "a"), mode: "write" })]);
@@ -200,18 +209,22 @@ describe("permission mode on the agent", () => {
 
 describe("agent config", () => {
   const base = { AI_GATEWAY_KEY: "air_x", OUTPOST_ALLOWED_ROOT: path.join(os.tmpdir(), "sandbox") };
-  it("uses the workspace roots, falling back to the allowed folder, and keeps its own files out of them", () => {
+  it("takes the scope from OUTPOST_SCOPE (or the older roots, or the allowed folder), and keeps its own files in the hard floor", () => {
     const roots = [path.join(os.tmpdir(), "r1"), path.join(os.tmpdir(), "r2")];
     expect(loadConfig(base).workspaceRoots).toEqual([path.join(os.tmpdir(), "sandbox")]);
     const cfg = loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(",") });
     expect(cfg.workspaceRoots).toEqual(roots);
     expect(cfg.firstWorkspace).toBe(path.join(os.tmpdir(), "sandbox"));
-    expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(","), OUTPOST_AGENT_DB: path.join(roots[1]!, "x.db") })).toThrow(/outside/);
-    expect(() => loadConfig({ ...base, OUTPOST_AGENT_AUDIT_LOG: path.join(os.tmpdir(), "sandbox", "a.jsonl") })).toThrow(/outside/);
-    expect(() => loadConfig({ ...base, OUTPOST_SNAPSHOTS_DIR: path.join(os.tmpdir(), "sandbox", "snaps") })).toThrow(/outside/);
+    expect(loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(","), OUTPOST_SCOPE: roots[1] }).workspaceRoots).toEqual([roots[1]]);
+    // Its database, snapshots, keys and audit log are in the floor, wherever they are.
+    const placed = loadConfig({ ...base, OUTPOST_AGENT_DB: path.join(roots[1]!, "x.db"), OUTPOST_SNAPSHOTS_DIR: path.join(roots[0]!, "snaps"), OUTPOST_FLOOR: path.join(roots[0]!, "extra") });
+    for (const p of [path.join(roots[1]!, "x.db"), path.join(roots[0]!, "snaps"), path.join(roots[0]!, "extra")]) expect(placed.floor).toContain(p);
     expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: "relative/path" })).toThrow(/absolute/);
+    expect(() => loadConfig({ ...base, OUTPOST_SECRETS_ALLOW: "relative/.env" })).toThrow(/absolute/);
     const { OUTPOST_ALLOWED_ROOT: _r, ...noRoot } = base;
-    expect(() => loadConfig(noRoot)).toThrow(/OUTPOST_WORKSPACE_ROOTS/);
+    // With nothing set: the whole system on a server; on Windows (development) the scope must be given.
+    if (process.platform === "win32") expect(() => loadConfig(noRoot)).toThrow(/OUTPOST_SCOPE/);
+    else expect(loadConfig(noRoot).workspaceRoots).toEqual(["/"]);
     expect(loadConfig({ ...noRoot, OUTPOST_WORKSPACE_ROOTS: roots[0] }).firstWorkspace).toBeNull();
     expect(() => loadConfig({ OUTPOST_ALLOWED_ROOT: base.OUTPOST_ALLOWED_ROOT })).toThrow(/AI_GATEWAY_KEY/);
   });
@@ -219,7 +232,7 @@ describe("agent config", () => {
     expect(loadConfig(base).gatewayLink).toBeNull();
     expect(loadConfig({ ...base, OUTPOST_GATEWAY_LINK: "wss://gw.example/agent" }).gatewayLink).toBe("wss://gw.example/agent");
     expect(() => loadConfig({ ...base, OUTPOST_GATEWAY_LINK: "ws://gw.example/agent" })).toThrow(/wss/);
-    expect(() => loadConfig({ ...base, OUTPOST_AGENT_IDENTITY_DIR: path.join(os.tmpdir(), "sandbox", "id") })).toThrow(/outside/);
+    expect(loadConfig({ ...base, OUTPOST_AGENT_IDENTITY_DIR: path.join(os.tmpdir(), "sandbox", "id") }).floor).toContain(path.join(os.tmpdir(), "sandbox", "id"));
   });
 });
 

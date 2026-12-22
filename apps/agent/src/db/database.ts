@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_RULES } from "@outpost/agent";
 
 const MIGRATIONS = [
   // 1: approved changes, with the snapshots before and after, for undo (they live with the snapshots)
@@ -55,6 +56,22 @@ const MIGRATIONS = [
     passkey_id   TEXT NOT NULL,
     PRIMARY KEY (username, workspace_id)
   );
+  `,
+  // 3 (step 8, broad access): admins' allow / ask / deny rules, seeded with the shipped defaults;
+  // changes in system folders (/etc) kept in their own snapshots, marked with that folder.
+  `
+  CREATE TABLE rules (
+    id          TEXT PRIMARY KEY,
+    effect      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    pattern     TEXT NOT NULL,
+    created_by  TEXT NOT NULL,
+    passkey_id  TEXT,
+    created_at  TEXT NOT NULL,
+    UNIQUE (effect, kind, pattern)
+  );
+  ${DEFAULT_RULES.map((r, i) => `INSERT INTO rules (id, effect, kind, pattern, created_by, created_at) VALUES ('default-${i + 1}', '${r.effect}', '${r.kind}', '${r.pattern}', 'Outpost', '2026-12-22T00:00:00.000Z');`).join("\n  ")}
+  ALTER TABLE changes ADD COLUMN area TEXT;
   `,
 ];
 

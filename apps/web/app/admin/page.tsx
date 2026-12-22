@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ConfirmDialog, type Confirmation } from "../ConfirmDialog";
 import { PageShell } from "../Nav";
 import { Select } from "../Select";
+import { signChallenge } from "../passkey";
 
 const ROLE_OPTIONS = [
   { value: "user", label: "user", hint: "Gives instructions" },
@@ -52,13 +53,27 @@ type Workspaces = {
   serverWriteExtensions: string[];
   mcpServers: McpServerView[];
   /** Commands on the agent: its sandbox, and the sites a workspace may let commands reach. */
-  commands: { sandbox: "bwrap" | "none" | "off"; reason: string | null; hosts: string[]; maxSeconds: number };
+  commands: {
+    sandbox: "bwrap" | "none" | "off";
+    reason: string | null;
+    hosts: string[];
+    maxSeconds: number;
+    shell?: { available: true; user: string } | { available: false; reason: string };
+  };
   /** Task limits: the defaults, and the most a workspace may set (the agent's settings). */
   taskLimits: { defaults: TaskLimits; caps: TaskLimits };
   items: AdminWorkspace[];
   suggestions: string[];
 };
 type Pending = { label: string; run: (c: Confirmation) => Promise<unknown> };
+type RuleEffect = "allow" | "ask" | "deny";
+type RuleKind = "write" | "read" | "command" | "host";
+type RuleView = { id: string; effect: RuleEffect; kind: RuleKind; pattern: string; createdBy: string; createdAt: string; signed: boolean; text: string };
+type Rules = {
+  rules: RuleView[];
+  /** What the agent may reach, and what it never touches (set in the server's settings). */
+  access: { scope: string[]; floor: string[]; secretsAllowed: string[]; systemSnapshots: string[]; runsAs: string };
+};
 type AgentRecord = {
   id: string;
   name: string;
@@ -84,6 +99,7 @@ export default function AdminPage() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspaces | null>(null);
   const [agents, setAgents] = useState<Agents | null>(null);
+  const [rules, setRules] = useState<Rules | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
 
@@ -95,6 +111,8 @@ export default function AdminPage() {
       api("GET", "/api/admin/agents"),
     ]);
     setAgents(a as Agents);
+    // Kept on the server's agent: not there while it is disconnected.
+    setRules((await api("GET", "/api/admin/rules").catch(() => null)) as Rules | null);
     setUsers(u as User[]);
     setSettings(s as Settings);
     setWorkspaces(w as Workspaces);
@@ -136,8 +154,8 @@ export default function AdminPage() {
       <header className="page-head">
         <h1>Admin</h1>
         <p>
-          Changes here need your password again{me.twoFactor ? " and a code" : ""} and are written to the audit log. The workspace roots, MCP
-          servers and the outer limits are set in the server&rsquo;s configuration, not here. The tools the AI can use are on the{" "}
+          Changes here need your password again{me.twoFactor ? " and a code" : ""} and are written to the audit log. What the agent may reach,
+          MCP servers and the outer limits are set in the server&rsquo;s configuration, not here. The tools the AI can use are on the{" "}
           <a href="/admin/tools/">Tools</a> page.
         </p>
       </header>
@@ -150,6 +168,7 @@ export default function AdminPage() {
       {agents && <ServersCard data={agents} confirm={confirm} />}
       <Users users={users} me={me.user} confirm={confirm} />
       {workspaces && <WorkspacesCard data={workspaces} confirm={confirm} />}
+      {rules && <RulesCard data={rules} confirm={confirm} />}
       {settings && <SettingsForm settings={settings} confirm={confirm} />}
 
       {pending && (
@@ -391,8 +410,11 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
 function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: string, r: Pending["run"]) => void }) {
   const [newMode, setNewMode] = useState("write");
   const [newLimit, setNewLimit] = useState("risky");
-  const [newCommands, setNewCommands] = useState(false);
+  const [newCommands, setNewCommands] = useState(true);
   const cmd = data.commands;
+  /** Commands can be turned on when either works: the sandbox (project programs) or the shell (system commands). */
+  const shellOn = cmd.shell?.available === true;
+  const commandsPossible = cmd.sandbox !== "off" || shellOn;
   const parseHosts = (raw: string) => raw.split(/[\s,]+/).filter(Boolean);
   const limitsText = (l: TaskLimits) => `${l.steps} steps · ${formatTokens(l.tokens)} tokens · ${l.minutes} min`;
   /** "40, 800k, 30" -> limits; empty -> the defaults; null when it can't be read. */
@@ -432,7 +454,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       form.reset();
       setNewMode("write");
       setNewLimit("risky");
-      setNewCommands(false);
+      setNewCommands(true);
     });
   };
 
@@ -447,11 +469,12 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
         )}
       </p>
       <p className="muted small">
-        The folders conversations work in. Each conversation stays in the workspace it started in. A workspace must be a folder that already
-        exists on the server, inside {data.roots.length === 1 ? "the workspace root" : "one of the workspace roots"} set in the agent's configuration:{" "}
+        The working folders conversations start in: relative paths start there, and changes there are ordinary work that can be undone. The AI
+        can also reach the rest of what this server lets Outpost reach,{" "}
         {data.roots.map((r) => (
           <code key={r}>{r} </code>
         ))}
+        (set in the agent's settings), asking more often outside the working folder. A workspace must be a folder that already exists there.
       </p>
       <div className="table-box">
       <table>
@@ -463,7 +486,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
             <th title="The most users may let it run without asking. Deletes and changes that can't be undone are risky.">Permission limit</th>
             <th>File types it may write</th>
             {data.mcpServers.length > 0 && <th>Extra tools</th>}
-            <th title="Run programs (python, pip, pytest...) in the server's sandbox">Commands</th>
+            <th title="Run commands: project programs in the sandbox (run_command), and system commands with the shell tool, under the rules">Commands</th>
             <th title="A task stops when it reaches any of these">Task limits</th>
             <th>Status</th>
             <th />
@@ -531,15 +554,15 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                       <input
                         type="checkbox"
                         checked={w.commands}
-                        disabled={!w.commands && cmd.sandbox === "off"}
-                        title={cmd.sandbox === "off" ? `Off on this server: ${cmd.reason}` : undefined}
+                        disabled={!w.commands && !commandsPossible}
+                        title={!commandsPossible ? `Off on this server: ${cmd.reason}` : undefined}
                         onChange={() => update(w, w.commands ? "Turn off commands" : "Turn on commands", { commands: !w.commands })}
                       />
                       {w.commands ? "On" : "Off"}
                     </label>
-                    {w.commands && (
+                    {w.commands && cmd.sandbox !== "off" && (
                       <div className="muted" title="Sites commands may reach (HTTPS only)">
-                        Network: {cmd.sandbox === "none" ? "not limited (no sandbox)" : w.commandHosts.length ? w.commandHosts.join(", ") : "none"}
+                        Sandbox network: {cmd.sandbox === "none" ? "not limited (no sandbox)" : w.commandHosts.length ? w.commandHosts.join(", ") : "none"}
                       </div>
                     )}
                   </>
@@ -617,10 +640,19 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       </p>
       <div className="mcp-servers small">
         <h3>Commands</h3>
+        {shellOn && (
+          <p className="muted">
+            Where commands are on, the AI can run system commands on the server with <code>bash</code>, as{" "}
+            <code>{cmd.shell?.available ? cmd.shell.user : ""}</code>: installing packages, restarting services, reading logs. Outpost checks
+            every part of each line before it runs: it never touches Outpost&rsquo;s own files or reads secrets, always asks for SSH, sudo, users,
+            the firewall and the like, and anything it can&rsquo;t check part by part (<code>$(...)</code>, loops, piping into a shell) always asks.
+            The rules below and each conversation&rsquo;s mode decide the rest.
+          </p>
+        )}
         {cmd.sandbox === "bwrap" && (
           <p className="muted">
-            Where commands are on, the AI can run programs such as <code>python3</code>, <code>pip</code> and <code>pytest</code>, one at a time and
-            without a shell, in a sandbox on the server: only the workspace can be changed, its protected files are hidden, there is no network
+            Project programs such as <code>python3</code>, <code>pip</code> and <code>pytest</code>, and programs that keep running (a web app),
+            run one at a time and without a shell, in a sandbox on the server: only the workspace can be changed, its protected files are hidden, there is no network
             except the sites you allow (from the server's list: {cmd.hosts.join(", ") || "none"}), and each command stops after at most{" "}
             {cmd.maxSeconds} s. Fixed rules decide what is safe, normal or risky; <code>sudo</code> and the like never run.
           </p>
@@ -631,7 +663,11 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
             network rules. Use it only for development.
           </p>
         )}
-        {cmd.sandbox === "off" && <p className="muted">Commands are off on this server: {cmd.reason}.</p>}
+        {cmd.sandbox === "off" && (
+          <p className="muted">
+            {shellOn ? "There is no sandbox for project programs on this server" : "Commands are off on this server"}: {cmd.reason}.
+          </p>
+        )}
       </div>
       {data.mcpServers.length > 0 && (
         <div className="mcp-servers small">
@@ -683,15 +719,15 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
           File types it may write <span className="muted small">(empty: all the server allows)</span>
           <input name="types" autoComplete="off" placeholder={data.serverWriteExtensions.join(", ")} />
         </label>
-        {newMode === "write" && cmd.sandbox !== "off" && (
+        {newMode === "write" && commandsPossible && (
           <label className="check">
             <input type="checkbox" name="commands" checked={newCommands} onChange={(e) => setNewCommands(e.target.checked)} />
             Allow commands
           </label>
         )}
-        {newMode === "write" && newCommands && (
+        {newMode === "write" && newCommands && cmd.sandbox !== "off" && (
           <label className="wide">
-            Sites commands may reach <span className="muted small">(HTTPS only; empty: no network)</span>
+            Sites sandboxed commands may reach <span className="muted small">(HTTPS only; empty: no network)</span>
             <input name="hosts" autoComplete="off" placeholder={cmd.hosts.join(", ")} />
           </label>
         )}
@@ -755,6 +791,143 @@ function SettingsForm({ settings, confirm }: { settings: Settings; confirm: (l: 
         </fieldset>
         <button className="primary" type="submit" disabled={!allowed.length || !allowed.includes(def)}>
           Save settings
+        </button>
+      </form>
+    </section>
+  );
+}
+
+const EFFECT_OPTIONS = [
+  { value: "allow", label: "allow", hint: "Runs without asking (except critical ones). Needs your passkey." },
+  { value: "ask", label: "ask", hint: "Always asks, even in Auto" },
+  { value: "deny", label: "deny", hint: "Never runs" },
+];
+const KIND_OPTIONS = [
+  { value: "command", label: "command", hint: "systemctl restart nginx · apt install * (a last * = any further words)" },
+  { value: "write", label: "write", hint: "Changing files: /etc/nginx/** (a folder and everything in it)" },
+  { value: "read", label: "read", hint: "Reading, and so changing: /var/lib/postgresql/** (deny only)" },
+  { value: "host", label: "host", hint: "A site commands reach: pypi.org, or .example.org with its subdomains" },
+];
+const KIND_LABEL: Record<RuleKind, string> = { command: "Command", write: "Write", read: "Read", host: "Host" };
+const PLACEHOLDER: Record<RuleKind, string> = { command: "systemctl restart nginx", write: "/etc/nginx/**", read: "/var/lib/postgresql/**", host: "github.com" };
+
+/**
+ * The admins' allow / ask / deny rules, kept and checked on the server's agent,
+ * and what it may reach. A change that loosens anything (an allow rule, or
+ * removing a deny or ask rule) is signed with the admin's passkey, which the
+ * agent checks: a gateway taken over could tighten the rules, never loosen them.
+ */
+function RulesCard({ data, confirm }: { data: Rules; confirm: (l: string, r: Pending["run"]) => void }) {
+  const [effect, setEffect] = useState<RuleEffect>("ask");
+  const [kind, setKind] = useState<RuleKind>("command");
+  const a = data.access;
+
+  /** Password first (the dialog), then the agent's challenge, signed when the change loosens anything. */
+  const change = async (c: Confirmation, body: { op: "add"; rule: { effect: RuleEffect; kind: RuleKind; pattern: string } } | { op: "remove"; id: string }) => {
+    const ch = (await api("POST", "/api/admin/rules/challenge", { change: body })) as { required: boolean; challenge?: string; credentials?: string[] };
+    const signed = ch.required && ch.challenge ? { challenge: ch.challenge, assertion: await signChallenge({ challenge: ch.challenge, credentials: ch.credentials ?? [] }) } : {};
+    await api("POST", "/api/admin/rules", { change: body, ...signed, ...c });
+  };
+
+  const add = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const pattern = String(new FormData(form).get("pattern") ?? "").trim();
+    confirm(`Add rule: ${effect} ${KIND_LABEL[kind]}(${pattern})`, async (c) => {
+      await change(c, { op: "add", rule: { effect, kind, pattern } });
+      form.reset();
+    });
+  };
+
+  return (
+    <section className="card">
+      <h2>Access and rules</h2>
+      <p className="muted small">
+        The agent runs as <code>{a.runsAs}</code> and may reach {a.scope.map((r, i) => <span key={r}>{i > 0 && ", "}<code>{r}</code></span>)}.
+        Strongest first: <strong>never</strong> Outpost&rsquo;s own files, secrets
+        {a.secretsAllowed.length ? (
+          <>
+            {" "}
+            (except{" "}
+            {a.secretsAllowed.map((p) => (
+              <code key={p}>{p} </code>
+            ))}
+            )
+          </>
+        ) : null}{" "}
+        or the cloud metadata service; <strong>always asks</strong> for SSH access, sudo, users, the firewall, networking, disks and rebooting,
+        even in Auto; then the rules below; then each conversation&rsquo;s mode.{" "}
+        {a.systemSnapshots.length ? (
+          <>
+            Changes in {a.systemSnapshots.map((p, i) => <span key={p}>{i > 0 && ", "}<code>{p}</code></span>)} can be undone like work in a workspace;
+            other changes outside workspaces can&rsquo;t.
+          </>
+        ) : (
+          "Changes outside workspaces can't be undone."
+        )}{" "}
+        The scope, Outpost&rsquo;s own files and allowed secrets are set in the agent&rsquo;s settings, not here.
+      </p>
+      <div className="table-box">
+        <table>
+          <thead>
+            <tr>
+              <th>Rule</th>
+              <th>Effect</th>
+              <th>Added by</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {data.rules.map((r) => (
+              <tr key={r.id}>
+                <td>
+                  <code>
+                    {KIND_LABEL[r.kind]}({r.pattern})
+                  </code>
+                </td>
+                <td>
+                  <span className={`badge ${r.effect === "deny" ? "bad" : r.effect === "ask" ? "warn" : "ok"}`}>{r.effect}</span>
+                </td>
+                <td className="small">
+                  {r.createdBy}
+                  {r.signed ? " · signed" : ""} · {day(r.createdAt)}
+                </td>
+                <td>
+                  <button
+                    onClick={() => confirm(`Remove rule ${r.text}`, (c) => change(c, { op: "remove", id: r.id }))}
+                    title={r.effect === "allow" ? "Removing it makes Outpost ask again" : "Removing it loosens the rules: your passkey signs it"}
+                  >
+                    Remove
+                  </button>
+                </td>
+              </tr>
+            ))}
+            {!data.rules.length && (
+              <tr>
+                <td colSpan={4} className="muted">
+                  No rules: the modes decide.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <form className="add-user" onSubmit={add}>
+        <h3>Add a rule</h3>
+        <label>
+          Effect
+          <Select value={effect} options={EFFECT_OPTIONS} onChange={(v) => setEffect(v as RuleEffect)} />
+        </label>
+        <label>
+          About
+          <Select value={kind} options={KIND_OPTIONS} onChange={(v) => setKind(v as RuleKind)} />
+        </label>
+        <label>
+          Pattern
+          <input name="pattern" required maxLength={300} autoComplete="off" placeholder={PLACEHOLDER[kind]} />
+        </label>
+        <button className="primary" type="submit">
+          Add
         </button>
       </form>
     </section>

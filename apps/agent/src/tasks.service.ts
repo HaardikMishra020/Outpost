@@ -11,6 +11,7 @@
  * rules, the workspace's limit, the guard inside each tool.
  */
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import {
   capMode,
@@ -20,6 +21,7 @@ import {
   GatewayError,
   MODE_LABELS,
   needsApproval,
+  isInside,
   PLAN_RULE,
   riskOf,
   runAgent,
@@ -37,6 +39,7 @@ import { ProcessSet, processTools } from "./commands/process-tools.js";
 import { changeInfo } from "./db/changes.js";
 import { AgentStore } from "./db/store.js";
 import { PasskeysService } from "./passkeys.service.js";
+import { RulesService } from "./rules.service.js";
 import { SnapshotsService } from "./snapshots.service.js";
 import { WebAuthnError } from "./webauthn.js";
 import { WorkspaceError, WorkspacesService, type Runtime } from "./workspaces.service.js";
@@ -80,6 +83,7 @@ export class TasksService {
     private readonly snapshots: SnapshotsService,
     private readonly store: AgentStore,
     private readonly passkeys: PasskeysService,
+    private readonly rules: RulesService,
   ) {}
 
   get count() {
@@ -127,6 +131,40 @@ export class TasksService {
     for (const id of this.running.keys()) this.stop(id);
   }
 
+  /** System folders (like /etc) a call may change, outside the working folder: kept in snapshots too. */
+  private areasFor(rt: Runtime, tool: string, args: Record<string, unknown>): string[] {
+    const areas = this.cfg.systemSnapshots.filter((a) => !isInside(a, rt.workspace.path) && !isInside(rt.workspace.path, a));
+    if (tool === "shell") return areas;
+    const values = Object.values(args).flatMap((v) => (typeof v === "string" ? [v] : Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []));
+    return areas.filter((a) => values.some((v) => isInside(a, path.resolve(rt.guard.root, v))));
+  }
+
+  /** What the approval card says about undo for this call. */
+  private async undoFor(rt: Runtime, ws: UndoInfo, tool: string, risk: string, subjects?: { writes?: string[] }): Promise<UndoInfo> {
+    const outside = (subjects?.writes ?? []).filter((p) => !isInside(rt.guard.root, p));
+    if (tool === "shell" && risk !== "normal" && risk !== "safe") {
+      return { available: false, reason: "only files in the working folder and system folders like /etc can be put back; other effects (packages, services, data) can't be undone" };
+    }
+    if (!outside.length) return ws;
+    for (const p of outside) {
+      const area = this.cfg.systemSnapshots.find((a) => isInside(a, p));
+      if (!area || !(await this.snapshots.areaStatus(area)).available) return { available: false, reason: `${p} is outside the working folder, where undo doesn't reach` };
+    }
+    return { available: true };
+  }
+
+  /** What the AI is told about where it works, when it may reach beyond its working folder. */
+  private accessRules(rt: Runtime): string[] {
+    const scope = this.workspaces.accessScope;
+    if (scope.roots.every((r) => isInside(rt.guard.root, r))) return [];
+    // No paths here: the server's folders reach the AI only through the tools' results.
+    return [
+      "You work on a server. Relative paths start in your working folder (the shell starts there too). " +
+        "You may read anywhere and change things outside it with absolute paths; those changes need the user's approval more often. " +
+        "Use the file tools to read and edit files; use shell for packages, services and system commands. Never touch Outpost's own files.",
+    ];
+  }
+
   async run(task: Start, send: (e: TaskEvent) => void) {
     const base = { user: task.user, conversation: task.conversationId, task: task.taskId };
     const done = (e: Omit<Extract<TaskEvent, { kind: "done" }>, "kind">) => send({ kind: "done", ...e });
@@ -172,7 +210,7 @@ export class TasksService {
 
       // Every write runs between two snapshots and is recorded, so it can be undone.
       // The change is reported right after the tool's result line.
-      let recorded: TaskEvent | null = null;
+      let recorded: TaskEvent[] | null = null;
       // Deleting is offered only where it can be undone, and only in workspaces that allow changes.
       const offered: AgentTool[] = planOnly
         ? rt.tools.filter((t) => !t.writes)
@@ -229,20 +267,34 @@ export class TasksService {
               risk: t.risk?.bind(t),
               run: async (args, ctx) => {
                 await catchUp();
+                // System folders (/etc) the call may change are snapshotted too, so those changes can be undone as well.
+                const areas = this.areasFor(rt, t.name, args as Record<string, unknown>);
+                const areaRecords: Array<{ area: string; rec: NonNullable<Awaited<ReturnType<SnapshotsService["aroundArea"]>>["recorded"]> }> = [];
+                const inAreas = (list: string[], fn: () => ReturnType<typeof t.run>): ReturnType<typeof t.run> =>
+                  list.length
+                    ? this.snapshots.aroundArea(list[0]!, t.name, () => inAreas(list.slice(1), fn)).then(({ result, recorded: rec }) => {
+                        if (rec) areaRecords.push({ area: list[0]!, rec });
+                        return result;
+                      })
+                    : fn();
                 const { result, recorded: r } = await this.snapshots.around(rt.workspace, rt.guard, t.name, args as Record<string, unknown>, () =>
-                  t.run(args, ctx),
+                  inAreas(areas, () => t.run(args, ctx)),
                 );
-                if (r) {
+                const records = [...(r ? [{ area: undefined as string | undefined, rec: r }] : []), ...areaRecords];
+                const messages: TaskEvent[] = [];
+                for (const { area, rec } of records) {
                   const change = this.store.changes.create({
                     id: randomUUID(),
                     conversationId: task.conversationId,
                     workspaceId: rt.workspace.id,
                     tool: t.name,
-                    ...r,
+                    ...rec,
+                    ...(area ? { area } : {}),
                   });
-                  this.audit.record("change_recorded", { ...audited, change: change.id, tool: t.name, files: r.files, createdDirs: r.createdDirs });
-                  recorded = { kind: "message", message: { type: "change", change: changeInfo(change) } };
+                  this.audit.record("change_recorded", { ...audited, change: change.id, tool: t.name, area, files: rec.files, createdDirs: rec.createdDirs });
+                  messages.push({ kind: "message", message: { type: "change", change: changeInfo(change) } });
                 }
+                recorded = messages.length ? messages : null;
                 return result;
               },
             },
@@ -257,22 +309,35 @@ export class TasksService {
         },
       });
 
-      const approve = async (req: ApprovalRequest): Promise<boolean | { refused: string }> => {
+      const approve = async (incoming: ApprovalRequest): Promise<boolean | { refused: string }> => {
+        let req = incoming;
         const mode = modeNow();
         if (mode === "plan") {
           this.audit.record("mode_refused", { ...audited, tool: req.tool, args: req.args, mode });
           return { refused: "the conversation was switched to Plan only, so nothing may be changed" };
         }
-        // Commands carry their own verdict from the fixed rules; without undo, nothing that changes things is "normal".
+        // Commands and changes outside the working folder carry their own verdict; without undo, nothing that changes things is "normal".
         const risk = req.risk ? (req.risk === "normal" && !undo.available ? "risky" : req.risk) : riskOf({ name: req.tool, writes: true }, { undo: undo.available });
-        if (!needsApproval(mode, risk)) {
-          this.audit.record("auto_approved", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
+        // The admins' rules: deny refuses, ask always asks, allow runs without asking (never for critical ones).
+        const decision = req.subjects ? this.rules.set.decide(req.subjects) : null;
+        if (decision?.effect === "deny") {
+          this.audit.record("rule_refused", { ...audited, tool: req.tool, args: req.args, rule: decision.text });
+          return { refused: `an admin rule denies it (${decision.text})` };
+        }
+        const allowedByRule = decision?.effect === "allow" && risk !== "critical";
+        const ask = decision?.effect === "ask" || (!allowedByRule && needsApproval(mode, risk));
+        if (!ask) {
+          this.audit.record("auto_approved", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk, rule: allowedByRule ? decision!.text : undefined });
           const what = req.preview ? `${req.preview.action} ${req.preview.target}` : req.tool;
-          step({ kind: "auto", step: req.step, tool: req.tool, text: `${what}: ran without asking (${MODE_LABELS[mode]}).` });
+          step({ kind: "auto", step: req.step, tool: req.tool, text: `${what}: ran without asking (${allowedByRule ? `an admin rule allows it: ${decision!.text}` : MODE_LABELS[mode]}).` });
           return true;
         }
+        if (decision?.effect === "ask") {
+          req = { ...req, preview: req.preview && { ...req.preview, warning: [`An admin rule asks every time (${decision.text}).`, req.preview.warning].filter(Boolean).join(" ") } };
+        }
+        const requestUndo = await this.undoFor(rt, undo, req.tool, risk, req.subjects);
         const requestId = randomUUID();
-        this.audit.record("approval_requested", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
+        this.audit.record("approval_requested", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk, rule: decision?.text });
         const challenge = this.passkeys.required ? this.passkeys.newChallenge() : null;
         const outcome = await new Promise<ApprovalOutcome>((resolve) => {
           running.approvals.set(requestId, { resolve, challenge });
@@ -281,7 +346,7 @@ export class TasksService {
             kind: "approval",
             requestId,
             request: { step: req.step, tool: req.tool, args: req.args, why: req.why, preview: req.preview },
-            undo: undo.available ? { available: true } : { available: false, reason: undo.reason },
+            undo: requestUndo,
             signing: challenge ? { challenge: challenge.toString("base64url"), credentials: this.passkeys.credentials(task.user) } : undefined,
           });
         });
@@ -298,7 +363,7 @@ export class TasksService {
         model: task.model as Model,
         limits: this.workspaces.limitsFor(rt.workspace),
         signal: running.abort.signal,
-        rules: planOnly ? [PLAN_RULE] : [],
+        rules: [...(planOnly ? [PLAN_RULE] : []), ...this.accessRules(rt)],
         approve,
         onEvent: (e) => {
           if (e.type === "model_reply" && e.usage) {
@@ -319,7 +384,7 @@ export class TasksService {
           const s = toStep(e);
           if (s) step(s);
           if (e.type === "tool_result" && recorded) {
-            send(recorded);
+            for (const m of recorded) send(m);
             recorded = null;
           }
         },
@@ -355,6 +420,8 @@ export class TasksService {
     }
   }
 }
+
+export type UndoInfo = { available: true } | { available: false; reason: string };
 
 function now() {
   return new Date().toISOString();

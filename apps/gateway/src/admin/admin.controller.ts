@@ -10,7 +10,7 @@
  */
 import { Body, Controller, Get, HttpCode, HttpException, Inject, Param, Patch, Post, Put, Req } from "@nestjs/common";
 import { CONFIG, type ServerConfig } from "../config.js";
-import { MAX_MODES, MODEL_NAMES } from "@outpost/shared";
+import { MAX_MODES, MODEL_NAMES, PasskeyAssertion } from "@outpost/shared";
 import type { FastifyRequest } from "fastify";
 import { z } from "zod";
 import { AgentError, AgentLinkService } from "../agent/agent-link.service.js";
@@ -52,6 +52,14 @@ const UpdateSettings = z.object({
   defaultModel: z.enum(MODEL_NAMES),
   retentionDays: z.number().int(),
 });
+
+// Broad access (step 8): the admins' allow / ask / deny rules, kept on the agent.
+const RuleChange = z.union([
+  z.object({ op: z.literal("add"), rule: z.object({ effect: z.enum(["allow", "ask", "deny"]), kind: z.enum(["write", "read", "command", "host"]), pattern: z.string().max(300) }) }),
+  z.object({ op: z.literal("remove"), id: z.string().max(64) }),
+]);
+const RulesChallenge = z.object({ change: RuleChange });
+const RulesApply = z.object({ ...Confirm, change: RuleChange, challenge: z.string().max(100).optional(), assertion: PasskeyAssertion.optional() });
 
 const Mode = z.enum(["read", "write"]);
 const Extensions = z.array(z.string().max(16)).max(50).nullable();
@@ -260,6 +268,44 @@ export class AdminController {
     }
   }
 
+
+  /** The rules, and what the agent may reach (scope, Outpost's own files, allowed secrets). */
+  @Get("rules")
+  async rules(@Req() req: FastifyRequest) {
+    requireAdmin(this.auth, req);
+    return this.agentCall(() => this.link.request("rules_list"));
+  }
+
+  /** What the admin's passkey must sign for a change that loosens the rules ({ required: false } when none). */
+  @Post("rules/challenge")
+  @HttpCode(200)
+  async rulesChallenge(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const session = requireAdmin(this.auth, req);
+    const p = RulesChallenge.safeParse(body);
+    if (!p.success) throw new HttpException(p.error.issues[0]?.message ?? "Invalid request.", 400);
+    return this.agentCall(() => this.link.request("rules_challenge", { user: session.user, change: p.data.change }));
+  }
+
+  /** Add or remove a rule: password again, and the passkey's signature when it loosens anything (checked on the agent). */
+  @Post("rules")
+  @HttpCode(200)
+  async changeRules(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const { session, data } = await this.authorize(req, RulesApply, body);
+    const r = await this.agentCall(() =>
+      this.link.request<{ rules: unknown[] }>("rules_change", { user: session.user, change: data.change, challenge: data.challenge, assertion: data.assertion }),
+    );
+    this.audit.record("admin_rules_changed", { user: session.user, change: data.change, signed: !!data.assertion });
+    return r;
+  }
+
+  private async agentCall<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof AgentError) throw new HttpException(err.message, err.status);
+      throw err;
+    }
+  }
 
   @Get("settings")
   settings(@Req() req: FastifyRequest) {

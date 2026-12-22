@@ -43,6 +43,11 @@ const INFO: Record<string, Info> = {
     title: "Start a program",
     summary: "Starts a program that keeps running, such as a web app, in the same sandbox. Always risky. At most 3 per task; all stop when the task ends.",
   },
+  shell: {
+    title: "Run on the server",
+    summary:
+      "Runs a command line with bash on the server itself, not in the sandbox: packages, services, configuration, logs. Each part is checked before it runs; changes to SSH, sudo, users, the firewall, networking, disks or rebooting always ask; Outpost's own files and secrets are refused.",
+  },
   read_process_output: { title: "Read a program's output", summary: "The new output of a program started in this task, and whether it still runs." },
   stop_process: { title: "Stop a program", summary: "Stops a program started in this task." },
   http_check: {
@@ -133,12 +138,12 @@ export function buildCatalog(input: {
 }
 
 /** Tools that change files, for when no workspace offers one and so it can't tell us itself. */
-const WRITES = new Set(["create_directory", "create_folder", "write_file", "append_file", "edit_file", "move_file", "copy_file", "run_command", "start_process"]);
-const COMMAND_TOOLS = new Set(["check_environment", "run_command", "start_process", "read_process_output", "stop_process", "http_check"]);
+const WRITES = new Set(["create_directory", "create_folder", "write_file", "append_file", "edit_file", "move_file", "copy_file", "run_command", "start_process", "shell"]);
+const COMMAND_TOOLS = new Set(["check_environment", "run_command", "shell", "start_process", "read_process_output", "stop_process", "http_check"]);
 
 /** A command's risk depends on the command: shown as normal, the level of ordinary work such as running a script. */
 function riskFor(name: string, kind: ToolKind): Risk {
-  if (name === "start_process") return "risky";
+  if (name === "start_process" || name === "shell") return "risky";
   return name === "run_command" ? "normal" : riskOf({ name, writes: kind !== "read" }, { undo: true });
 }
 

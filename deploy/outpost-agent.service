@@ -1,74 +1,57 @@
-# The Outpost agent: the half that changes files on this server. It dials the
-# gateway and listens on no port. Installed by deploy/install.sh, which fills in
-# @NODE@. Workspaces outside /srv/outpost need their folder added to
-# ReadWritePaths (systemctl edit outpost-agent), as well as to OUTPOST_WORKSPACE_ROOTS.
-# (Step 8 of the plan moves the gateway to its own instance; until then both run here.)
+# The Outpost agent: the half that works on this server. It dials the gateway
+# and listens on no port. Installed by deploy/install.sh, which fills in @NODE@.
+#
+# Broad access (plan step 8): it runs as root and may reach the whole system,
+# narrowed by permissions: the mode of each conversation, the admins' rules,
+# a critical list that always asks (SSH, sudo, users, firewall, network, disks),
+# secrets it never reads, and Outpost's own files it never touches. Those are
+# Outpost's checks, plus a few guards the kernel keeps below (read-only code and
+# settings, no cloud metadata service). They are not a wall against a root
+# shell: what keeps the AI from running one is the approval each command needs,
+# signed with a passkey. Narrow it with OUTPOST_SCOPE in the env file.
 [Unit]
-Description=Outpost agent (changes files on this server)
+Description=Outpost agent (works on this server)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=outpost
-Group=outpost
+User=root
 WorkingDirectory=/opt/outpost
-# Paths are fixed here so they match the sandbox below; choices and secrets live in the env file.
+# Its own files are root-only (0700 folders): the gateway, as the outpost user,
+# shares only the one-time enrol file with it. Paths are fixed here; choices and
+# secrets live in the env file, which the agent reads itself (so the gateway key is never in its environment, nor in
+# the environment of anything it runs).
 Environment=NODE_ENV=production
 Environment=OUTPOST_ENV_FILE=/etc/outpost/outpost.env
-Environment=OUTPOST_AGENT_DB=/var/lib/outpost/agent.db
-Environment=OUTPOST_SNAPSHOTS_DIR=/var/lib/outpost/snapshots
-Environment=OUTPOST_AGENT_AUDIT_LOG=/var/log/outpost/agent-audit.jsonl
-Environment=OUTPOST_AGENT_IDENTITY_DIR=/var/lib/outpost/identity
+Environment=OUTPOST_AGENT_DB=/var/lib/outpost/agent/agent.db
+Environment=OUTPOST_SNAPSHOTS_DIR=/var/lib/outpost/agent/snapshots
+Environment=OUTPOST_AGENT_AUDIT_LOG=/var/log/outpost/agent/audit.jsonl
+Environment=OUTPOST_AGENT_IDENTITY_DIR=/var/lib/outpost/agent/identity
 Environment=OUTPOST_AGENT_ENROL_FILE=/var/lib/outpost/agent-enrol
 ExecStart=@NODE@ /opt/outpost/apps/agent/dist/main.js
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
-UMask=0027
+# Commands it started end with it.
+KillMode=control-group
+UMask=0022
 
-# The code is read-only; only these may be written.
-ProtectSystem=strict
-ReadWritePaths=/var/lib/outpost /var/log/outpost /srv/outpost
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-
-# No way to gain privileges, and none to start with.
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
-RestrictSUIDSGID=yes
-ProtectKernelTunables=yes
+# Guards the kernel keeps, for the agent and everything it runs: Outpost's code,
+# settings and units can't be changed from here (update with install.sh), and
+# the cloud metadata service (instance credentials) can't be reached.
+ReadOnlyPaths=/opt/outpost /etc/outpost
+ReadOnlyPaths=-/etc/systemd/system/outpost.service -/etc/systemd/system/outpost-agent.service -/usr/local/sbin/outpost-admin
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-ProtectProc=invisible
-# No ProcSubset=pid: bubblewrap reads /proc/sys/kernel (read-only here, ProtectKernelTunables).
-# Commands run in a bubblewrap sandbox, which needs new namespaces of its own
-# (as this unprivileged user, never root), two system calls to enter them,
-# and netlink to set up the sandbox's own loopback. Tested under exactly these
-# settings (deploy/rehearse.Dockerfile). Set OUTPOST_COMMAND_SANDBOX=off and
-# these can go back to RestrictNamespaces=yes and no AF_NETLINK / @mount.
-RestrictNamespaces=user mnt pid net ipc uts cgroup
-RestrictRealtime=yes
 LockPersonality=yes
-RemoveIPC=yes
-SystemCallArchitectures=native
-SystemCallFilter=@system-service @mount
-SystemCallFilter=~@privileged @resources
-SystemCallFilter=capset pivot_root
-# Local sockets (MCP servers, the commands' network gate), the network (the AI gateway,
-# the link to the Outpost gateway) and netlink (the sandbox's loopback).
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 # Limits, so a runaway can't take the machine down. They include every command
-# the agent runs (memory is capped here, not per command).
-MemoryMax=2G
-TasksMax=512
-LimitNOFILE=4096
+# the agent runs (apt and builds included, so they are larger than before).
+MemoryMax=4G
+TasksMax=2048
+LimitNOFILE=16384
 
 [Install]
 WantedBy=multi-user.target

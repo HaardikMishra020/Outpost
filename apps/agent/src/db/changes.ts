@@ -11,6 +11,7 @@ export type Change = ChangeInfo & {
 };
 
 type Row = {
+  area: string | null;
   id: string;
   conversation_id: string;
   workspace_id: number;
@@ -36,6 +37,7 @@ const toChange = (r: Row): Change => ({
   deletedDirs: JSON.parse(r.deleted_dirs) as string[],
   at: r.created_at,
   undoneAt: r.undone_at,
+  ...(r.area ? { area: r.area } : {}),
 });
 
 export const changeInfo = (c: Change): ChangeInfo => ({
@@ -45,6 +47,7 @@ export const changeInfo = (c: Change): ChangeInfo => ({
   createdDirs: c.createdDirs,
   deletedDirs: c.deletedDirs,
   at: c.at,
+  ...(c.area ? { area: c.area } : {}),
 });
 
 export class ChangesRepo {
@@ -53,7 +56,7 @@ export class ChangesRepo {
   create(c: Omit<Change, "at" | "undoneAt">): Change {
     this.d.db
       .prepare(
-        "INSERT INTO changes (id, conversation_id, workspace_id, tool, before_commit, after_commit, files, created_dirs, deleted_dirs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO changes (id, conversation_id, workspace_id, tool, before_commit, after_commit, files, created_dirs, deleted_dirs, created_at, area) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         c.id,
@@ -66,6 +69,7 @@ export class ChangesRepo {
         JSON.stringify(c.createdDirs),
         JSON.stringify(c.deletedDirs),
         nowIso(),
+        c.area ?? null,
       );
     return this.get(c.id)!;
   }

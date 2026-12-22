@@ -51,16 +51,56 @@ export class UndoError extends Error {}
 export type SnapshotStatus = { available: true } | { available: false; reason: string };
 export type Recorded = { before: string; after: string; files: ChangedFile[]; createdDirs: string[]; deletedDirs: string[] };
 
-type Repo = { gitDir: string; workTree: string; status: Promise<SnapshotStatus> };
+type Repo = { gitDir: string; workTree: string; label: string; exclude: string[]; status: Promise<SnapshotStatus> };
+
+/** What gets snapshotted: a workspace (working folder), or a system folder like /etc (step 8). */
+type Tree = { key: string; path: string; label: string; exclude: string[] };
+
+/** Secrets of a system folder, never copied into its snapshots (relative to /etc). */
+const ETC_SECRETS = ["shadow", "shadow-", "gshadow", "gshadow-", "ssh/ssh_host_*_key", "ssl/private/**", "letsencrypt/**", "sudoers.d/*.pass"];
 
 @Injectable()
 export class SnapshotsService implements OnModuleInit {
   private readonly logger = new Logger("Snapshots");
   private gitOk: Promise<boolean> = Promise.resolve(false);
-  private readonly repos = new Map<number, Repo>();
-  private readonly locks = new Map<number, Promise<unknown>>();
+  private readonly repos = new Map<string, Repo>();
+  private readonly locks = new Map<string, Promise<unknown>>();
 
-  constructor(@Inject(CONFIG) private readonly cfg: Pick<ServerConfig, "snapshotsDir">) {}
+  constructor(@Inject(CONFIG) private readonly cfg: Pick<ServerConfig, "snapshotsDir"> & Partial<Pick<ServerConfig, "floor">>) {}
+
+  private tree(workspace: Workspace): Tree {
+    return { key: `workspace-${workspace.id}`, path: workspace.path, label: `"${workspace.name}"`, exclude: this.floorInside(workspace.path) };
+  }
+
+  /** A system folder kept in snapshots (/etc), with its secrets and Outpost's own settings left out. */
+  private areaTree(area: string): Tree {
+    const slug = area.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "") || "root";
+    const secrets = path.basename(area) === "etc" ? ETC_SECRETS.map((g) => `:(exclude,glob)${g}`) : [];
+    return { key: `system-${slug}`, path: area, label: area, exclude: [...secrets, ...this.floorInside(area)] };
+  }
+
+  /** Outpost's own files inside a folder, as pathspecs that leave them out. */
+  private floorInside(root: string): string[] {
+    return (this.cfg.floor ?? [])
+      .map((f) => path.relative(root, f))
+      .filter((rel) => rel && !rel.startsWith("..") && !path.isAbsolute(rel))
+      .map((rel) => `:(exclude,literal)${rel.split(path.sep).join("/")}`);
+  }
+
+  /** Whether changes in a system folder (like /etc) can be undone. */
+  areaStatus(area: string): Promise<SnapshotStatus> {
+    return this.repoFor(this.areaTree(area)).status;
+  }
+
+  /** Run a change between two snapshots of a system folder. */
+  aroundArea<T>(area: string, tool: string, change: () => Promise<T>): Promise<{ result: T; recorded: Recorded | null }> {
+    return this.aroundTree(this.areaTree(area), tool, change);
+  }
+
+  /** Undo a change recorded in a system folder. */
+  undoArea(change: Change, guard: PathGuard): Promise<void> {
+    return this.undoTree(this.areaTree(change.area!), change, guard);
+  }
 
   onModuleInit() {
     this.gitOk = run(["--version"])
@@ -77,7 +117,7 @@ export class SnapshotsService implements OnModuleInit {
 
   /** Whether changes in this workspace can be undone. Sets up its repository on first use. */
   status(workspace: Workspace): Promise<SnapshotStatus> {
-    return this.repo(workspace).status;
+    return this.repoFor(this.tree(workspace)).status;
   }
 
   /** Run an approved change between two snapshots. Without snapshots, just run it. */
@@ -88,33 +128,44 @@ export class SnapshotsService implements OnModuleInit {
     args: Record<string, unknown>,
     change: () => Promise<T>,
   ): Promise<{ result: T; recorded: Recorded | null }> {
-    const repo = this.repo(workspace);
+    return this.aroundTree(this.tree(workspace), tool, change, guard, args);
+  }
+
+  private async aroundTree<T>(
+    tree: Tree,
+    tool: string,
+    change: () => Promise<T>,
+    guard?: PathGuard,
+    args: Record<string, unknown> = {},
+  ): Promise<{ result: T; recorded: Recorded | null }> {
+    const repo = this.repoFor(tree);
     if (!(await repo.status).available) return { result: await change(), recorded: null };
 
-    return this.locked(workspace.id, async () => {
+    return this.locked(tree.key, async () => {
       let before: string;
       try {
         before = await this.snapshot(repo, `before ${tool}`);
       } catch (err) {
-        this.logger.warn(`snapshot before ${tool} in "${workspace.name}" failed: ${String(err)}`);
+        this.logger.warn(`snapshot before ${tool} in ${tree.label} failed: ${String(err)}`);
         return { result: await change(), recorded: null };
       }
       // git keeps no empty folders: note the top folder a create_directory makes.
-      const newDir = tool === "create_directory" && typeof args.path === "string" ? await topMissing(guard, args.path) : null;
+      const newDir = guard && tool === "create_directory" && typeof args.path === "string" ? await topMissing(guard, args.path) : null;
       // ...nor deleted ones: note every folder a delete may remove.
-      const dirsBefore = tool === "delete_path" && typeof args.path === "string" ? await foldersUnder(guard, args.path) : [];
+      const dirsBefore = guard && tool === "delete_path" && typeof args.path === "string" ? await foldersUnder(guard, args.path) : [];
+      const root = tree.path;
 
       const result = await change();
       try {
         const after = await this.snapshot(repo, `after ${tool}`);
         const files = await this.diff(repo, before, after);
-        const createdDirs = newDir && (await isDir(newDir)) ? [rel(guard.root, newDir)] : [];
+        const createdDirs = newDir && (await isDir(newDir)) && !rel(root, newDir).startsWith("..") ? [rel(root, newDir)] : [];
         const deletedDirs: string[] = [];
-        for (const d of dirsBefore) if (!(await isDir(path.join(guard.root, d)))) deletedDirs.push(d);
+        for (const d of dirsBefore) if (!(await isDir(path.join(root, d)))) deletedDirs.push(d);
         if (!files.length && !createdDirs.length && !deletedDirs.length) return { result, recorded: null };
         return { result, recorded: { before, after, files, createdDirs, deletedDirs } };
       } catch (err) {
-        this.logger.warn(`snapshot after ${tool} in "${workspace.name}" failed: ${String(err)}`);
+        this.logger.warn(`snapshot after ${tool} in ${tree.label} failed: ${String(err)}`);
         return { result, recorded: null };
       }
     });
@@ -125,9 +176,10 @@ export class SnapshotsService implements OnModuleInit {
    * that keep running and change files between steps (start_process).
    */
   async catchUp(workspace: Workspace): Promise<Recorded | null> {
-    const repo = this.repo(workspace);
+    const tree = this.tree(workspace);
+    const repo = this.repoFor(tree);
     if (!(await repo.status).available) return null;
-    return this.locked(workspace.id, async () => {
+    return this.locked(tree.key, async () => {
       try {
         const before = (await this.git(repo, ["rev-parse", "-q", "--verify", "HEAD"]).catch(() => "")).trim();
         if (!before) return null;
@@ -144,11 +196,15 @@ export class SnapshotsService implements OnModuleInit {
 
   /** Put back what a change did. Refuses if any of its files changed since. */
   async undo(change: Change, workspace: Workspace, guard: PathGuard): Promise<void> {
-    const repo = this.repo(workspace);
-    const status = await repo.status;
-    if (!status.available) throw new UndoError(`Undo is not available in this workspace: ${status.reason}`);
+    return this.undoTree(this.tree(workspace), change, guard);
+  }
 
-    await this.locked(workspace.id, async () => {
+  private async undoTree(tree: Tree, change: Change, guard: PathGuard): Promise<void> {
+    const repo = this.repoFor(tree);
+    const status = await repo.status;
+    if (!status.available) throw new UndoError(`Undo is not available in ${tree.label}: ${status.reason}`);
+
+    await this.locked(tree.key, async () => {
       const now = await this.snapshot(repo, `before undo ${change.id}`);
       const paths = change.files.map((f) => f.path);
       const since = paths.length ? await this.diff(repo, change.after, now, paths) : [];
@@ -190,13 +246,13 @@ export class SnapshotsService implements OnModuleInit {
 
   // ---------- git ----------
 
-  private repo(workspace: Workspace): Repo {
-    let repo = this.repos.get(workspace.id);
-    if (!repo) {
-      const gitDir = path.join(this.cfg.snapshotsDir, `workspace-${workspace.id}.git`);
-      repo = { gitDir, workTree: workspace.path, status: Promise.resolve({ available: false, reason: "starting" }) };
+  private repoFor(tree: Tree): Repo {
+    let repo = this.repos.get(tree.key);
+    if (!repo || repo.workTree !== tree.path) {
+      const gitDir = path.join(this.cfg.snapshotsDir, `${tree.key}.git`);
+      repo = { gitDir, workTree: tree.path, label: tree.label, exclude: tree.exclude, status: Promise.resolve({ available: false, reason: "starting" }) };
       repo.status = this.prepare(repo);
-      this.repos.set(workspace.id, repo);
+      this.repos.set(tree.key, repo);
     }
     return repo;
   }
@@ -228,7 +284,7 @@ export class SnapshotsService implements OnModuleInit {
     // Nested repositories are left out: git would add them as links to their own history,
     // and fails outright on one with no commit yet.
     const nested = (await nestedRepos(repo.workTree)).map((rel) => `:(exclude,literal)${rel}`);
-    await this.git(repo, ["add", "--all", "--force", "--ignore-errors", "--", ".", ...EXCLUDE, ...nested]);
+    await this.git(repo, ["add", "--all", "--force", "--ignore-errors", "--", ".", ...EXCLUDE, ...repo.exclude, ...nested]);
     const tree = (await this.git(repo, ["write-tree"])).trim();
     const head = (await this.git(repo, ["rev-parse", "-q", "--verify", "HEAD"]).catch(() => "")).trim();
     if (head && (await this.git(repo, ["rev-parse", `${head}^{tree}`])).trim() === tree) return head;
@@ -266,7 +322,7 @@ export class SnapshotsService implements OnModuleInit {
     }
   }
 
-  private locked<T>(id: number, fn: () => Promise<T>): Promise<T> {
+  private locked<T>(id: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(id) ?? Promise.resolve();
     const next = prev.then(fn, fn);
     this.locks.set(

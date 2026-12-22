@@ -30,43 +30,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
 
   // Offered to the gateway as the first workspace when it has none yet.
   const firstWorkspace = env.OUTPOST_ALLOWED_ROOT?.trim() ? absolute("OUTPOST_ALLOWED_ROOT", env.OUTPOST_ALLOWED_ROOT.trim()) : null;
-  // The outer limit: every workspace must be one of these folders or inside one. Only this file can widen it.
-  const workspaceRoots = (env.OUTPOST_WORKSPACE_ROOTS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((p) => absolute("OUTPOST_WORKSPACE_ROOTS", p));
+  // The scope: what the agent may reach (step 8: broad access). On a Linux server the whole
+  // system ("/") unless the settings narrow it; working folders (workspaces) are anywhere inside.
+  // OUTPOST_WORKSPACE_ROOTS is the older name for a narrowed scope.
+  const listed = (name: string) =>
+    (env[name] ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((p) => absolute(name, p));
+  const workspaceRoots = env.OUTPOST_SCOPE?.trim() ? listed("OUTPOST_SCOPE") : listed("OUTPOST_WORKSPACE_ROOTS");
   if (!workspaceRoots.length) {
-    if (!firstWorkspace) throw new Error("Missing OUTPOST_WORKSPACE_ROOTS (or OUTPOST_ALLOWED_ROOT). See .env.example at the repo root.");
-    workspaceRoots.push(firstWorkspace);
+    if (firstWorkspace) workspaceRoots.push(firstWorkspace);
+    else if (process.platform !== "win32") workspaceRoots.push("/");
+    else throw new Error("Missing OUTPOST_SCOPE (or OUTPOST_ALLOWED_ROOT). See .env.example at the repo root.");
   }
-  const inside = (parent: string, child: string) => {
-    const rel = path.relative(parent, child);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-  };
-  const outside = (name: string, file: string) => {
-    if (workspaceRoots.some((r) => inside(r, file))) {
-      throw new Error(`${name} must be outside every workspace root (OUTPOST_WORKSPACE_ROOTS / OUTPOST_ALLOWED_ROOT), so the agent cannot touch it.`);
-    }
-    return file;
-  };
   const dataDir = path.join(REPO_ROOT, "data");
-  const auditLog = outside("OUTPOST_AGENT_AUDIT_LOG", path.resolve(env.OUTPOST_AGENT_AUDIT_LOG?.trim() || path.join(REPO_ROOT, "logs", "agent-audit.jsonl")));
+  const auditLog = path.resolve(env.OUTPOST_AGENT_AUDIT_LOG?.trim() || path.join(REPO_ROOT, "logs", "agent-audit.jsonl"));
   const dbFile =
     env.OUTPOST_AGENT_DB?.trim() === ":memory:"
       ? ":memory:"
-      : outside("OUTPOST_AGENT_DB", path.resolve(env.OUTPOST_AGENT_DB?.trim() || path.join(dataDir, "agent.db")));
-  // Git snapshots for undo, one repository per workspace. Outside every workspace, like the database.
-  const snapshotsDir = outside(
-    "OUTPOST_SNAPSHOTS_DIR",
-    path.resolve(env.OUTPOST_SNAPSHOTS_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "snapshots")),
-  );
+      : path.resolve(env.OUTPOST_AGENT_DB?.trim() || path.join(dataDir, "agent.db"));
+  // Git snapshots for undo, one repository per workspace. In the hard floor, like the database.
+  const snapshotsDir = path.resolve(env.OUTPOST_SNAPSHOTS_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "snapshots"));
 
-  // This agent's private key and certificate, and the gateway's CA. Outside every workspace.
-  const identityDir = outside(
-    "OUTPOST_AGENT_IDENTITY_DIR",
-    path.resolve(env.OUTPOST_AGENT_IDENTITY_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "identity")),
-  );
+  // This agent's private key and certificate, and the gateway's CA. In the hard floor.
+  const identityDir = path.resolve(env.OUTPOST_AGENT_IDENTITY_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "identity"));
   const gatewayLink = env.OUTPOST_GATEWAY_LINK?.trim() || null;
   const signedSetting = (env.OUTPOST_SIGNED_APPROVALS?.trim() || "required").toLowerCase();
   if (signedSetting !== "required" && signedSetting !== "off") throw new Error('OUTPOST_SIGNED_APPROVALS must be "required" or "off".');
@@ -82,11 +71,39 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   }
   if (gatewayLink && !gatewayLink.startsWith("wss://")) throw new Error("OUTPOST_GATEWAY_LINK must start with wss://");
 
+  const localEnrolFile = path.resolve(env.OUTPOST_AGENT_ENROL_FILE?.trim() || path.join(dataDir, "agent-enrol"));
+  const floor = [
+    REPO_ROOT,
+    dataDir,
+    ...(dbFile === ":memory:" ? [] : [dbFile, path.dirname(dbFile)]),
+    snapshotsDir,
+    identityDir,
+    path.dirname(auditLog),
+    envFile,
+    localEnrolFile,
+    ...(process.platform === "win32" ? [] : ["/etc/outpost", "/opt/outpost", "/var/lib/outpost", "/var/log/outpost", "/etc/systemd/system/outpost.service", "/etc/systemd/system/outpost-agent.service", "/etc/systemd/system/outpost-agent.service.d", "/usr/local/sbin/outpost-admin", "/etc/systemd/system/outpost.service.d"]),
+    ...listed("OUTPOST_FLOOR"),
+  ].map((p) => path.resolve(p));
+  // The shell tool: bash on the server, under the rules. "off" turns it off.
+  const shellSetting = env.OUTPOST_SHELL?.trim() || "auto";
+  const systemSnapshots = env.OUTPOST_SYSTEM_SNAPSHOTS !== undefined ? listed("OUTPOST_SYSTEM_SNAPSHOTS") : process.platform === "win32" ? [] : ["/etc"];
+
   return {
     gatewayUrl: env.AI_GATEWAY_URL?.trim() || "https://ai-router.vitragsearch.online",
     apiKey: required("AI_GATEWAY_KEY"),
+    /** The scope: folders the agent may reach ("/" on a server). Working folders are inside. */
     workspaceRoots,
     firstWorkspace,
+    /** Outpost's own files and folders: never touched by the AI's tools. */
+    floor: [...new Set(floor)],
+    /** Secret paths (keys, .env...) the AI may read and change anyway. Everything it reads goes to the AI gateway. */
+    secretsAllowed: listed("OUTPOST_SECRETS_ALLOW"),
+    /** bash for the shell tool: "auto" (found on the server), "off", or a full path. */
+    shell: shellSetting,
+    /** HOME for commands the shell tool runs. */
+    commandHome: env.OUTPOST_COMMAND_HOME?.trim() || (process.platform === "win32" ? (env.USERPROFILE ?? "C:\\") : "/root"),
+    /** System folders kept in undo snapshots too (default /etc on Linux), so changes there can be undone. */
+    systemSnapshots,
     /** The most a workspace's task limits may be (set per workspace on the admin page). */
     taskLimitCaps: {
       steps: positive(env, "OUTPOST_TASK_MAX_STEPS", MAX_TASK_LIMITS.steps),
@@ -113,7 +130,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     /** An enrolment code given in the environment (used once, when not enrolled yet). */
     enrolCode: env.OUTPOST_ENROL?.trim() || null,
     /** Where a gateway on this machine leaves a code for a local agent. */
-    localEnrolFile: path.resolve(env.OUTPOST_AGENT_ENROL_FILE?.trim() || path.join(dataDir, "agent-enrol")),
+    localEnrolFile,
     /** Get a new certificate when the current one has less than this left. */
     renewBeforeHours: Number(env.OUTPOST_RENEW_BEFORE_HOURS ?? 10 * 24),
     /** How long running instructions wait for the gateway to come back after a drop. */

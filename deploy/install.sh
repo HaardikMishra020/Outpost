@@ -5,12 +5,13 @@
 #   sudo ./deploy/install.sh
 #
 # What it does:
-#   - creates the limited system user "outpost" (no login shell, no sudo);
+#   - creates the limited system user "outpost" (no login shell, no sudo) for the gateway;
+#     the agent runs as root with broad access, narrowed by permissions (plan step 8);
 #   - builds as that user (package install scripts never run as root), in a temp folder;
 #   - installs the result read-only (root-owned) in /opt/outpost;
 #   - installs the pinned Git MCP server from wheels only (nothing is built from source);
-#   - creates /var/lib/outpost (database, snapshots), /var/log/outpost (audit log) and
-#     /srv/outpost (the workspace root), writable by outpost only;
+#   - creates /var/lib/outpost and /var/log/outpost for the gateway (outpost only), with the
+#     agent's own folders inside them (root only), and /srv/outpost/main, the first workspace;
 #   - creates /etc/outpost/outpost.env from a template the first time (root:outpost, 0640);
 #   - installs the hardened systemd unit and the outpost-admin helper;
 #   - restarts the service if it is configured, keeping the previous version if the new one fails to start.
@@ -45,7 +46,7 @@ PY=$(command -v python3) || die "python3 is needed (for the Git MCP server)"
 "$PY" -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 10))' 2>/dev/null ||
   die "Python 3.10+ with venv is needed: apt install python3-venv"
 command -v bwrap >/dev/null ||
-  say "Note: bubblewrap is not installed, so commands stay off. To let the AI run commands in a sandbox: apt install bubblewrap"
+  say "Note: bubblewrap is not installed, so project programs can't run in the sandbox (system commands still can). To add it: apt install bubblewrap"
 if ! command -v pnpm >/dev/null || [ "$(pnpm --version)" != "$PNPM_VERSION" ]; then
   say "Installing pnpm $PNPM_VERSION"
   npm install -g --no-fund --no-audit "pnpm@$PNPM_VERSION" >/dev/null
@@ -57,7 +58,14 @@ if ! id outpost >/dev/null 2>&1; then
   say "Creating the system user outpost"
   useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin outpost
 fi
-install -d -o outpost -g outpost -m 0750 "$DATA" "$LOGS" "$WORK" "$WORK/main"
+install -d -o outpost -g outpost -m 0750 "$DATA" "$LOGS"
+install -d -o root -g root -m 0700 "$DATA/agent" "$LOGS/agent"
+install -d -o root -g root -m 0755 "$WORK" "$WORK/main"
+# Before step 8 the agent ran as outpost, with its files next to the gateway's: move them in.
+for f in agent.db agent.db-wal agent.db-shm snapshots identity; do
+  if [ -e "$DATA/$f" ] && [ ! -e "$DATA/agent/$f" ]; then mv "$DATA/$f" "$DATA/agent/$f" && chown -R root:root "$DATA/agent/$f"; fi
+done
+if [ -e "$LOGS/agent-audit.jsonl" ] && [ ! -e "$LOGS/agent/audit.jsonl" ]; then mv "$LOGS/agent-audit.jsonl" "$LOGS/agent/audit.jsonl" && chown root:root "$LOGS/agent/audit.jsonl"; fi
 install -d -o root -g outpost -m 0750 "$ETC"
 
 # ---------- build, as outpost ----------
@@ -104,10 +112,12 @@ AI_GATEWAY_KEY=
 OUTPOST_USERNAME=
 OUTPOST_PASSWORD_HASH=
 
-# Workspaces must be inside these folders (comma-separated). Folders outside /srv/outpost
-# must also be added to ReadWritePaths with: systemctl edit outpost-agent
-OUTPOST_WORKSPACE_ROOTS=/srv/outpost
-# Becomes the first workspace.
+# What the agent may reach: the whole system (/), narrowed by permissions. To keep it
+# to some folders, list them (comma-separated), e.g. OUTPOST_SCOPE=/srv,/var/www
+OUTPOST_SCOPE=/
+# Secrets it may read after all (absolute paths; it never reads them by default), e.g. /srv/app/.env
+OUTPOST_SECRETS_ALLOW=
+# The first workspace (a starting folder, not a cage).
 OUTPOST_ALLOWED_ROOT=/srv/outpost/main
 
 # Outpost listens on this machine only; a tunnel or VPN brings browsers to it.
@@ -121,8 +131,10 @@ OUTPOST_TRUST_PROXY=false
 # Add a passkey: outpost-admin passkey-code <username>, then Account -> Passkeys for approvals.
 OUTPOST_APPROVAL_ORIGINS=
 
-# Commands (python, pip, pytest...) run in a bubblewrap sandbox: auto (on when bubblewrap works), off.
-# An admin still turns them on per workspace. Sites a workspace may let commands reach (HTTPS only):
+# Commands: system commands run on the server (bash), each line checked and approved: auto, off.
+OUTPOST_SHELL=auto
+# Project programs (python, pip, pytest...) and long-running ones run in a bubblewrap sandbox: auto, off.
+# An admin turns commands on per workspace. Sites a workspace may let sandboxed commands reach (HTTPS only):
 OUTPOST_COMMAND_SANDBOX=auto
 OUTPOST_COMMAND_HOSTS=pypi.org,files.pythonhosted.org
 ENV
@@ -138,7 +150,7 @@ install -o root -g root -m 0755 /dev/stdin /usr/local/sbin/outpost-admin <<HELPE
 # outpost-admin passkey-code <username>      a one-time code to add a passkey for approvals
 # outpost-admin passkeys [remove <id>]        the passkeys the agent trusts
 # outpost-admin enrol <code> [--replace]      enrol the agent with a code from the admin page
-# Runs Outpost's own scripts as the outpost user, with the server's settings.
+# Runs Outpost's own scripts with the server's settings: the gateway's as the outpost user, the agent's as root.
 usage="usage: outpost-admin hash-password | set-password <username> [--admin | --reset-2fa] | passkey-code <username> | passkeys [remove <id>] | enrol <code> [--replace]"
 cmd=\$1
 [ -n "\$cmd" ] && shift
@@ -148,9 +160,9 @@ case "\$cmd" in
       OUTPOST_AUDIT_LOG=$LOGS/audit.jsonl \\
       $NODE $APP/apps/gateway/scripts/\$cmd.mjs "\$@" ;;
   passkey-code | passkeys | enrol)
-    exec runuser -u outpost -- env OUTPOST_ENV_FILE=$ENV_FILE OUTPOST_AGENT_DB=$DATA/agent.db \\
-      OUTPOST_SNAPSHOTS_DIR=$DATA/snapshots OUTPOST_AGENT_AUDIT_LOG=$LOGS/agent-audit.jsonl \\
-      OUTPOST_AGENT_IDENTITY_DIR=$DATA/identity OUTPOST_AGENT_ENROL_FILE=$DATA/agent-enrol \\
+    exec env OUTPOST_ENV_FILE=$ENV_FILE OUTPOST_AGENT_DB=$DATA/agent/agent.db \\
+      OUTPOST_SNAPSHOTS_DIR=$DATA/agent/snapshots OUTPOST_AGENT_AUDIT_LOG=$LOGS/agent/audit.jsonl \\
+      OUTPOST_AGENT_IDENTITY_DIR=$DATA/agent/identity OUTPOST_AGENT_ENROL_FILE=$DATA/agent-enrol \\
       $NODE $APP/apps/agent/dist/main.js \$cmd "\$@" ;;
   *) echo "\$usage" >&2; exit 1 ;;
 esac

@@ -100,5 +100,7 @@ export function cap(text: string, max = MAX_OUTPUT_CHARS): string {
 /** Path shown to the AI and the user for a resolved absolute path. */
 export function shownPath(root: string, resolved: string): string {
   const rel = path.relative(root, resolved);
-  return rel === "" ? "." : rel;
+  if (rel === "") return ".";
+  // Outside the working folder (broad access): the full path.
+  return rel.startsWith("..") || path.isAbsolute(rel) ? resolved : rel;
 }

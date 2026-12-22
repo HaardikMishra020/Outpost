@@ -3,9 +3,11 @@
  * code here runs it, on this machine, after the guard has checked it.
  */
 import fs from "node:fs/promises";
+import path from "node:path";
 import { z } from "zod";
 import { isProtectedName, type PathGuard } from "./guard.js";
 import type { Risk } from "./permissions.js";
+import type { Subjects } from "./rules.js";
 
 export type ToolResult = {
   ok: boolean;
@@ -26,6 +28,10 @@ export type ToolPreview =
       warning?: string;
       /** The exact change: a diff, or the content to be written. */
       detail?: string;
+      /** When the call's risk depends on where it acts (outside the working folder, a critical place). */
+      risk?: Risk;
+      /** What the action touches, for the admins' allow / ask / deny rules. */
+      subjects?: Subjects;
     }
   | { ok: false; reason: string };
 
@@ -51,7 +57,14 @@ export function defineTool<S extends z.ZodType>(t: AgentTool<S>): AgentTool<S> {
 
 /** Path relative to the allowed folder, for messages to the AI (no local paths leak out). */
 function shown(guard: PathGuard, resolved: string) {
-  return resolved.slice(guard.root.length).replace(/^[\\/]/, "") || ".";
+  return shownFor(guard.root, resolved);
+}
+
+/** Inside the working folder: relative to it. Outside: the full path. */
+export function shownFor(root: string, resolved: string): string {
+  const rel = path.relative(root, resolved);
+  if (rel === "") return ".";
+  return rel.startsWith("..") || path.isAbsolute(rel) ? resolved : rel;
 }
 
 export function createFolderTool(guard: PathGuard) {
@@ -64,8 +77,9 @@ export function createFolderTool(guard: PathGuard) {
     }).strict(),
     writes: true,
     async preview({ path: requested }) {
-      const verdict = await guard.check(requested);
+      const verdict = await guard.check(requested, true);
       if (!verdict.ok) return { ok: false, reason: verdict.reason };
+      if (verdict.outside) return { ok: false, reason: "this tool works only inside the working folder" };
       const exists = await fs
         .stat(verdict.resolved)
         .then(() => true)
@@ -78,8 +92,9 @@ export function createFolderTool(guard: PathGuard) {
       };
     },
     async run({ path: requested }) {
-      const verdict = await guard.check(requested);
+      const verdict = await guard.check(requested, true);
       if (!verdict.ok) return { ok: false, text: `Refused: ${verdict.reason}.` };
+      if (verdict.outside) return { ok: false, text: "Refused: this tool works only inside the working folder." };
 
       const existed = await fs
         .stat(verdict.resolved)
@@ -91,7 +106,7 @@ export function createFolderTool(guard: PathGuard) {
         return { ok: false, text: "Could not create the folder." };
       }
       // Check again after the write, in case a link appeared in between.
-      const after = await guard.check(verdict.resolved);
+      const after = await guard.check(verdict.resolved, true);
       if (!after.ok) return { ok: false, text: `Refused after creating: ${after.reason}.` };
 
       const name = shown(guard, verdict.resolved);
