@@ -1,5 +1,6 @@
 # The Outpost agent: the half that works on this server. It dials the gateway
-# and listens on no port. Installed by deploy/install.sh, which fills in @NODE@.
+# and listens on no port. Installed by the one-line install from the gateway
+# (install-agent.sh), from a prebuilt bundle with its own Node.js in /opt/outpost/agent.
 #
 # Broad access (plan step 8): it runs as root and may reach the whole system,
 # narrowed by permissions: the mode of each conversation, the admins' rules,
@@ -17,19 +18,19 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/outpost
+WorkingDirectory=/opt/outpost/agent
 # Its own files are root-only (0700 folders): the gateway, as the outpost user,
 # shares only the one-time enrol file with it. Paths are fixed here; choices and
 # secrets live in the env file, which the agent reads itself (so the gateway key is never in its environment, nor in
 # the environment of anything it runs).
 Environment=NODE_ENV=production
-Environment=OUTPOST_ENV_FILE=/etc/outpost/outpost.env
+Environment=OUTPOST_ENV_FILE=/etc/outpost/agent.env
 Environment=OUTPOST_AGENT_DB=/var/lib/outpost/agent/agent.db
 Environment=OUTPOST_SNAPSHOTS_DIR=/var/lib/outpost/agent/snapshots
 Environment=OUTPOST_AGENT_AUDIT_LOG=/var/log/outpost/agent/audit.jsonl
 Environment=OUTPOST_AGENT_IDENTITY_DIR=/var/lib/outpost/agent/identity
 Environment=OUTPOST_AGENT_ENROL_FILE=/var/lib/outpost/agent-enrol
-ExecStart=@NODE@ /opt/outpost/apps/agent/dist/main.js
+ExecStart=/opt/outpost/agent/node/bin/node /opt/outpost/agent/apps/agent/dist/main.js
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
@@ -41,7 +42,7 @@ UMask=0022
 # settings and units can't be changed from here (update with install.sh), and
 # the cloud metadata service (instance credentials) can't be reached.
 ReadOnlyPaths=/opt/outpost /etc/outpost
-ReadOnlyPaths=-/etc/systemd/system/outpost.service -/etc/systemd/system/outpost-agent.service -/usr/local/sbin/outpost-admin
+ReadOnlyPaths=-/etc/systemd/system/outpost.service -/etc/systemd/system/outpost-agent.service -/usr/local/sbin/outpost-admin -/usr/local/sbin/outpost-agent
 IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

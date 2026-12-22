@@ -215,7 +215,11 @@ export function useOutpost() {
     };
 
     fetch("/api/me", { credentials: "same-origin" })
-      .then((r) => (r.status === 401 ? toLogin() : connect()))
+      .then(async (r) => {
+        if (r.status === 401) return toLogin();
+        if (((await r.json().catch(() => null)) as { twoFactorRequired?: boolean } | null)?.twoFactorRequired) return toTwoFactorSetup();
+        connect();
+      })
       .catch(() => {
         setConnection("reconnecting");
         timer = setTimeout(connect, 2_000);
@@ -328,6 +332,11 @@ async function grantAuto(workspace: number, minutes: 15 | 30 | 60) {
   await api("POST", "/api/auto/grant", { workspace, minutes, challenge: c.challenge, assertion });
 }
 
+/** 2FA is required on this server and this account hasn't set it up: only the Account page works. */
+export function toTwoFactorSetup() {
+  if (!window.location.pathname.startsWith("/account")) window.location.replace("/account/");
+}
+
 export async function api(method: string, url: string, body?: unknown) {
   const res = await fetch(url, {
     method,
@@ -336,6 +345,7 @@ export async function api(method: string, url: string, body?: unknown) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => null);
+  if (res.status === 403 && (data as { twoFactorRequired?: boolean } | null)?.twoFactorRequired) toTwoFactorSetup();
   if (!res.ok) throw new Error((data as { message?: string } | null)?.message ?? `Request failed (${res.status}).`);
   return data;
 }

@@ -930,7 +930,7 @@ describe("Outpost server end to end", () => {
       s.ws.close();
 
       const ravi = await loginCookie("ravi", RAVI_PASSWORD);
-      expect(await (await api("GET", "/api/me", ravi)).json()).toEqual({ user: "ravi", role: "user", twoFactor: false, recoveryCodesLeft: 0 });
+      expect(await (await api("GET", "/api/me", ravi)).json()).toEqual({ user: "ravi", role: "user", twoFactor: false, recoveryCodesLeft: 0, twoFactorRequired: false, twoFactorMandatory: false });
       expect((await api("GET", "/api/admin/users", ravi)).status).toBe(403);
       expect((await api("PUT", "/api/admin/settings", ravi, { confirmPassword: RAVI_PASSWORD })).status).toBe(403);
 

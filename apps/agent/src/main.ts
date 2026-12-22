@@ -16,10 +16,13 @@ import { AuditService } from "./audit.service.js";
 import { AgentStore } from "./db/store.js";
 import { certExpiry, enrol, loadIdentity, saveIdentity } from "./identity.js";
 
+/** How people run these commands here: "pnpm" in a checkout, the outpost-agent helper on a server. */
+const CLI = process.env.OUTPOST_CLI === "outpost-agent" ? "sudo outpost-agent" : "pnpm";
+
 async function enrolCommand(args: string[]) {
   const cfg = loadConfig();
   const code = args.find((a) => !a.startsWith("--"));
-  if (!code) throw new Error("Usage: pnpm enrol <code>  (the code from the gateway's admin page, Servers card)");
+  if (!code) throw new Error(`Usage: ${CLI} enrol <code>  (the code from the gateway's admin page, Servers card)`);
   const existing = loadIdentity(cfg.identityDir);
   if (existing && !args.includes("--replace")) {
     throw new Error(`Already enrolled as "${existing.name}". To enrol again (e.g. after it was revoked), add --replace.`);
@@ -34,7 +37,7 @@ async function enrolCommand(args: string[]) {
 function passkeyCode(args: string[]) {
   const cfg = loadConfig();
   const user = args[0]?.trim();
-  if (!user || !/^[A-Za-z0-9._-]{2,40}$/.test(user)) throw new Error("Usage: pnpm passkey-code <username>  (the Outpost user who will add the passkey)");
+  if (!user || !/^[A-Za-z0-9._-]{2,40}$/.test(user)) throw new Error(`Usage: ${CLI} passkey-code <username>  (the Outpost user who will add the passkey)`);
   const store = AgentStore.open(cfg);
   try {
     const code = store.passkeys.createCode(user, cfg.pairMinutes);
@@ -53,14 +56,14 @@ function passkeysCommand(args: string[]) {
   try {
     if (args[0] === "remove") {
       const key = args[1] ? store.passkeys.byId(args[1]) : null;
-      if (!key) throw new Error("Usage: pnpm passkeys remove <id>  (ids from: pnpm passkeys)");
+      if (!key) throw new Error(`Usage: ${CLI} passkeys remove <id>  (ids from: ${CLI} passkeys)`);
       store.passkeys.remove(key.id);
       new AuditService(cfg).record("passkey_removed", { user: key.username, passkey: key.id, name: key.name, by: "command line" });
       console.log(`Removed "${key.name}" (${key.username}).`);
       return;
     }
     const all = store.passkeys.list();
-    if (!all.length) return console.log("No passkeys yet. Make a code with: pnpm passkey-code <username>");
+    if (!all.length) return console.log(`No passkeys yet. Make a code with: ${CLI} passkey-code <username>`);
     for (const k of all) console.log(`${k.username}\t${k.name}\tadded ${k.createdAt.slice(0, 10)}\tlast used ${k.lastUsed?.slice(0, 10) ?? "never"}\t${k.id}`);
   } finally {
     store.database.close();

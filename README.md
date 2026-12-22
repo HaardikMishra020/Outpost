@@ -294,20 +294,21 @@ Each server needs a policy in `mcp.json` before any of its tools is offered. The
 
 The Git server's environment turns off what a repository's own `.git/config` could make git run, such as an `fsmonitor` command on every `git status`, hooks, external diff programs and network access.
 
-## Run on a Linux server
+## Run on servers
 
-Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd (see "Linux check" below). Two systemd services: `outpost` (the gateway), sandboxed as the limited user `outpost`, and `outpost-agent` (the agent), which runs as root with broad access narrowed by permissions (see "Access and rules"). The first workspace is `/srv/outpost/main`. Both listen on `127.0.0.1` only. Browsers reach the gateway through a tunnel or VPN, which is set up separately. For now both run on the same server; the one-line install and moving the gateway to its own instance are plan step 9.
+Two parts, usually on two machines:
 
-**What it needs on the server:**
+- **The gateway** (website, sign-in, admin, the agents' link) on one machine, e.g. an EC2 instance, installed from the source with `deploy/install.sh`. It runs as the limited user `outpost` in a sandboxed service, behind Caddy for HTTPS.
+- **An agent** on each server Outpost works on, installed with **one command** copied from the gateway's admin page. It runs as root with broad access narrowed by permissions (see "Access and rules").
 
-- Node.js 24 or newer. The official Linux build also needs `libatomic1` on minimal Ubuntu and Debian images.
-- git, python3 and python3-venv (Python 3.10 or newer).
-- About 1.5 GB of disk while building.
+Tested on Ubuntu 24.04 in containers running real systemd: a gateway installed from source and an agent installed with the one-line command from it, on two machines (see "Rehearsal" below).
 
-On Ubuntu:
+### The gateway (EC2)
+
+**What it needs:** Linux with systemd, Node.js 24 or newer (the official build also needs `libatomic1` on minimal images), `curl` and `xz-utils`, about 2 GB of disk while building, a domain name pointing at it, and ports 443 and 80 (the website and its certificates) and 3001 (agents) open in the security group.
 
 ```bash
-sudo apt install git python3 python3-venv libatomic1 bubblewrap
+sudo apt install curl xz-utils libatomic1
 ```
 
 **Copy the code over.** The repo has no remote yet, so pack it on the laptop:
@@ -316,66 +317,78 @@ sudo apt install git python3 python3-venv libatomic1 bubblewrap
 git archive --format=tar.gz -o outpost.tar.gz HEAD
 ```
 
-Copy `outpost.tar.gz` to the server (for example with `scp`), then unpack it into a new folder and run the installer:
+Copy `outpost.tar.gz` to the machine (for example with `scp`), then unpack it into a new folder and run the installer with the domain:
 
 ```bash
-mkdir outpost-src && tar -xzf outpost.tar.gz -C outpost-src && cd outpost-src && sudo ./deploy/install.sh
+mkdir outpost-src && tar -xzf outpost.tar.gz -C outpost-src && cd outpost-src && sudo ./deploy/install.sh --domain outpost.example.com
 ```
 
-**What the installer sets up:**
+It builds as the `outpost` user, also builds the agent bundles servers will download (`deploy/build-agent-bundles.sh`: the agent with only its production packages, a pinned Node.js 26.13.1 for x64 and arm64 checked against nodejs.org's SHA-256 list, and a manifest of their SHA-256), installs Caddy, and writes:
 
 | Path | What | Owner |
 | --- | --- | --- |
-| `/opt/outpost` | The code, built as the `outpost` user and installed read-only | root |
-| `/etc/outpost/outpost.env` | Settings and the gateway key (mode 0640) | root, readable by outpost |
-| `/var/lib/outpost` | The gateway's and the agent's databases, undo snapshots, the gateway's private CA (`ca/`) and the agent's key and certificate (`identity/`) | outpost |
-| `/var/log/outpost` | Both audit logs | outpost |
-| `/srv/outpost` | The workspace root; `/srv/outpost/main` is the first workspace | outpost |
+| `/opt/outpost` | The code and `dist-bundles/`, read-only | root |
+| `/etc/outpost/gateway.env` | Settings (mode 0640): the domain, 2FA required, the agents' port. No AI key: the gateway never has one | root, readable by outpost |
+| `/var/lib/outpost` | The database and the private CA (`ca/`) | outpost |
+| `/var/log/outpost` | The audit log | outpost |
+| `/etc/caddy/Caddyfile` | HTTPS for the website (Let's Encrypt), forwarding to `127.0.0.1:3000` | root |
 
-It also installs the `outpost` (gateway) and `outpost-agent` systemd services and the `outpost-admin` helper. The Git MCP server is installed from ready-made wheels only, so no package code runs while installing.
+Agents don't go through Caddy: they dial `wss://<domain>:3001/agent` straight to the gateway, which ends their TLS itself so it can check their client certificates.
 
 **The first time:**
 
-1. Make the first admin's password hash and copy the line it prints:
+1. `sudo outpost-admin hash-password`, and copy the line it prints.
+2. `sudo editor /etc/outpost/gateway.env`: set `OUTPOST_USERNAME` and `OUTPOST_PASSWORD_HASH`.
+3. `sudo systemctl start outpost`.
+4. Open `https://<domain>`, sign in, and set up two-factor sign-in: **every account must** (`OUTPOST_REQUIRE_2FA=true`); until it does, it can only reach its Account page.
 
-   ```bash
-   sudo outpost-admin hash-password
-   ```
+### An agent (each server)
 
-2. Open `/etc/outpost/outpost.env` and set `AI_GATEWAY_KEY`, `OUTPOST_USERNAME` and `OUTPOST_PASSWORD_HASH`:
+On the admin page, **Server → Add a server**: name it, confirm, and copy the command it shows. On the server (Linux with systemd, x86_64 or arm64):
 
-   ```bash
-   sudo editor /etc/outpost/outpost.env
-   ```
+```bash
+curl -fsSL https://outpost.example.com/install-agent.sh | sudo bash -s -- --code <one-time code> --passkey-user <you>
+```
 
-3. Start both services:
+The script comes from the gateway with its address and each bundle's SHA-256 written in. It:
 
-   ```bash
-   sudo systemctl start outpost outpost-agent
-   ```
+1. installs git, python3-venv and bubblewrap (apt or dnf);
+2. downloads the agent bundle for the server's CPU and checks its SHA-256 (nothing changes if it doesn't match);
+3. asks for the server's AI gateway key (`air_...`, not shown as typed; or `--key-file <file>`), and writes `/etc/outpost/agent.env` (root only, 0600) with the whole system as its scope and the gateway as the only place passkey signatures may come from;
+4. installs to `/opt/outpost/agent` with the `outpost-agent` service and helper, enrols with the one-time code (it checks the gateway's CA fingerprint first), starts it and waits until it is connected, putting the previous version back if the new one doesn't start;
+5. prints a one-time code for `--passkey-user` to add a passkey for approvals on this server (Account → Passkeys for approvals).
 
-**Day to day:**
+Everything is inside one function called on the last line, so a download cut off halfway runs nothing. To read it first: `curl -fsSL https://<domain>/install-agent.sh -o install-agent.sh`, read it, then `sudo bash install-agent.sh --code …`.
 
-- **Logs:** `journalctl -u outpost -u outpost-agent`. The audit logs are `/var/log/outpost/audit.jsonl` (gateway) and `/var/log/outpost/agent/audit.jsonl` (agent, root only).
-- **Update:** unpack the new version and run `install.sh` again. If the new version doesn't start, the installer puts the previous one back.
-- **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]`.
-- **Passkeys for approvals:** `sudo outpost-admin passkey-code <user>` makes a one-time code; `sudo outpost-admin passkeys` lists them. Set `OUTPOST_APPROVAL_ORIGINS` to the https address people use.
-- **Enrol the agent with a gateway elsewhere:** `sudo outpost-admin enrol <code> --replace`, then `sudo systemctl restart outpost-agent`.
-- **Back up** `/var/lib/outpost` and `/etc/outpost`.
-- **Narrow what the agent reaches:** `OUTPOST_SCOPE=/srv,/var/www` in the env file, then `sudo systemctl restart outpost-agent`. Workspaces can be any existing folder inside it.
-- **The agent's own files** are in `/var/lib/outpost/agent` and `/var/log/outpost/agent` (root only, 0700); the gateway's user can't read them. An older install's agent files are moved there by `install.sh`.
+Options: `--scope /srv,/var/www` (what the agent may reach; default `/`), `--workspace <folder>` (the first working folder; default `/srv/outpost`), `--key-file`, `--no-packages`, `--replace` (enrol again after a revoke). **Update:** run the same command again (settings, data and enrolment stay; the used code is ignored). **Remove:** `… | sudo bash -s -- --uninstall` (add `--purge` to delete its data too), then revoke it on the admin page.
 
-**The agent's service** runs as root. The kernel keeps a few guards for it and everything it runs: `/opt/outpost`, `/etc/outpost`, the units and the helper are read-only, the cloud metadata address is blocked, and memory (4 GB) and tasks (2048) are capped. The rest is Outpost's own checks (see "Access and rules").
+| Path | What |
+| --- | --- |
+| `/opt/outpost/agent` | The agent and its own Node.js, read-only to it |
+| `/etc/outpost/agent.env` | Its settings and AI key (root, 0600) |
+| `/var/lib/outpost/agent` | Its database, undo snapshots, and key and certificate (`identity/`) (root, 0700) |
+| `/var/log/outpost/agent` | Its audit log (root, 0700) |
+
+The service runs as root. The kernel keeps a few guards for it and everything it runs: `/opt/outpost`, `/etc/outpost`, the units and helpers are read-only, the cloud metadata address is blocked, and memory (4 GB) and tasks (2048) are capped. The rest is Outpost's own checks (see "Access and rules").
+
+### Day to day
+
+- **Logs:** `journalctl -u outpost` on the gateway, `sudo outpost-agent logs` on a server. Audit logs: `/var/log/outpost/audit.jsonl` (gateway), `/var/log/outpost/agent/audit.jsonl` (agent).
+- **Update the gateway:** unpack the new version and run `install.sh` again (it rebuilds the agent bundles too). If the new version doesn't start, the installer puts the previous one back. Then update each agent with its command.
+- **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]` on the gateway.
+- **Passkeys for approvals:** `sudo outpost-agent passkey-code <user>` on the server makes a one-time code; `sudo outpost-agent passkeys` lists them.
+- **Narrow what an agent reaches:** `OUTPOST_SCOPE=/srv,/var/www` in `/etc/outpost/agent.env`, then `sudo systemctl restart outpost-agent`.
+- **Back up** `/var/lib/outpost` and `/etc/outpost` on each machine.
 
 **The gateway's sandbox.** `systemd-analyze security outpost` rates it 1.3 ("OK"; 0 is best, 10 worst). It:
 
 - runs with no capabilities and can't gain any;
 - has a system-call filter;
 - has a read-only system, with no home folders and private `/tmp` and devices;
-- can write only its own data, log and workspace folders;
+- can write only its own data and log folders;
 - is limited to 1 GB of memory and 256 tasks.
 
-**Behind a tunnel or proxy.** Every request reaches Outpost from 127.0.0.1, so set two things in the env file:
+**Behind Caddy, a tunnel or a proxy.** Every request reaches Outpost from 127.0.0.1, so two things are set in the env file (`install.sh --domain` sets both):
 
 - **`OUTPOST_PUBLIC_ORIGINS`:** the tunnel's https address. This also turns on `Secure` cookies and HSTS.
 - **`OUTPOST_TRUST_PROXY=true`:** each browser's own address is then used for the login limit and the audit log. Outpost reads the forwarded address only from requests that come from this machine.
@@ -392,7 +405,7 @@ docker build -f deploy/linux-check.Dockerfile -t outpost-linux-check .
 docker run --rm outpost-linux-check
 ```
 
-`deploy/rehearse.Dockerfile` is a stand-in Ubuntu 24.04 server with systemd, for trying `install.sh`; how to run it is at the top of the file.
+**Rehearsal.** `deploy/rehearse.Dockerfile` is a stand-in Ubuntu 24.04 server with systemd; how to run it is at the top of the file. Two of them on one Docker network stand in for the gateway and a server: `install.sh` on one, then the one-line command on the other, downloading from the first.
 
 ## Security in this build
 
@@ -413,7 +426,7 @@ docker run --rm outpost-linux-check
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it, list its address in `OUTPOST_PUBLIC_ORIGINS` and set `OUTPOST_TRUST_PROXY=true`.
-- **On a Linux server:** the gateway as a limited user in a sandboxed service; the agent as root with read-only code and settings and no metadata service (see "Run on a Linux server").
+- **On a Linux server:** the gateway as a limited user in a sandboxed service; the agent as root with read-only code and settings and no metadata service (see "Run on servers").
 - **Broad access, narrowed:** Outpost's own files and secrets are never touched, critical changes always ask, admins' rules are kept on the agent and loosening them needs a passkey (see "Access and rules").
 - **Audit logs:** the gateway's `logs/audit.jsonl` has who did what: every login, instruction, approval, result, undo, conversation created or deleted, model and mode change, file opened in the file browser, admin change, and the agent connecting or being refused. The agent's `logs/agent-audit.jsonl` has what ran: every instruction, AI answer, tool call, change made without asking, recorded change and undo. Both are among Outpost's own files, which the AI never reads or changes.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
@@ -422,7 +435,10 @@ docker run --rm outpost-linux-check
 
 - **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
 
-Not yet in place: the tunnel or VPN itself (to be chosen), limiting the admin pages to it, making 2FA required for admins, and a security sign-off before the page is opened to anyone.
+- **The one-line install:** the script and bundles hold no secret and are public; what makes a server trusted is the one-time code, made only by an admin. The script carries each bundle's SHA-256 and checks it before using anything; it all runs from one function called on its last line. The AI key is asked for on the server, never sent to the gateway.
+- **2FA required** for every account on a deployed gateway (`OUTPOST_REQUIRE_2FA`): an account without it can only set it up, and can't turn it off.
+
+Not yet in place: limiting the admin pages to a VPN or to some addresses, signing the bundles (today their SHA-256 comes from the same gateway that serves them, so it guards against a broken or cut-off download, not a gateway taken over), and a security sign-off before the site is opened to anyone.
 
 ## Tests
 

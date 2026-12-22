@@ -12,3 +12,4 @@ logs/
 **/*.tsbuildinfo
 mcp/*/.venv/
 .git/
+dist-bundles/

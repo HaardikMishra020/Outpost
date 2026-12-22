@@ -81,7 +81,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     path.dirname(auditLog),
     envFile,
     localEnrolFile,
-    ...(process.platform === "win32" ? [] : ["/etc/outpost", "/opt/outpost", "/var/lib/outpost", "/var/log/outpost", "/etc/systemd/system/outpost.service", "/etc/systemd/system/outpost-agent.service", "/etc/systemd/system/outpost-agent.service.d", "/usr/local/sbin/outpost-admin", "/etc/systemd/system/outpost.service.d"]),
+    ...(process.platform === "win32" ? [] : ["/etc/outpost", "/opt/outpost", "/var/lib/outpost", "/var/log/outpost", "/etc/systemd/system/outpost.service", "/etc/systemd/system/outpost-agent.service", "/etc/systemd/system/outpost-agent.service.d", "/usr/local/sbin/outpost-admin", "/usr/local/sbin/outpost-agent", "/etc/systemd/system/outpost.service.d"]),
     ...listed("OUTPOST_FLOOR"),
   ].map((p) => path.resolve(p));
   // The shell tool: bash on the server, under the rules. "off" turns it off.

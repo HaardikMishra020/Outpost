@@ -44,7 +44,8 @@ export class AuthService {
 
   constructor(
     private readonly users: UsersRepo,
-    private readonly opts: { sessionHours: number },
+    /** requireTwoFactor: accounts without 2FA can only set it up (the server's choice, OUTPOST_REQUIRE_2FA). */
+    private readonly opts: { sessionHours: number; requireTwoFactor?: boolean },
     private readonly now: () => number = Date.now,
   ) {}
 
@@ -84,7 +85,27 @@ export class AuthService {
     return { session, factor };
   }
 
-  validate(token: string | undefined): Session | null {
+  /**
+   * The session for a cookie, or null. With 2FA required, an account that has
+   * not set it up gets null here unless `setup` (its 2FA setup, /api/me, logout).
+   */
+  validate(token: string | undefined, setup = false): Session | null {
+    const s = this.check(token);
+    if (s && !setup && this.mustSetUpTwoFactor(s)) return null;
+    return s;
+  }
+
+  /** Whether every account on this server must use 2FA. */
+  get twoFactorRequired(): boolean {
+    return this.opts.requireTwoFactor === true;
+  }
+
+  /** Whether this server requires 2FA and the account has not set it up yet. */
+  mustSetUpTwoFactor(session: Session): boolean {
+    return this.opts.requireTwoFactor === true && !this.hasTwoFactor(session.userId);
+  }
+
+  private check(token: string | undefined): Session | null {
     if (!token) return null;
     const s = this.sessions.get(token);
     if (!s) return null;

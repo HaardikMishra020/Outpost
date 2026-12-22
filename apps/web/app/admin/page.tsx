@@ -21,7 +21,7 @@ const LIMIT_OPTIONS = [
   { value: "auto", label: "Auto allowed", hint: "Users may let it run without asking, for up to an hour" },
 ];
 const LIMIT_LABEL: Record<string, string> = { ask: "Ask every time", risky: "Ask for risky only", auto: "Auto allowed" };
-import { api, formatTokens } from "../useOutpost";
+import { api, formatTokens, toTwoFactorSetup } from "../useOutpost";
 
 type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; twoFactor: boolean; createdAt: string };
 type Settings = {
@@ -87,7 +87,12 @@ type AgentRecord = {
   connected: boolean;
   version: string | null;
 };
-type Agents = { items: AgentRecord[]; url: string };
+type Agents = {
+  items: AgentRecord[];
+  url: string;
+  /** The one-line install this gateway offers (null: no agent bundles built). */
+  install: { version: string; arches: string[]; origin: string } | null;
+};
 
 /**
  * Admin area: users and roles, models, retention. The server checks the role
@@ -122,7 +127,8 @@ export default function AdminPage() {
     fetch("/api/me", { credentials: "same-origin" })
       .then(async (r) => {
         if (r.status === 401) return window.location.replace("/login/");
-        const m = (await r.json()) as { user: string; role: string; twoFactor: boolean };
+        const m = (await r.json()) as { user: string; role: string; twoFactor: boolean; twoFactorRequired?: boolean };
+        if (m.twoFactorRequired) return toTwoFactorSetup();
         setMe(m);
         if (m.role === "admin") await load();
       })
@@ -198,7 +204,7 @@ const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefin
 
 /** The server whose agent may connect, its certificate, and the one-time codes that enrol a server. */
 function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: Pending["run"]) => void }) {
-  const [created, setCode] = useState<{ agentId: string; name: string; code: string; minutes: number } | null>(null);
+  const [created, setCode] = useState<{ agentId: string; name: string; code: string; minutes: number; command: string | null } | null>(null);
   // Shown while its code still waits: gone once used, cancelled or expired.
   const code = created && data.items.some((a) => a.id === created.agentId && a.status === "pending") ? created : null;
   const [copied, setCopied] = useState(false);
@@ -210,7 +216,7 @@ function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: 
     const form = e.currentTarget;
     const name = String(new FormData(form).get("name") ?? "").trim();
     confirm(`New enrolment code for ${name}`, async (c) => {
-      const r = (await api("POST", "/api/admin/agents", { name, ...c })) as { agentId: string; code: string; minutes: number };
+      const r = (await api("POST", "/api/admin/agents", { name, ...c })) as { agentId: string; code: string; minutes: number; command: string | null };
       setCode({ name, ...r });
       setCopied(false);
       form.reset();
@@ -275,36 +281,50 @@ function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: 
 
       {code ? (
         <div className="enrol-code">
-          <h3>Enrolment code for {code.name}</h3>
+          <h3>Add {code.name}</h3>
           <p className="small">
-            Shown only now. It works once, within {code.minutes} minutes{hasActive ? ", and using it replaces the current server" : ""}. On the server, run:
+            Shown only now. The code in it works once, within {code.minutes} minutes{hasActive ? ", and using it replaces the current server" : ""}.{" "}
+            {code.command ? "On the server (Linux with systemd, x86_64 or arm64), run:" : "On the server, run:"}
           </p>
-          <pre className="mono">pnpm enrol {code.code}</pre>
+          <pre className="mono">{code.command ?? `pnpm enrol ${code.code}`}</pre>
+          {code.command ? (
+            <p className="muted small">
+              It installs git, python3-venv and bubblewrap, downloads agent {data.install?.version} with its own Node.js from this gateway, checks its
+              SHA-256, asks for the server&rsquo;s AI gateway key, starts the agent as a service and enrols it, then prints a code to add your passkey
+              for approvals on this server. To read it first: download <code>{data.install?.origin}/install-agent.sh</code>, read it, then run{" "}
+              <code>sudo bash install-agent.sh --code …</code>. The same command updates the agent later; <code>--uninstall</code> removes it.
+            </p>
+          ) : (
+            <p className="muted small">
+              (No agent bundles on this gateway, so there is no one-line install: build them with <code>deploy/build-agent-bundles.sh</code>.) Or set{" "}
+              <code>OUTPOST_ENROL</code> to it before the agent&rsquo;s first start.
+            </p>
+          )}
           <p className="muted small">
-            or set <code>OUTPOST_ENROL</code> to it before the agent&rsquo;s first start. The agent checks it is talking to this gateway (by its CA&rsquo;s
-            fingerprint, which the code carries) before it sends the code, then keeps its key on the server and connects to <code>{data.url}</code>.
+            The agent checks it is talking to this gateway (by its CA&rsquo;s fingerprint, which the code carries) before it sends the code, then keeps
+            its key on the server and connects to <code>{data.url}</code>.
           </p>
           <div className="row-actions start">
             <button
               onClick={async () => {
-                await navigator.clipboard.writeText(code.code);
+                await navigator.clipboard.writeText(code.command ?? code.code);
                 setCopied(true);
               }}
             >
-              {copied ? "Copied" : "Copy code"}
+              {copied ? "Copied" : code.command ? "Copy command" : "Copy code"}
             </button>
             <button onClick={() => setCode(null)}>Done</button>
           </div>
         </div>
       ) : (
         <form className="add-workspace" onSubmit={create}>
-          <h3>{hasActive ? "Enrol a different server" : "Enrol a server"}</h3>
+          <h3>{hasActive ? "Add a different server" : "Add a server"}</h3>
           <label>
             Name
             <input name="name" required maxLength={60} placeholder="e.g. Production VPS" autoComplete="off" />
           </label>
           <button type="submit" className="primary">
-            Create a one-time code
+            {data.install ? "Make the install command" : "Create a one-time code"}
           </button>
         </form>
       )}

@@ -1,6 +1,6 @@
-# The Outpost gateway: the browser app, sign-in, users, conversations. It never
-# touches the workspaces; the agent (outpost-agent.service) does. Installed by
-# deploy/install.sh, which fills in @NODE@.
+# The Outpost gateway: the website, sign-in, users, conversations, and the link
+# servers' agents dial into. It never touches their files and holds no AI key.
+# Installed by deploy/install.sh, which fills in @NODE@.
 [Unit]
 Description=Outpost gateway (browser app and sign-in)
 After=network-online.target
@@ -13,7 +13,7 @@ Group=outpost
 WorkingDirectory=/opt/outpost
 # Paths are fixed here so they match the sandbox below; choices and secrets live in the env file.
 Environment=NODE_ENV=production
-Environment=OUTPOST_ENV_FILE=/etc/outpost/outpost.env
+Environment=OUTPOST_ENV_FILE=/etc/outpost/gateway.env
 Environment=OUTPOST_DB=/var/lib/outpost/outpost.db
 Environment=OUTPOST_AUDIT_LOG=/var/log/outpost/audit.jsonl
 Environment=OUTPOST_CA_DIR=/var/lib/outpost/ca

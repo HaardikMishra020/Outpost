@@ -55,7 +55,7 @@ export class AuthController {
   @HttpCode(200)
   logout(@Req() req: FastifyRequest, @Res({ passthrough: true }) res: FastifyReply) {
     const token = req.cookies[SESSION_COOKIE];
-    const session = this.auth.validate(token);
+    const session = this.auth.validate(token, true);
     if (session) this.audit.record("logout", { user: session.user });
     if (token) this.ws.closeSession(token);
     this.auth.logout(token);
@@ -67,8 +67,17 @@ export class AuthController {
 
   @Get("me")
   me(@Req() req: FastifyRequest) {
-    const session = requireSession(this.auth, req);
-    return { user: session.user, role: session.role, twoFactor: this.isOn(session), recoveryCodesLeft: this.auth.recoveryCodesLeft(session.userId) };
+    const session = requireSession(this.auth, req, true);
+    return {
+      user: session.user,
+      role: session.role,
+      twoFactor: this.isOn(session),
+      recoveryCodesLeft: this.auth.recoveryCodesLeft(session.userId),
+      // 2FA is required on this server and this account hasn't set it up: nothing else works yet.
+      twoFactorRequired: this.auth.mustSetUpTwoFactor(session),
+      /** Every account here must use 2FA, so it can't be turned off. */
+      twoFactorMandatory: this.auth.twoFactorRequired,
+    };
   }
 
   // ---------- your own two-factor sign-in ----------
@@ -77,7 +86,7 @@ export class AuthController {
   @Post("account/two-factor/start")
   @HttpCode(200)
   async startTwoFactor(@Req() req: FastifyRequest, @Body() body: unknown) {
-    const session = await this.confirmed(req, body);
+    const session = await this.confirmed(req, body, true);
     if (this.isOn(session)) throw new HttpException("Two-factor sign-in is already on.", 409);
     return this.auth.startTwoFactor(session);
   }
@@ -86,7 +95,7 @@ export class AuthController {
   @Post("account/two-factor/finish")
   @HttpCode(200)
   finishTwoFactor(@Req() req: FastifyRequest, @Body() body: unknown) {
-    const session = requireSession(this.auth, req);
+    const session = requireSession(this.auth, req, true);
     const parsed = CodeBody.safeParse(body);
     if (!parsed.success) throw new HttpException("Enter the 6-digit code from the app.", 400);
     if (this.isOn(session)) throw new HttpException("Two-factor sign-in is already on.", 409);
@@ -112,6 +121,7 @@ export class AuthController {
   async disableTwoFactor(@Req() req: FastifyRequest, @Body() body: unknown) {
     const session = await this.confirmed(req, body);
     if (!this.isOn(session)) throw new HttpException("Two-factor sign-in is already off.", 409);
+    if (this.auth.twoFactorRequired) throw new HttpException("This server requires two-factor sign-in, so it can't be turned off. Renew the recovery codes instead, or ask an admin to reset it.", 403);
     this.auth.disableTwoFactor(session.userId);
     this.audit.record("two_factor_disabled", { user: session.user, ip: req.ip, by: session.user });
     return { ok: true };
@@ -122,8 +132,8 @@ export class AuthController {
   }
 
   /** The signed-in user, after their password (and code, if 2FA is on) again. */
-  private async confirmed(req: FastifyRequest, body: unknown): Promise<Session> {
-    const session = requireSession(this.auth, req);
+  private async confirmed(req: FastifyRequest, body: unknown, allowSetup = false): Promise<Session> {
+    const session = requireSession(this.auth, req, allowSetup);
     const parsed = ConfirmBody.safeParse(body);
     if (!parsed.success) throw new HttpException("Your password is needed to confirm.", 400);
     const check = await this.auth.confirm(session, parsed.data.confirmPassword, parsed.data.confirmCode, req.ip);

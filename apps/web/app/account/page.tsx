@@ -7,7 +7,7 @@ import { PageShell } from "../Nav";
 import { createPasskey, passkeysSupported } from "../passkey";
 import { api } from "../useOutpost";
 
-type Me = { user: string; role: string; twoFactor: boolean; recoveryCodesLeft: number };
+type Me = { user: string; role: string; twoFactor: boolean; recoveryCodesLeft: number; twoFactorRequired?: boolean; twoFactorMandatory?: boolean };
 type Pending = { label: string; withCode: boolean; run: (c: Confirmation) => Promise<void> };
 
 type PasskeyItem = { id: string; name: string; createdAt: string; lastUsed: string | null };
@@ -217,7 +217,10 @@ export default function AccountPage() {
       <header className="page-head">
         <h1>Account</h1>
         <p>
-          Signed in as {me.user} ({me.role}). Two-factor sign-in is optional, and asks for a code from an authenticator app after your password.
+          Signed in as {me.user} ({me.role}).{" "}
+          {me.twoFactorRequired
+            ? "This server requires two-factor sign-in: set it up below to continue. It asks for a code from an authenticator app after your password."
+            : "Two-factor sign-in asks for a code from an authenticator app after your password."}
         </p>
       </header>
 
@@ -259,9 +262,11 @@ export default function AccountPage() {
           {me.twoFactor && (
             <div className="actions">
               <button onClick={renew}>New recovery codes</button>
-              <button className="danger" onClick={disable}>
-                Turn off
-              </button>
+              {!me.twoFactorMandatory && (
+                <button className="danger" onClick={disable}>
+                  Turn off
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -339,7 +344,7 @@ export default function AccountPage() {
         </p>
       </section>
 
-      <PasskeysCard user={me.user} />
+      {!me.twoFactorRequired && <PasskeysCard user={me.user} />}
 
       {pending && (
         <ConfirmDialog

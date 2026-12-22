@@ -24,6 +24,7 @@ import { USERNAME_RE, type User } from "../db/users.js";
 import type { Workspace } from "../db/workspaces.js";
 import { WorkspaceError, WorkspacesService } from "../workspaces/workspaces.service.js";
 import { WsServer } from "../ws/ws.server.js";
+import { BundlesService } from "../install/bundles.service.js";
 
 const Confirm = { confirmPassword: z.string().min(1).max(200), confirmCode: z.string().max(40).optional() };
 const Role = z.enum(["admin", "user"]);
@@ -120,6 +121,7 @@ export class AdminController {
     private readonly link: AgentLinkService,
     private readonly workspaces: WorkspacesService,
     @Inject(CONFIG) private readonly cfg: ServerConfig,
+    private readonly bundles: BundlesService,
   ) {}
 
   /** Admin role, a valid body, and the admin's password typed again. */
@@ -140,7 +142,13 @@ export class AdminController {
   @Get("agents")
   agents(@Req() req: FastifyRequest) {
     requireAdmin(this.auth, req);
-    return { items: this.link.agents(), url: this.cfg.agentUrl };
+    const m = this.bundles.manifest();
+    return {
+      items: this.link.agents(),
+      url: this.cfg.agentUrl,
+      // The one-line install: which agent version this gateway hands out, for which CPUs.
+      install: m ? { version: m.version, arches: Object.keys(m.bundles).filter((k) => m.bundles[k as "x64" | "arm64"]), origin: this.cfg.publicOrigin } : null,
+    };
   }
 
   /** A one-time enrolment code for a new server (shown once). Using it revokes the current server. */
@@ -150,7 +158,7 @@ export class AdminController {
     const { session, data } = await this.authorize(req, NewAgent, body);
     const { agentId, code } = this.link.createEnrolment(data.name);
     this.audit.record("admin_agent_code_created", { user: session.user, agent: agentId, name: data.name });
-    return { agentId, code, minutes: this.cfg.enrolMinutes };
+    return { agentId, code, minutes: this.cfg.enrolMinutes, command: this.bundles.manifest() ? this.bundles.command(code, session.user) : null };
   }
 
   @Post("agents/:id/revoke")

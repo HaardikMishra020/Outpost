@@ -118,6 +118,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
      * is read from X-Forwarded-For, but only when the request itself comes from this machine.
      */
     trustProxy: (env.OUTPOST_TRUST_PROXY ?? "false").trim() === "true",
+    /** Every account must turn on 2FA before it can do anything else (the server install sets this). */
+    requireTwoFactor: (env.OUTPOST_REQUIRE_2FA ?? "false").trim() === "true",
     sessionHours: Number(env.OUTPOST_SESSION_HOURS ?? 8),
     approvalSeconds: Number(env.OUTPOST_APPROVAL_SECONDS ?? 300),
     /** How often the server pings browser sockets; one that misses a ping is closed. */
@@ -125,6 +127,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     allowedOrigins: new Set([...localOrigins, ...publicOrigins]),
     auditLog,
     webDir: path.resolve(env.OUTPOST_WEB_DIR?.trim() || path.join(REPO_ROOT, "apps", "web", "out")),
+    /** The address people open Outpost at: the first public origin, else this machine. Written into install-agent.sh. */
+    publicOrigin: publicOrigins[0] ?? `http://localhost:${port}`,
+    /** The prebuilt agent bundles and their manifest (deploy/build-agent-bundles.sh), handed out to servers. */
+    bundleDir: path.resolve(env.OUTPOST_BUNDLE_DIR?.trim() || path.join(REPO_ROOT, "dist-bundles")),
+    /** The one-line installer's template. */
+    installScript: path.join(REPO_ROOT, "deploy", "install-agent.sh"),
   };
 }
 

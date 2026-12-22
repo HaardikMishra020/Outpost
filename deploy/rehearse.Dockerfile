@@ -2,6 +2,9 @@
 #   docker build -f deploy/rehearse.Dockerfile -t outpost-rehearse .
 #   docker run -d --name outpost-rehearse --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw outpost-rehearse
 #   docker exec -it outpost-rehearse bash -c "cd /root/outpost && ./deploy/install.sh"
+# For the one-line agent install, run two of them on one network (e.g. "gw" and "srv"): install.sh on
+# gw, make the command on its admin page, then run it on srv. Passkeys need https except on localhost,
+# so have srv reach gw's website as localhost:3000 (e.g. socat) or give gw a real https address.
 FROM ubuntu:24.04
 ARG NODE_VERSION=26.13.1
 ENV DEBIAN_FRONTEND=noninteractive

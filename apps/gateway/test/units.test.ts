@@ -17,6 +17,7 @@ import { generateKeyPairSync, X509Certificate } from "node:crypto";
 import tls from "node:tls";
 import { LinkPeer, decodeEnrolment, encodeEnrolment } from "@outpost/shared";
 import { CaService } from "../src/link/ca.service.js";
+import { BundlesService } from "../src/install/bundles.service.js";
 import { issue } from "../src/link/x509.js";
 import { checkUpgrade } from "../src/ws/ws.server.js";
 import { Database } from "../src/db/database.js";
@@ -97,6 +98,28 @@ describe("AuthService", () => {
     expect(await auth.confirm(r.session, undefined, undefined, "1.1.1.1")).toEqual({ ok: false, reason: "password" });
     for (let i = 0; i < 5; i++) await auth.confirm(r.session, "wrong wrong wrong", undefined, "4.4.4.4");
     expect(await auth.confirm(r.session, PASSWORD, undefined, "4.4.4.4")).toEqual({ ok: false, reason: "limited" });
+  });
+
+  it("with 2FA required, an account without it can only set it up; after that, everything works", async () => {
+    const t = 1_700_000_000_000;
+    const store = memoryStore();
+    const auth = new AuthService(store.users, { sessionHours: 1, requireTwoFactor: true }, () => t);
+    const r = await auth.login("sneha", PASSWORD, "5.5.5.5");
+    if (!("session" in r)) throw new Error("login failed");
+    expect(auth.twoFactorRequired).toBe(true);
+    expect(auth.mustSetUpTwoFactor(r.session)).toBe(true);
+    // Every ordinary check refuses it; only the setup (and /api/me, logout) may see it.
+    expect(auth.validate(r.session.token)).toBeNull();
+    expect(auth.validate(r.session.token, true)?.user).toBe("sneha");
+    const { secret } = auth.startTwoFactor(r.session);
+    expect(auth.finishTwoFactor(r.session, codeAt(secret, stepOf(t)), "5.5.5.5")).toHaveLength(10);
+    expect(auth.mustSetUpTwoFactor(r.session)).toBe(false);
+    expect(auth.validate(r.session.token)?.user).toBe("sneha");
+    // Not required: nothing changes for accounts without 2FA.
+    const relaxed = new AuthService(memoryStore().users, { sessionHours: 1 });
+    const r2 = await relaxed.login("sneha", PASSWORD, "6.6.6.6");
+    if (!("session" in r2)) throw new Error("login failed");
+    expect(relaxed.validate(r2.session.token)?.user).toBe("sneha");
   });
 
   it("two-factor sign-in: setup, login with a code, no replays, recovery codes, confirmations", async () => {
@@ -801,5 +824,41 @@ describe("link sessions (numbered messages)", () => {
     small.send("z");
     expect(small.overflowed).toBe(true);
     expect(small.resume(0)).toBeNull();
+  });
+});
+
+describe("the one-line agent install", () => {
+  const make = (origin = "https://outpost.example.com") => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-bundles-"));
+    const cfg = { publicOrigin: origin, bundleDir: dir, installScript: path.resolve("..", "..", "deploy", "install-agent.sh") } as ServerConfig;
+    return { dir, bundles: new BundlesService(cfg) };
+  };
+  const sha = "a".repeat(64);
+
+  it("offers nothing until bundles are built, then writes its address and each bundle's SHA-256 into the script", () => {
+    const { dir, bundles } = make();
+    expect(bundles.manifest()).toBeNull();
+    expect(bundles.script()).toBeNull();
+    fs.writeFileSync(
+      path.join(dir, "manifest.json"),
+      JSON.stringify({ version: "0.5.0", node: "26.13.1", bundles: { x64: { file: "outpost-agent-0.5.0-linux-x64.tar.gz", sha256: sha, size: 10 } } }),
+    );
+    const text = bundles.script()!;
+    expect(text).toContain('GATEWAY="https://outpost.example.com"');
+    expect(text).toContain(`SHA_X64="${sha}"`);
+    expect(text).toContain('SHA_ARM64=""');
+    expect(text).not.toMatch(/@(GATEWAY|VERSION|FILE_X64|SHA_X64|FILE_ARM64|SHA_ARM64)@/);
+    // The whole script runs only once it has all arrived.
+    expect(text.trimEnd().endsWith('main "$@"')).toBe(true);
+    expect(bundles.command("outpost1.abc_-", "ana")).toBe("curl -fsSL https://outpost.example.com/install-agent.sh | sudo bash -s -- --code outpost1.abc_- --passkey-user ana");
+  });
+
+  it("refuses a manifest with odd names or hashes, and an address that could break out of the script", () => {
+    const { dir, bundles } = make();
+    fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ version: "0.5.0", node: "x", bundles: { x64: { file: "../../etc/passwd", sha256: sha, size: 1 } } }));
+    expect(bundles.manifest()).toBeNull();
+    const odd = make('https://x.example.com"; rm -rf / #');
+    fs.writeFileSync(path.join(odd.dir, "manifest.json"), JSON.stringify({ version: "0.5.0", node: "x", bundles: {} }));
+    expect(() => odd.bundles.script()).toThrow(/can't use/);
   });
 });

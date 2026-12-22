@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CheckIcon, EyeIcon, FolderIcon, GitIcon, PencilIcon, SearchIcon, TrashIcon, WrenchIcon } from "../../icons";
 import { PageShell } from "../../Nav";
 import { Select } from "../../Select";
-import { api } from "../../useOutpost";
+import { api, toTwoFactorSetup } from "../../useOutpost";
 
 type Kind = "read" | "change" | "delete";
 type Tool = {
@@ -46,7 +46,8 @@ export default function ToolsPage() {
     fetch("/api/me", { credentials: "same-origin" })
       .then(async (r) => {
         if (r.status === 401) return window.location.replace("/login/");
-        const m = (await r.json()) as { user: string; role: string };
+        const m = (await r.json()) as { user: string; role: string; twoFactorRequired?: boolean };
+        if (m.twoFactorRequired) return toTwoFactorSetup();
         setMe(m);
         if (m.role !== "admin") return;
         const c = (await api("GET", "/api/admin/tools")) as Catalog;
