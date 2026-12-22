@@ -30,7 +30,7 @@ import {
   type TaskLimits,
 } from "@outpost/agent";
 import type { WorkspaceDef } from "@outpost/shared";
-import { checkEnvironmentTool, runCommandTool } from "./commands/command-tools.js";
+import { checkEnvironmentTool, runCommandTool, type CommandContext } from "./commands/command-tools.js";
 import { hostAllowed } from "./commands/net-gate.js";
 import { Sandbox } from "./commands/sandbox.js";
 import { CONFIG, type ServerConfig } from "./config.js";
@@ -53,6 +53,8 @@ export type Runtime = {
   workspace: Workspace;
   guard: PathGuard;
   tools: AgentTool[];
+  /** When commands are on here: what a task needs for its own programs (start_process...). */
+  commands: CommandContext | null;
   /** MCP server processes to stop when the workspace goes idle. */
   bridges: { close(): Promise<void> }[];
   users: number;
@@ -351,14 +353,15 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     tools ??= outpostTools(guard);
     if (workspace.mode === "read") tools = tools.filter((t) => !t.writes);
     tools = [...tools, ...(await this.extraTools(workspace, guard, bridges, tools))];
+    let commands: CommandContext | null = null;
     if (workspace.commands && workspace.mode === "write" && this.sandbox?.available) {
       // Checked again here: the agent's own list may have shrunk since the admin saved it.
       const hosts = workspace.commandHosts.filter((h) => this.cfg.commandHosts.includes(h) || (!h.startsWith(".") && hostAllowed(h, this.cfg.commandHosts)));
-      const ctx = { sandbox: this.sandbox, guard, hosts, maxSeconds: this.cfg.commandMaxSeconds };
-      tools = [...tools, checkEnvironmentTool(ctx), runCommandTool(ctx)];
+      commands = { sandbox: this.sandbox, guard, hosts, maxSeconds: this.cfg.commandMaxSeconds };
+      tools = [...tools, checkEnvironmentTool(commands), runCommandTool(commands)];
     }
     this.logger.log(`Workspace "${workspace.name}" (${workspace.mode}): ${tools.map((t) => t.name).join(", ")}`);
-    return { workspace, guard, tools, bridges, users: 0, lastUsed: Date.now(), stale: false };
+    return { workspace, guard, tools, commands, bridges, users: 0, lastUsed: Date.now(), stale: false };
   }
 
   /** Read tools of the extra MCP servers turned on for this workspace. One that fails to start is left out. */

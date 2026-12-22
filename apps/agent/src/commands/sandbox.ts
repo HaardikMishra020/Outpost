@@ -17,27 +17,55 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { isProtectedName } from "@outpost/agent";
 import { openGate, type GateReport } from "./net-gate.js";
 
 /**
- * The sandbox's first process when the workspace allows some sites: it offers the
- * agent's gate (a Unix socket bound in) as an HTTP proxy on the sandbox's own
- * 127.0.0.1, then runs the command and passes on its exit code. Node built-ins
- * only. Written next to the gate's socket for each run.
- *   node init.mjs <gate socket> <port> <program> [args...]
+ * The sandbox's first process when it needs one: it offers the agent's gate
+ * (a Unix socket bound in) as an HTTP proxy on the sandbox's own 127.0.0.1,
+ * and, for programs that keep running, a check socket through which the
+ * agent reaches ports inside the sandbox (http_check): each connection
+ * starts with "<port>\n" and is then relayed to 127.0.0.1:<port>. Then it
+ * runs the command and passes on its exit code. Node built-ins only.
+ *   node init.mjs <gate socket|-> <proxy port> <check socket|-> <program> [args...]
  */
 const SANDBOX_INIT = `import { spawn } from "node:child_process";
 import net from "node:net";
-const [gate, port, program, ...args] = process.argv.slice(2);
-const server = net.createServer((client) => {
-  const up = net.connect(gate);
-  client.on("error", () => up.destroy());
-  up.on("error", () => client.destroy());
-  client.pipe(up).pipe(client);
-});
-server.listen(Number(port), "127.0.0.1", () => {
+const [gate, port, check, program, ...args] = process.argv.slice(2);
+const listening = [];
+if (gate !== "-") {
+  const proxy = net.createServer((client) => {
+    const up = net.connect(gate);
+    client.on("error", () => up.destroy());
+    up.on("error", () => client.destroy());
+    client.pipe(up).pipe(client);
+  });
+  listening.push(new Promise((r) => proxy.listen(Number(port), "127.0.0.1", r)));
+}
+if (check !== "-") {
+  const relay = net.createServer((client) => {
+    let head = Buffer.alloc(0);
+    client.on("error", () => client.destroy());
+    const onData = (d) => {
+      head = Buffer.concat([head, d]);
+      const nl = head.indexOf(10);
+      if (nl < 0) return head.length > 16 ? client.destroy() : undefined;
+      client.off("data", onData);
+      const to = Number(head.subarray(0, nl).toString());
+      if (!Number.isInteger(to) || to < 1 || to > 65535) return client.destroy();
+      const up = net.connect(to, "127.0.0.1");
+      up.on("error", () => client.destroy());
+      up.write(head.subarray(nl + 1));
+      client.pipe(up).pipe(client);
+    };
+    client.on("data", onData);
+  });
+  listening.push(new Promise((r) => relay.listen(check, r)));
+}
+Promise.all(listening).then(() => {
   const child = spawn(program, args, { stdio: "inherit" });
   for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => child.kill(sig));
   child.on("error", (err) => {
@@ -147,14 +175,45 @@ export class Sandbox {
     const started = Date.now();
     const gate = spec.hosts.length && this.kind === "bwrap" ? await openGate(spec.hosts) : null;
     try {
-      const child = this.kind === "bwrap" ? await this.spawnBwrap(spec, gate ? { socket: gate.socket, dir: gate.dir } : null) : this.spawnDirect(spec);
+      const child = this.kind === "bwrap" ? await this.spawnBwrap(spec, gate ? { socket: gate.socket, dir: gate.dir } : null, null) : this.spawnDirect(spec);
       return await collect(child, spec, started, gate?.report ?? null, this.kind);
     } finally {
       gate?.close();
     }
   }
 
-  private async spawnBwrap(spec: RunSpec, gate: { socket: string; dir: string } | null): Promise<ChildProcess> {
+  /**
+   * Start a program that keeps running (a web app): same sandbox as run(), no
+   * time limit of its own; whoever starts it stops it. With bubblewrap it has
+   * its own network, reached for checks through a socket (see SANDBOX_INIT).
+   */
+  async start(spec: Omit<RunSpec, "timeoutMs" | "signal" | "onOutput">): Promise<ProcessHandle> {
+    if (this.kind === "off") throw new Error(this.reason ?? "commands are off");
+    const gate = spec.hosts.length && this.kind === "bwrap" ? await openGate(spec.hosts) : null;
+    let checkDir: string | null = null;
+    try {
+      let child: ChildProcess;
+      if (this.kind === "bwrap") {
+        checkDir = await fs.mkdtemp(path.join(os.tmpdir(), "outpost-proc-"));
+        await fs.chmod(checkDir, 0o700);
+        child = await this.spawnBwrap(spec, gate ? { socket: gate.socket, dir: gate.dir } : null, checkDir);
+      } else {
+        child = this.spawnDirect(spec);
+      }
+      const dir = checkDir;
+      const handle = new ProcessHandle(child, this.kind, dir ? path.join(dir, "check.sock") : null, () => {
+        gate?.close();
+        if (dir) void fs.rm(dir, { recursive: true, force: true });
+      });
+      return handle;
+    } catch (err) {
+      gate?.close();
+      if (checkDir) await fs.rm(checkDir, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  private async spawnBwrap(spec: Pick<RunSpec, "root" | "cwd" | "program" | "args">, gate: { socket: string; dir: string } | null, checkDir: string | null): Promise<ChildProcess> {
     const ws = spec.root;
     const cwd = path.join(ws, spec.cwd);
     const a: string[] = [
@@ -193,15 +252,28 @@ export class Sandbox {
 
     const run: string[] = [];
     if (this.prlimit) run.push(this.prlimit, `--nproc=${LIMITS.processes}`, `--fsize=${LIMITS.fileBytes}`, "--");
-    if (gate) {
+    if (gate || checkDir) {
       const node = process.execPath;
-      const init = path.join(gate.dir, "init.mjs");
+      const init = path.join((gate?.dir ?? checkDir)!, "init.mjs");
       await fs.writeFile(init, SANDBOX_INIT, { mode: 0o600 });
-      a.push("--ro-bind", gate.socket, "/run/outpost/gate.sock", "--ro-bind", init, "/run/outpost/init.mjs");
+      a.push("--ro-bind", init, "/run/outpost/init.mjs");
       if (!node.startsWith("/usr/")) a.push("--ro-bind", node, "/run/outpost/node");
-      const proxy = "http://127.0.0.1:3128";
-      a.push("--setenv", "HTTPS_PROXY", proxy, "--setenv", "https_proxy", proxy, "--setenv", "HTTP_PROXY", proxy, "--setenv", "http_proxy", proxy, "--setenv", "NO_PROXY", "");
-      run.push(node.startsWith("/usr/") ? node : "/run/outpost/node", "/run/outpost/init.mjs", "/run/outpost/gate.sock", "3128");
+      if (gate) {
+        a.push("--ro-bind", gate.socket, "/run/outpost/gate.sock");
+        const proxy = "http://127.0.0.1:3128";
+        a.push("--setenv", "HTTPS_PROXY", proxy, "--setenv", "https_proxy", proxy, "--setenv", "HTTP_PROXY", proxy, "--setenv", "http_proxy", proxy);
+        // The app's own address is not sent through the proxy.
+        a.push("--setenv", "NO_PROXY", "127.0.0.1,localhost", "--setenv", "no_proxy", "127.0.0.1,localhost");
+      }
+      // The check socket is made inside the sandbox, in a folder of the agent's that is bound in.
+      if (checkDir) a.push("--bind", checkDir, "/run/outpost/proc");
+      run.push(
+        node.startsWith("/usr/") ? node : "/run/outpost/node",
+        "/run/outpost/init.mjs",
+        gate ? "/run/outpost/gate.sock" : "-",
+        "3128",
+        checkDir ? "/run/outpost/proc/check.sock" : "-",
+      );
     }
     run.push(spec.program, ...spec.args);
     // Last: everything not bound read-write (the workspace, /tmp) is read-only, the sandbox's own root included.
@@ -210,7 +282,7 @@ export class Sandbox {
   }
 
   /** No sandbox (development only): the workspace folder, and a short, clean environment. */
-  private spawnDirect(spec: RunSpec): ChildProcess {
+  private spawnDirect(spec: Pick<RunSpec, "root" | "cwd" | "program" | "args">): ChildProcess {
     const keep = ["PATH", "PATHEXT", "SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA", "LANG", "HOME", "USERPROFILE"];
     const env: NodeJS.ProcessEnv = { PYTHONUNBUFFERED: "1", PIP_DISABLE_PIP_VERSION_CHECK: "1", PIP_NO_INPUT: "1" };
     for (const k of keep) if (process.env[k]) env[k] = process.env[k];
@@ -313,4 +385,99 @@ function collect(child: ChildProcess, spec: RunSpec, started: number, network: G
       resolve({ code: spawnError ? 127 : code, ended, head, tail, bytes, chars, ms: Date.now() - started, network });
     });
   });
+}
+
+/** Output kept for a program that keeps running: the newest this many characters. */
+export const PROCESS_BUFFER = 64 * 1024;
+
+/** A program that keeps running: its output in a capped buffer, read piece by piece. */
+export class ProcessHandle {
+  private buf = "";
+  /** Characters written in all, and how many of them were read already. */
+  private written = 0;
+  private read = 0;
+  private waiters: (() => void)[] = [];
+  readonly started = Date.now();
+  code: number | null = null;
+  ended: "exited" | "stopped" | null = null;
+  readonly closed: Promise<void>;
+
+  constructor(
+    private readonly child: ChildProcess,
+    private readonly kind: SandboxKind,
+    /** With bubblewrap: the socket that reaches the sandbox's own 127.0.0.1. */
+    readonly checkSocket: string | null,
+    cleanup: () => void,
+  ) {
+    const take = (d: Buffer) => {
+      const text = d.toString("utf8");
+      this.written += text.length;
+      this.buf = (this.buf + text).slice(-PROCESS_BUFFER);
+      this.wake();
+    };
+    child.stdout!.on("data", take);
+    child.stderr!.on("data", take);
+    this.closed = new Promise((resolve) => {
+      let spawnError = "";
+      child.on("error", (err) => {
+        spawnError = (err as NodeJS.ErrnoException).code === "ENOENT" ? "command not found\n" : `${err.message}\n`;
+      });
+      child.on("close", (code) => {
+        if (spawnError) take(Buffer.from(spawnError));
+        this.code = spawnError ? 127 : code;
+        this.ended ??= "exited";
+        cleanup();
+        this.wake();
+        resolve();
+      });
+    });
+  }
+
+  get running() {
+    return this.ended === null;
+  }
+
+  private wake() {
+    for (const w of this.waiters.splice(0)) w();
+  }
+
+  /** Wait up to ms for new output or the end, whichever comes first. */
+  async waitForOutput(ms: number) {
+    if (this.written > this.read || !this.running || ms <= 0) return;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, ms);
+      this.waiters.push(() => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+  }
+
+  /** Output since the last read; says how much was dropped when the buffer overflowed. */
+  takeNew(): { text: string; dropped: number } {
+    const fresh = this.written - this.read;
+    const have = Math.min(fresh, this.buf.length);
+    this.read = this.written;
+    return { text: have ? this.buf.slice(-have) : "", dropped: fresh - have };
+  }
+
+  /** The newest output, read or not. */
+  tail(chars: number) {
+    return this.buf.slice(-chars);
+  }
+
+  async stop() {
+    if (!this.running) return;
+    this.ended = "stopped";
+    kill(this.child, this.kind);
+    await Promise.race([this.closed, new Promise((r) => setTimeout(r, 5_000))]);
+  }
+
+  /** A connection to 127.0.0.1:port as the program sees it. */
+  connect(port: number): net.Socket {
+    if (!this.checkSocket) return net.connect(port, "127.0.0.1");
+    const s = net.connect(this.checkSocket);
+    s.write(`${port}\n`);
+    return s;
+  }
 }

@@ -514,8 +514,8 @@ function ProofBox({ proof }: { proof: ReplyProof }) {
     <div className={`proof ${proof.verified ? "ok" : "warn"}`}>
       <div className="proof-head">
         <span className={`badge ${proof.verified ? "ok" : "warn"}`}>{proof.verified ? "Checked by Outpost" : "Not verified"}</span>
-        <code>$ {proof.command}</code>
-        <span className="muted">exit code {proof.exitCode ?? "none"}</span>
+        <code>{proof.http !== undefined ? proof.command : `$ ${proof.command}`}</code>
+        <span className="muted">{proof.http !== undefined ? (proof.http ? `HTTP ${proof.http}` : "no answer") : `exit code ${proof.exitCode ?? "none"}`}</span>
       </div>
       {!proof.verified && proof.note && <div className="proof-note">{proof.note[0]!.toUpperCase() + proof.note.slice(1)}.</div>}
       {proof.tail.trim() && <pre>{proof.tail.trimEnd().split("\n").slice(-12).join("\n")}</pre>}
@@ -568,8 +568,35 @@ function commandText(json: string): string | null {
   }
 }
 
+/** One line for a call to a program tool: what it does, from its arguments. */
+function processCallText(tool: string, json: string): string | null {
+  if (tool === "start_process") {
+    const c = commandText(json);
+    return c && `Start and keep running: ${c}`;
+  }
+  try {
+    const a = JSON.parse(json) as { process?: unknown; port?: unknown; path?: unknown; expect?: unknown };
+    const which = typeof a.process === "number" ? `process ${a.process}` : "the program";
+    if (tool === "read_process_output") return `Read the output of ${which}`;
+    if (tool === "stop_process") return `Stop ${which}`;
+    if (tool === "http_check" && typeof a.port === "number") {
+      return `GET http://127.0.0.1:${a.port}${typeof a.path === "string" ? a.path : "/"}${typeof a.expect === "string" ? `   (expects "${a.expect}")` : ""}`;
+    }
+  } catch {
+    // shown as plain arguments
+  }
+  return null;
+}
+
+const PROCESS_TOOLS = new Set(["start_process", "read_process_output", "stop_process", "http_check"]);
+
 function StepLine({ step }: { step: Step }) {
-  const command = step.kind === "tool_call" && step.tool === "run_command" ? commandText(step.text) : null;
+  const command =
+    step.kind === "tool_call" && step.tool === "run_command"
+      ? commandText(step.text)
+      : step.kind === "tool_call" && step.tool && PROCESS_TOOLS.has(step.tool)
+        ? processCallText(step.tool, step.text)
+        : null;
   if (command) {
     return (
       <div className="step tool_call command">
@@ -592,6 +619,21 @@ function StepLine({ step }: { step: Step }) {
         <span>
           {rest.slice(0, head + 1).join(" · ") || step.text.split("\n")[0]}
           {rest.length > head + 1 && <pre>{rest.slice(head + 1).join("\n")}</pre>}
+        </span>
+      </div>
+    );
+  }
+  // A program tool's result: its first line, then the output.
+  if ((step.kind === "tool_ok" || step.kind === "tool_error") && step.tool && PROCESS_TOOLS.has(step.tool)) {
+    const [first, ...rest] = step.text.split("\n");
+    return (
+      <div className={`step ${step.kind}`}>
+        <span className="icon" aria-hidden>
+          {STEP_ICON[step.kind]}
+        </span>
+        <span>
+          {first}
+          {rest.length > 0 && <pre>{rest.join("\n")}</pre>}
         </span>
       </div>
     );

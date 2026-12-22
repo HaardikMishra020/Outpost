@@ -71,6 +71,8 @@ export type StepKind =
 export type ReplyProof = {
   command: string;
   exitCode: number | null;
+  /** When the proof is an http_check: the status it got (0: no answer). */
+  http?: number;
   tail: string;
   /** The last run worked and nothing changed after it. */
   verified: boolean;

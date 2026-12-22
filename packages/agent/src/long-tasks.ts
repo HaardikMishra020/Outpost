@@ -89,13 +89,22 @@ function stable(v: unknown): string {
 // ---------- proof ----------
 
 /** What a command tool reports about a run, from the agent's own records. */
-export type CommandRecord = { command: string; exitCode: number | null; ended?: string; tail: string };
+export type CommandRecord = {
+  command: string;
+  exitCode: number | null;
+  ended?: string;
+  tail: string;
+  /** For http_check: the answer's status (0: no answer). exitCode is then 0 for a good answer, 1 otherwise. */
+  http?: number;
+};
 
 export type Proof = {
   command: string;
   exitCode: number | null;
   /** The end of its output. */
   tail: string;
+  /** For an http_check: the status it got (0: no answer). */
+  http?: number;
   step: number;
   /** True when the last run succeeded and nothing changed after it. */
   verified: boolean;
@@ -124,6 +133,9 @@ export class ProofTracker {
     if (!this.last) return null;
     if (this.last.ended === "stopped") return null; // the person stopped it: nothing to prove
     if (this.last.ended === "timeout") return `the last command (${this.last.command}) ran past its time limit`;
+    if (this.last.http !== undefined && this.last.exitCode !== 0) {
+      return `the last check (${this.last.command}) got ${this.last.http ? `HTTP ${this.last.http}` : "no answer"}${this.last.http >= 200 && this.last.http < 400 ? " without the expected text" : ""}`;
+    }
     if (this.last.exitCode !== 0) return `the last command (${this.last.command}) failed with exit code ${this.last.exitCode ?? "none"}`;
     if (this.changedAfter) return `files changed (${this.changedAfter}) after the last command run (${this.last.command}), so it was not run again`;
     return null;
@@ -147,6 +159,7 @@ export class ProofTracker {
     return {
       command: this.last.command,
       exitCode: this.last.exitCode,
+      http: this.last.http,
       tail: this.last.tail.slice(-1_500),
       step: this.last.step,
       verified: !p,

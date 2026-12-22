@@ -120,6 +120,28 @@ export class SnapshotsService implements OnModuleInit {
     });
   }
 
+  /**
+   * What changed since the last snapshot, recorded as one change: for programs
+   * that keep running and change files between steps (start_process).
+   */
+  async catchUp(workspace: Workspace): Promise<Recorded | null> {
+    const repo = this.repo(workspace);
+    if (!(await repo.status).available) return null;
+    return this.locked(workspace.id, async () => {
+      try {
+        const before = (await this.git(repo, ["rev-parse", "-q", "--verify", "HEAD"]).catch(() => "")).trim();
+        if (!before) return null;
+        const after = await this.snapshot(repo, "while a program ran");
+        if (after === before) return null;
+        const files = await this.diff(repo, before, after);
+        return files.length ? { before, after, files, createdDirs: [], deletedDirs: [] } : null;
+      } catch (err) {
+        this.logger.warn(`snapshot of a running program's changes in "${workspace.name}" failed: ${String(err)}`);
+        return null;
+      }
+    });
+  }
+
   /** Put back what a change did. Refuses if any of its files changed since. */
   async undo(change: Change, workspace: Workspace, guard: PathGuard): Promise<void> {
     const repo = this.repo(workspace);

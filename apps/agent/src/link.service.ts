@@ -35,6 +35,7 @@ import { SnapshotsService, UndoError } from "./snapshots.service.js";
 import { PasskeysService } from "./passkeys.service.js";
 import { ApproveError, TasksService } from "./tasks.service.js";
 import { WebAuthnError } from "./webauthn.js";
+import { ProcessSet, processTools } from "./commands/process-tools.js";
 import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WorkspaceError, WorkspacesService } from "./workspaces.service.js";
 
@@ -487,7 +488,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         label: "Commands",
         description:
           this.workspaces.commands.sandbox === "bwrap"
-            ? "Programs run one at a time in a sandbox: only the workspace can be changed, no network except the sites a workspace allows. Turned on per workspace."
+            ? "Programs run in a sandbox, one command at a time or kept running for a task (a web app): only the workspace can be changed, no network except the sites a workspace allows. Turned on per workspace."
             : this.workspaces.commands.sandbox === "none"
               ? "Programs run WITHOUT a sandbox on this server (development setting). Turned on per workspace."
               : `Off on this server: ${this.workspaces.commands.reason}.`,
@@ -507,6 +508,8 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
           const rt = await this.workspaces.acquire(w.id);
           try {
             tools.push(...rt.tools);
+            // Each task gets its own programs' tools: the same ones, wherever commands are on.
+            if (rt.commands) tools.push(...processTools(rt.commands, new ProcessSet()));
             undo = (await this.snapshots.status(w)).available;
             // Same rule as when running an instruction: delete only where it can be undone.
             if (w.mode === "write" && undo) {

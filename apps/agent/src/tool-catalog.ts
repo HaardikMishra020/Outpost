@@ -39,6 +39,16 @@ const INFO: Record<string, Info> = {
     title: "Run a command",
     summary: "Runs one program with its arguments in the server's sandbox, without a shell. Fixed rules judge each command safe, normal or risky; some never run.",
   },
+  start_process: {
+    title: "Start a program",
+    summary: "Starts a program that keeps running, such as a web app, in the same sandbox. Always risky. At most 3 per task; all stop when the task ends.",
+  },
+  read_process_output: { title: "Read a program's output", summary: "The new output of a program started in this task, and whether it still runs." },
+  stop_process: { title: "Stop a program", summary: "Stops a program started in this task." },
+  http_check: {
+    title: "Check a web app",
+    summary: "Asks a program started in this task for a page on its own 127.0.0.1, to see that it answers. Never another address.",
+  },
   // Git (read only)
   git_status: { title: "Status", summary: "Which files in a repository are changed, staged or new." },
   git_diff_unstaged: { title: "Unstaged changes", summary: "The changes not yet staged for a commit." },
@@ -123,11 +133,12 @@ export function buildCatalog(input: {
 }
 
 /** Tools that change files, for when no workspace offers one and so it can't tell us itself. */
-const WRITES = new Set(["create_directory", "create_folder", "write_file", "append_file", "edit_file", "move_file", "copy_file", "run_command"]);
-const COMMAND_TOOLS = new Set(["check_environment", "run_command"]);
+const WRITES = new Set(["create_directory", "create_folder", "write_file", "append_file", "edit_file", "move_file", "copy_file", "run_command", "start_process"]);
+const COMMAND_TOOLS = new Set(["check_environment", "run_command", "start_process", "read_process_output", "stop_process", "http_check"]);
 
 /** A command's risk depends on the command: shown as normal, the level of ordinary work such as running a script. */
 function riskFor(name: string, kind: ToolKind): Risk {
+  if (name === "start_process") return "risky";
   return name === "run_command" ? "normal" : riskOf({ name, writes: kind !== "read" }, { undo: true });
 }
 

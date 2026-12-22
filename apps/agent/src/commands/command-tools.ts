@@ -33,8 +33,27 @@ const RunInput = z.object({
 });
 type RunArgs = z.infer<typeof RunInput>;
 
+/** The folder to run in, and the program when it is a path: both inside the workspace, nothing protected. */
+export async function locate(
+  ctx: CommandContext,
+  a: { program: string; args: string[]; cwd: string },
+): Promise<{ ok: true; cwd: string } | { ok: false; reason: string }> {
+  const verdict = classifyCommand(a);
+  if ("blocked" in verdict) return { ok: false, reason: verdict.blocked };
+  const dir = a.cwd === "." || a.cwd === "" ? { ok: true as const, resolved: ctx.guard.root } : await ctx.guard.check(a.cwd);
+  if (!dir.ok) return { ok: false, reason: `the folder to run in is not allowed: ${dir.reason}` };
+  try {
+    if (!(await fs.stat(dir.resolved)).isDirectory()) return { ok: false, reason: `${a.cwd} is not a folder` };
+  } catch {
+    return { ok: false, reason: `the folder ${a.cwd} does not exist` };
+  }
+  // A program path is checked by the rules above (inside the workspace, nothing protected). It may be a
+  // link out of it, as .venv/bin/python is: running it is fine, the sandbox still applies.
+  return { ok: true, cwd: path.relative(ctx.guard.root, dir.resolved) || "." };
+}
+
 /** What commands may reach. Without a sandbox nothing can be limited, so say so. */
-function networkText(ctx: CommandContext): string {
+export function networkText(ctx: CommandContext): string {
   if (ctx.sandbox.kind === "none") return "not limited (no sandbox on this server)";
   return ctx.hosts.length ? `HTTPS to ${ctx.hosts.join(", ")} only` : "none";
 }
@@ -42,21 +61,7 @@ function networkText(ctx: CommandContext): string {
 export function runCommandTool(ctx: CommandContext) {
   const seconds = (a: RunArgs) => Math.min(a.timeout_seconds ?? DEFAULT_SECONDS, ctx.maxSeconds);
 
-  /** The folder to run in, and the program when it is a path: both inside the workspace, nothing protected. */
-  const where = async (a: RunArgs): Promise<{ ok: true; cwd: string } | { ok: false; reason: string }> => {
-    const verdict = classifyCommand(a);
-    if ("blocked" in verdict) return { ok: false, reason: verdict.blocked };
-    const dir = a.cwd === "." || a.cwd === "" ? { ok: true as const, resolved: ctx.guard.root } : await ctx.guard.check(a.cwd);
-    if (!dir.ok) return { ok: false, reason: `the folder to run in is not allowed: ${dir.reason}` };
-    try {
-      if (!(await fs.stat(dir.resolved)).isDirectory()) return { ok: false, reason: `${a.cwd} is not a folder` };
-    } catch {
-      return { ok: false, reason: `the folder ${a.cwd} does not exist` };
-    }
-    // A program path is checked by the rules above (inside the workspace, nothing protected). It may be a
-    // link out of it, as .venv/bin/python is: running it is fine, the sandbox still applies.
-    return { ok: true, cwd: path.relative(ctx.guard.root, dir.resolved) || "." };
-  };
+  const where = (a: RunArgs) => locate(ctx, a);
 
   return defineTool({
     name: "run_command",

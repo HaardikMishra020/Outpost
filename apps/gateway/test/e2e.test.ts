@@ -148,8 +148,16 @@ function startFakeGateway(port: number) {
         const command = /^Run (.+)$/.exec(instruction)?.[1]?.split(" ");
         // "Keep listing": never finishes, each step a little different (so it is not a repeat).
         const looping = instruction === "Keep listing";
+        // "Serve <script> on <port> with <python>": start it, check it answers, then finish.
+        const serve = /^Serve (\S+) on (\d+) with (\S+)$/.exec(instruction);
         const listed = parsed.input.filter((m: any) => m.content.startsWith("TOOL RESULT")).length;
-        const reply = looping
+        const reply = serve
+          ? listed === 0
+            ? { action: "call_tool", tool: "start_process", arguments: JSON.stringify({ program: serve[3], args: [serve[1], serve[2]] }), message: "Starting it." }
+            : listed === 1
+              ? { action: "call_tool", tool: "http_check", arguments: JSON.stringify({ port: Number(serve[2]), path: "/", expect: "hello", wait_seconds: 10 }), message: "Checking." }
+              : { action: "finish", tool: "", arguments: "{}", message: "It answers." }
+          : looping
           ? { action: "call_tool", tool: "list_directory", arguments: JSON.stringify({ path: listed % 2 ? "." : "./" }), message: `Listing ${listed}.` }
           : last.startsWith("TOOL RESULT")
           ? { action: "finish", tool: "", arguments: "{}", message: "Done." }
@@ -1200,6 +1208,64 @@ describe("Outpost server end to end", () => {
       await s3.next((m) => m.type === "reply", 0);
       expect(gatewayCalls[before3].instructions).not.toMatch(/- run_command\{/);
       s3.ws.close();
+    });
+
+    it("a task starts a web app, checks it over its own 127.0.0.1, keeps its changes undoable, and stops it at the end", async () => {
+      const py = process.platform === "win32" ? "python" : "python3";
+      const patch = (body: object) => api("PATCH", "/api/admin/workspaces/1", cookie, { confirmPassword: PASSWORD, ...body });
+      expect((await patch({ commands: true })).status).toBe(200);
+      fs.writeFileSync(
+        path.join(root, "web.py"),
+        [
+          "import http.server, sys",
+          "class H(http.server.BaseHTTPRequestHandler):",
+          "    def do_GET(self):",
+          "        open('served.txt', 'a').write('served\\n')",
+          "        self.send_response(200); self.end_headers(); self.wfile.write(b'hello from web.py')",
+          "port = int(sys.argv[1])",
+          "print('listening', flush=True)",
+          "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()",
+          "",
+        ].join("\n"),
+      );
+      const port = await freePort();
+      const s = openSocket(cookie); // the admin, whose passkey signs the approval
+      await s.next((m) => m.type === "hello", 0);
+      const callsBefore = gatewayCalls.length;
+      await s.send({ type: "instruction", text: `Serve web.py on ${port} with ${py}`, workspace: 1, mode: "risky" });
+      // Starting a program that keeps running is risky: it asks, even in "Ask for risky only".
+      const ask = await s.next((m) => m.type === "approval_request", 0);
+      expect(ask.preview).toMatchObject({ action: "Start program", target: `${py} web.py ${port}` });
+      expect(gatewayCalls[callsBefore].instructions).toMatch(/- start_process\{/);
+      expect(gatewayCalls[callsBefore].instructions).toMatch(/- http_check\{port: int/);
+      await approve(s, ask);
+
+      const reply = await s.next((m) => m.type === "reply", 0);
+      expect(reply.status).toBe("finished");
+      expect(reply.proof).toMatchObject({ command: `GET http://127.0.0.1:${port}/`, http: 200, exitCode: 0, verified: true });
+      expect(reply.text).toMatch(/\(Outpost stopped process 1, .*web\.py.*: programs started by a task stop when it ends\.\)$/);
+      const steps = s.inbox.filter((m) => m.type === "step").map((m) => m.step);
+      expect(steps.find((st) => st.tool === "http_check" && st.kind === "tool_ok").text).toContain("hello from web.py");
+      expect(steps.some((st) => st.kind === "note" && /Stopped process 1 \(.*web\.py.*\): the task ended/.test(st.text))).toBe(true);
+      // What the program wrote while it ran is recorded as a change of its own, before the reply.
+      const replyAt = s.inbox.indexOf(reply);
+      const change = s.inbox.slice(0, replyAt).find((m) => m.type === "change" && m.change.files.some((f: any) => f.path === "served.txt"));
+      expect(change.change.tool).toBe("start_process");
+      // Stopped: nothing answers on the port any more.
+      const stillUp = await new Promise<boolean>((resolve) => {
+        const c = net.connect(port, "127.0.0.1");
+        c.on("connect", () => (c.destroy(), resolve(true)));
+        c.on("error", () => resolve(false));
+      });
+      expect(stillUp).toBe(false);
+
+      // And it can be undone like any change.
+      await s.send({ type: "undo", id: change.change.id });
+      expect((await s.next((m) => m.type === "change_undone", replyAt)).id).toBe(change.change.id);
+      expect(fs.existsSync(path.join(root, "served.txt"))).toBe(false);
+      s.ws.close();
+      fs.rmSync(path.join(root, "web.py"));
+      expect((await patch({ commands: false })).status).toBe(200);
     });
 
     it("admins set task limits per workspace, within the agent's caps; a task stops at them", async () => {

@@ -33,6 +33,7 @@ import {
 import type { ApprovalOutcome, GatewayToAgent, ModeState, PasskeyAssertion, Step, TaskEvent } from "@outpost/shared";
 import { AuditService } from "./audit.service.js";
 import { CONFIG, type AgentConfig } from "./config.js";
+import { ProcessSet, processTools } from "./commands/process-tools.js";
 import { changeInfo } from "./db/changes.js";
 import { AgentStore } from "./db/store.js";
 import { PasskeysService } from "./passkeys.service.js";
@@ -149,6 +150,8 @@ export class TasksService {
     const audited = { ...base, workspace };
     this.audit.record("instruction", { ...audited, instruction: task.instruction, model: task.model });
     const step = (s: Omit<Step, "at">) => send({ kind: "message", message: { type: "step", step: { ...s, at: now() } } });
+    /** Stops this task's programs; returns a line for the reply when it stopped any. */
+    let endProcesses = async (): Promise<string> => "";
 
     try {
       const undo = await this.snapshots.status(rt.workspace);
@@ -182,14 +185,50 @@ export class TasksService {
               }) as AgentTool,
             ]
           : rt.tools;
-      const tools: AgentTool[] = offered.map((t) =>
+      // Programs that keep running belong to this task, and stop when it ends. What they change
+      // between steps is recorded before each step, and when they stop, so it can be undone too.
+      const procs = rt.commands && !planOnly
+        ? new ProcessSet((p) => step({ kind: "note", step: 0, text: `Process ${p.id} (${p.line}) ended with exit code ${p.code ?? "none"}.` }))
+        : null;
+      const catchUp = async () => {
+        if (!procs?.used) return;
+        const r = await this.snapshots.catchUp(rt.workspace);
+        if (!r) return;
+        const change = this.store.changes.create({ id: randomUUID(), conversationId: task.conversationId, workspaceId: rt.workspace.id, tool: "start_process", ...r });
+        this.audit.record("change_recorded", { ...audited, change: change.id, tool: "start_process", files: r.files, createdDirs: r.createdDirs });
+        send({ kind: "message", message: { type: "change", change: changeInfo(change) } });
+      };
+      endProcesses = async () => {
+        if (!procs) return "";
+        const stopped = await procs.stopAll();
+        for (const p of stopped) step({ kind: "note", step: 0, text: `Stopped process ${p.id} (${p.line}): the task ended.` });
+        await catchUp();
+        // Said by Outpost, not the AI, which may believe they still run.
+        return stopped.length
+          ? `\n\n(Outpost stopped ${stopped.map((p) => `process ${p.id}, ${p.line}`).join("; ")}: programs started by a task stop when it ends.)`
+          : "";
+      };
+      const withProcs = procs ? [...offered, ...processTools(rt.commands!, procs)] : offered;
+
+      const tools: AgentTool[] = withProcs.map((t) =>
         !t.writes
-          ? t
+          ? !procs
+            ? t
+            : {
+                ...t,
+                run: async (args, ctx) => {
+                  await catchUp();
+                  const result = await t.run(args, ctx);
+                  if (t.name === "stop_process") await catchUp();
+                  return result;
+                },
+              }
           : {
               ...t,
               preview: t.preview?.bind(t),
               risk: t.risk?.bind(t),
               run: async (args, ctx) => {
+                await catchUp();
                 const { result, recorded: r } = await this.snapshots.around(rt.workspace, rt.guard, t.name, args as Record<string, unknown>, () =>
                   t.run(args, ctx),
                 );
@@ -285,14 +324,15 @@ export class TasksService {
           }
         },
       });
-      this.audit.record("reply", { ...audited, status: result.status, text: result.message, steps: result.steps });
+      const stoppedNote = await endProcesses();
+      this.audit.record("reply", { ...audited, status: result.status, text: result.message + stoppedNote, steps: result.steps });
       done({
         status: result.status,
-        text: result.message,
+        text: result.message + stoppedNote,
         usage,
         history: result.history,
         proof: result.proof
-          ? { command: result.proof.command, exitCode: result.proof.exitCode, tail: result.proof.tail, verified: result.proof.verified, note: result.proof.note }
+          ? { command: result.proof.command, exitCode: result.proof.exitCode, http: result.proof.http, tail: result.proof.tail, verified: result.proof.verified, note: result.proof.note }
           : undefined,
       });
     } catch (err) {
@@ -304,7 +344,11 @@ export class TasksService {
           : "Something went wrong while talking to the AI. Nothing more was done.";
       if (!stopped) this.logger.warn(`instruction failed: ${String(err)}`);
       this.audit.record("instruction_failed", { ...audited, stopped, error: String(err) });
-      done({ status: "stopped", text, usage });
+      const stoppedNote = await endProcesses().catch((e) => {
+        this.logger.warn(`stopping a task's programs failed: ${String(e)}`);
+        return "";
+      });
+      done({ status: "stopped", text: text + stoppedNote, usage });
     } finally {
       this.running.delete(task.taskId);
       this.workspaces.release(rt);
@@ -316,6 +360,9 @@ function now() {
   return new Date().toISOString();
 }
 
+/** Results shown longer in the chat: program output. */
+const LONG_RESULTS = new Set(["run_command", "start_process", "read_process_output", "stop_process", "http_check"]);
+
 function toStep(e: AgentEvent): Omit<Step, "at"> | null {
   switch (e.type) {
     case "model_reply":
@@ -325,7 +372,7 @@ function toStep(e: AgentEvent): Omit<Step, "at"> | null {
     case "tool_call":
       return { kind: "tool_call", step: e.step, tool: e.tool, text: JSON.stringify(e.args) };
     case "tool_result":
-      return { kind: e.ok ? "tool_ok" : "tool_error", step: e.step, tool: e.tool, text: e.text.slice(0, e.tool === "run_command" ? 6_000 : 2_000) };
+      return { kind: e.ok ? "tool_ok" : "tool_error", step: e.step, tool: e.tool, text: e.text.slice(0, LONG_RESULTS.has(e.tool) ? 6_000 : 2_000) };
     case "blocked":
       return { kind: "blocked", step: e.step, tool: e.tool, text: e.reason };
     case "invalid_reply":
