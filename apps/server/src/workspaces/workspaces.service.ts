@@ -24,7 +24,7 @@ import {
   PolicyBridge,
   type AgentTool,
 } from "@outpost/agent";
-import type { WorkspaceInfo } from "@outpost/shared";
+import type { MaxMode, WorkspaceInfo } from "@outpost/shared";
 import { CONFIG, type ServerConfig } from "../config.js";
 import { Store } from "../db/store.js";
 import { WORKSPACE_NAME_RE, type Workspace, type WorkspaceMode } from "../db/workspaces.js";
@@ -184,6 +184,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
         id: w.id,
         name: w.name,
         mode: w.mode,
+        maxMode: w.maxMode,
         archived: w.archived,
         available: (await this.problem(w)) === null,
       })),
@@ -209,7 +210,14 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
 
   // ---------- admin changes ----------
 
-  async create(input: { name: string; path: string; mode: WorkspaceMode; writeExtensions: string[] | null; mcpServers?: string[] }): Promise<Workspace> {
+  async create(input: {
+    name: string;
+    path: string;
+    mode: WorkspaceMode;
+    writeExtensions: string[] | null;
+    mcpServers?: string[];
+    maxMode?: MaxMode;
+  }): Promise<Workspace> {
     const name = this.checkName(input.name);
     const real = await this.checkPath(input.path);
     if (this.store.workspaces.byPath(real)) throw new WorkspaceError("That folder is already a workspace.", 409);
@@ -219,6 +227,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
       mode: input.mode,
       writeExtensions: this.checkExtensions(input.writeExtensions),
       mcpServers: this.checkMcpServers(input.mcpServers ?? []),
+      maxMode: input.maxMode,
     });
     this.changed();
     return w;
@@ -226,7 +235,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
 
   update(
     id: number,
-    changes: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; mcpServers?: string[]; archived?: boolean },
+    changes: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; mcpServers?: string[]; maxMode?: MaxMode; archived?: boolean },
   ): { before: Workspace; after: Workspace } {
     const before = this.store.workspaces.byId(id);
     if (!before) throw new WorkspaceError("No such workspace.", 404);

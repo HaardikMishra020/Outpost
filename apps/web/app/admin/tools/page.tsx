@@ -13,7 +13,7 @@ type Tool = {
   summary: string;
   source: string;
   kind: Kind;
-  approval: boolean;
+  risk: "safe" | "normal" | "risky";
   undo: boolean;
   told: string | null;
   size: number | null;
@@ -94,8 +94,9 @@ export default function ToolsPage() {
       <header className="page-head">
         <h1>Tools</h1>
         <p>
-          Everything the AI can be given. In a conversation it sees only the tools of that conversation&rsquo;s workspace, and a tool that changes
-          files always waits for your approval.
+          Everything the AI can be given. In a conversation it sees only the tools of that conversation&rsquo;s workspace. Whether a change waits
+          for approval depends on its risk and the conversation&rsquo;s mode: risky changes ask unless the conversation is in Auto, other changes
+          ask only in &ldquo;Ask every time&rdquo;, and anything that can&rsquo;t be undone counts as risky.
         </p>
       </header>
 
@@ -112,7 +113,7 @@ export default function ToolsPage() {
           <span className="stat-value">{live.filter((t) => t.kind === "read").length}</span>
         </div>
         <div className="stat">
-          <span className="stat-label">Change files, with approval</span>
+          <span className="stat-label">Change files</span>
           <span className="stat-value">{live.filter((t) => t.kind !== "read").length}</span>
         </div>
         <div className="stat" title="The tool list is sent with every call to the AI gateway, so each tool costs this on every step.">
@@ -196,7 +197,16 @@ export default function ToolsPage() {
                     <p className="tool-summary">{t.summary}</p>
                     <div className="tool-badges">
                       <span className={`badge ${t.kind === "read" ? "read" : t.kind === "delete" ? "bad" : "accent"}`}>{KIND[t.kind].label}</span>
-                      {t.approval && <span className="badge read">Asks first</span>}
+                      {t.risk === "risky" && (
+                        <span className="badge warn" title="Asks for approval unless the conversation is in Auto">
+                          Risky: asks unless Auto
+                        </span>
+                      )}
+                      {t.risk === "normal" && (
+                        <span className="badge read" title="Asks only in Ask every time; runs straight away in Ask for risky only and Auto">
+                          Asks in &ldquo;Ask every time&rdquo;
+                        </span>
+                      )}
                       {t.undo && <span className="badge ok">Can be undone</span>}
                       {t.size !== null && (
                         <span className="badge read" title={`${t.size} characters in the tool list sent with every call`}>

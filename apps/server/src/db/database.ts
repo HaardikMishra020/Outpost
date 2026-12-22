@@ -90,6 +90,13 @@ const MIGRATIONS: string[] = [
   ALTER TABLE users ADD COLUMN totp_last_step INTEGER;
   ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]';
   `,
+  // 7: permission modes: the most automatic mode per workspace, the mode per conversation (Auto with an end time)
+  `
+  ALTER TABLE workspaces ADD COLUMN max_mode TEXT NOT NULL DEFAULT 'risky' CHECK (max_mode IN ('ask', 'risky', 'auto'));
+  ALTER TABLE conversations ADD COLUMN mode TEXT NOT NULL DEFAULT 'risky' CHECK (mode IN ('plan', 'ask', 'risky', 'auto'));
+  ALTER TABLE conversations ADD COLUMN auto_until TEXT;
+  ALTER TABLE conversations ADD COLUMN auto_return TEXT;
+  `,
 ];
 
 export class Database {

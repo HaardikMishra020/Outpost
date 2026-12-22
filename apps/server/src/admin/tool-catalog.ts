@@ -7,7 +7,7 @@
  * agent would not do. Plain-language text is ours; the text the AI is told comes
  * from the tool (for MCP servers, their own description).
  */
-import { buildInstructions, OFFERED_TOOLS, type AgentTool } from "@outpost/agent";
+import { buildInstructions, OFFERED_TOOLS, riskOf, type AgentTool, type Risk } from "@outpost/agent";
 
 export type ToolKind = "read" | "change" | "delete";
 
@@ -50,7 +50,8 @@ export type CatalogTool = {
   /** "files" for Outpost's own file tools, else the mcp.json server id. */
   source: string;
   kind: ToolKind;
-  approval: boolean;
+  /** Its risk where undo works: safe never asks; normal asks only in "Ask every time"; risky asks unless in Auto. */
+  risk: Risk;
   undo: boolean;
   /** What the AI is told about it, when a workspace offers it. */
   told: string | null;
@@ -84,7 +85,7 @@ export function buildCatalog(input: {
         summary: info?.summary ?? firstSentence(tool?.description ?? ""),
         source: sourceOf(name),
         kind,
-        approval: kind !== "read",
+        risk: riskOf({ name, writes: kind !== "read" }, { undo: true }),
         undo: kind !== "read",
         told: null,
         size: null,
@@ -95,7 +96,8 @@ export function buildCatalog(input: {
     if (tool && t.told === null) {
       t.told = tool.description;
       t.kind = kindOf(name, tool);
-      t.approval = t.undo = t.kind !== "read";
+      t.undo = t.kind !== "read";
+      t.risk = riskOf({ name, writes: t.kind !== "read" }, { undo: true });
       t.size = buildInstructions([tool]).length - EMPTY;
     }
     return t;

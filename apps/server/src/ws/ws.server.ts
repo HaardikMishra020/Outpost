@@ -208,8 +208,20 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
             }
             const choice = this.models();
             const model = msg.model && choice.allowed.includes(msg.model) ? msg.model : choice.default;
-            target = this.conversations.create(session.userId, workspace.id, model);
-            this.audit.record("conversation_created", { user: session.user, conversation: target.id, workspace: workspace.name, model });
+            const mode = this.conversations.newMode(workspace.maxMode, msg.mode, msg.minutes);
+            if ("error" in mode) {
+              sink.send({ type: "error", message: mode.error });
+              break;
+            }
+            target = this.conversations.create(session.userId, workspace.id, model, mode);
+            this.audit.record("conversation_created", {
+              user: session.user,
+              conversation: target.id,
+              workspace: workspace.name,
+              model,
+              mode: mode.mode,
+              autoUntil: mode.autoUntil,
+            });
             if (tab.ws.readyState !== tab.ws.OPEN) break;
             this.show(tab, target);
           } finally {
@@ -246,6 +258,13 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
           this.audit.record("model_changed", { user: session.user, conversation: conv.id, from: conv.meta.model, to: msg.model });
           this.conversations.setModel(conv, msg.model);
         }
+        break;
+      }
+      case "set_mode": {
+        if (!conv) break; // a new conversation takes the mode with its first instruction
+        const max = this.store.workspaces.byId(conv.meta.workspaceId)?.maxMode ?? "ask";
+        const error = this.conversations.setMode(conv, max, msg.mode, msg.minutes, session.user);
+        if (error) sink.send({ type: "error", message: error });
         break;
       }
       case "approval":

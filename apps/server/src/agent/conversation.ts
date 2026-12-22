@@ -75,7 +75,7 @@ export class Conversation {
   }
 
   summary(): ConversationSummary {
-    const { userId: _u, ...rest } = this.meta;
+    const { userId: _u, autoReturn: _r, ...rest } = this.meta;
     return { ...rest, busy: this.busy };
   }
 

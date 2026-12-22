@@ -10,9 +10,16 @@ const ROLE_OPTIONS = [
   { value: "admin", label: "admin", hint: "Also manages Outpost" },
 ];
 const MODE_OPTIONS = [
-  { value: "write", label: "read and write", hint: "Changes need approval" },
+  { value: "write", label: "read and write", hint: "Can change files, as the permission limit allows" },
   { value: "read", label: "read only", hint: "No tools that change files" },
 ];
+/** The most automatic permission mode users may pick in a workspace. */
+const LIMIT_OPTIONS = [
+  { value: "ask", label: "Ask every time", hint: "Every change waits for approval" },
+  { value: "risky", label: "Ask for risky only", hint: "Changes that can be undone may run without asking" },
+  { value: "auto", label: "Auto allowed", hint: "Users may let it run without asking, for up to an hour" },
+];
+const LIMIT_LABEL: Record<string, string> = { ask: "Ask every time", risky: "Ask for risky only", auto: "Auto allowed" };
 import { api } from "../useOutpost";
 
 type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; twoFactor: boolean; createdAt: string };
@@ -28,6 +35,7 @@ type AdminWorkspace = {
   mode: "read" | "write";
   writeExtensions: string[] | null;
   mcpServers: string[];
+  maxMode: "ask" | "risky" | "auto";
   archived: boolean;
   available: boolean;
   problem: string | null;
@@ -235,12 +243,13 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
 
 function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: string, r: Pending["run"]) => void }) {
   const [newMode, setNewMode] = useState("write");
+  const [newLimit, setNewLimit] = useState("risky");
   const types = (w: { writeExtensions: string[] | null }) => (w.writeExtensions ? w.writeExtensions.join(", ") : "all the server allows");
   const parseTypes = (raw: string) => {
     const list = raw.split(/[\s,]+/).filter(Boolean);
     return list.length ? list : null;
   };
-  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "archived">>) =>
+  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "maxMode" | "archived">>) =>
     confirm(`${label} (${w.name})`, (c) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, ...c }));
 
   const add = (e: FormEvent<HTMLFormElement>) => {
@@ -252,12 +261,14 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       name,
       path: String(f.get("path") ?? "").trim(),
       mode: String(f.get("mode") ?? "write"),
+      maxMode: String(f.get("maxMode") ?? "risky"),
       writeExtensions: parseTypes(String(f.get("types") ?? "")),
     };
     confirm(`Add workspace ${name}`, async (c) => {
       await api("POST", "/api/admin/workspaces", { ...body, ...c });
       form.reset();
       setNewMode("write");
+      setNewLimit("risky");
     });
   };
 
@@ -278,6 +289,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
             <th>Name</th>
             <th>Folder</th>
             <th>Access</th>
+            <th title="The most users may let it run without asking. Deletes and changes that can't be undone are risky.">Permission limit</th>
             <th>File types it may write</th>
             {data.mcpServers.length > 0 && <th>Extra tools</th>}
             <th>Status</th>
@@ -300,6 +312,18 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                   options={MODE_OPTIONS}
                   onChange={(v) => update(w, v === "read" ? "Make read only" : "Allow changes", { mode: v as AdminWorkspace["mode"] })}
                 />
+              </td>
+              <td>
+                {w.mode === "read" ? (
+                  <span className="muted small">nothing to ask</span>
+                ) : (
+                  <Select
+                    label={`Permission limit of ${w.name}`}
+                    value={w.maxMode}
+                    options={LIMIT_OPTIONS}
+                    onChange={(v) => update(w, `Set the permission limit to ${LIMIT_LABEL[v]}`, { maxMode: v as AdminWorkspace["maxMode"] })}
+                  />
+                )}
               </td>
               <td className="small">{w.mode === "read" ? <span className="muted">none (read only)</span> : types(w)}</td>
               {data.mcpServers.length > 0 && (
@@ -397,6 +421,10 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
         <label>
           Access
           <Select name="mode" value={newMode} options={MODE_OPTIONS} onChange={setNewMode} />
+        </label>
+        <label>
+          Permission limit
+          <Select name="maxMode" value={newLimit} options={LIMIT_OPTIONS} onChange={setNewLimit} />
         </label>
         <label className="wide">
           File types it may write <span className="muted small">(empty: all the server allows)</span>

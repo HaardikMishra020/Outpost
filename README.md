@@ -45,9 +45,25 @@ The browser app is dark, with a violet accent (design canvas: "Outpost UI design
 
 - Type an instruction, e.g. "Create notes/todo.md with a short checklist", "In notes/todo.md mark the first item done", "Find all .md files" or "Rename notes/todo.md to notes/week-1.md".
 - The step log shows what the AI wants to do and what Outpost did.
-- Every change asks for approval first. The card shows the resolved path, warnings, and the exact change (the new file's content, or a diff for edits and overwrites), all worked out by Outpost's code, not by the AI. Approvals expire after 5 minutes and can be used once.
+- Whether a change asks for approval first depends on the conversation's **permission mode** (below). When it asks, the card shows the resolved path, warnings, and the exact change (the new file's content, or a diff for edits and overwrites), all worked out by Outpost's code, not by the AI. Approvals expire after 5 minutes and can be used once.
 - **Stop** ends the running instruction and rejects any open approvals.
 - Reloading the page keeps the conversation, including open approvals. The address (`/#<id>`) points at the open conversation.
+
+## Permission modes
+
+Each conversation has a mode, picked next to the model in the message box. It applies from the next step, so you can switch while an instruction runs.
+
+| Mode | Runs without asking | Asks first |
+| --- | --- | --- |
+| **Plan only** | Reading | Nothing can change: only reading tools are offered, and the AI finishes with a plan of the changes it would make |
+| **Ask every time** | Reading | Every change |
+| **Ask for risky only** (default) | Reading, and changes that can be undone (create, write, edit, append, move, copy) | Deleting, any change that can't be undone (no snapshots in that workspace), and any tool that changes something but isn't on Outpost's list |
+| **Auto for 15 minutes, 30 minutes or 1 hour** | Every change | Nothing; it switches back to the previous mode when the time is up, and the header shows the time left |
+
+- The risk of each tool is a fixed rule in Outpost's code; the AI never judges its own risk. What the guard refuses (paths outside the workspace, protected files, file types the workspace may not change) is refused in every mode, Auto included.
+- Changes that ran without asking show in the step log with a » mark and "ran without asking (mode)", go into the audit log with the mode that allowed them, and can be undone like any other change.
+- Admins set a **permission limit** per workspace (Ask every time, Ask for risky only, or Auto allowed); users can pick any mode up to it. New workspaces get Ask for risky only. Lowering the limit lowers every conversation above it straight away, with a note in each.
+- Mode changes, Auto ending, and the limit lowering a conversation are all noted in the conversation and the audit log.
 
 ## Saved conversations and models
 
@@ -120,11 +136,11 @@ Codes follow TOTP (RFC 6238: SHA-1, 6 digits, 30 seconds), made with Node's own 
 Outpost starts the official Filesystem MCP server (`@modelcontextprotocol/server-filesystem`, pinned, run with `node` from `node_modules`, never `npx`) as a child process on the same machine, one per workspace, limited to that folder. The bridge offers the AI only these tools:
 
 - read: `read_text_file`, `read_multiple_files`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files`, `get_file_info`
-- write (each needs approval): `create_directory`, `write_file`, `append_file`, `edit_file`, `move_file`, `copy_file`
+- write (approval as the permission mode says): `create_directory`, `write_file`, `append_file`, `edit_file`, `move_file`, `copy_file`
 
 Not offered: the MCP server's own tools for binary reads and `list_allowed_directories` (it would show the real local path).
 
-Outpost adds its own **`delete_path`** (one file, or one folder with everything in it). It is offered only in read-and-write workspaces where undo works, so every delete can be undone. It needs approval like every write; the card shows the file's content or the list of files in the folder. It refuses, without asking:
+Outpost adds its own **`delete_path`** (one file, or one folder with everything in it). It is offered only in read-and-write workspaces where undo works, so every delete can be undone. It is risky, so it asks unless the conversation is in Auto; the card shows the file's content or the list of files in the folder. It refuses, without asking:
 
 - links, and folders with a link inside;
 - protected names (`.env`, `.git`, keys...) and folders holding one: snapshots never copy those, so they could not come back;
@@ -277,7 +293,7 @@ docker run --rm outpost-linux-check
 ## Security in this build
 
 - **Path guard inside every tool:** real paths only, so `..`, symlinks and junctions can't escape. Protected names are refused and hidden: `.env`, `.git`, `.ssh`, key files.
-- **Writes need approval.** If the guard would refuse a write anyway, Outpost doesn't even ask.
+- **Changes follow the permission mode;** risky ones (deleting, anything that can't be undone) ask unless the conversation is in Auto, which needs the workspace's limit to allow it. If the guard would refuse a write anyway, Outpost doesn't even ask.
 - **AI answers are validated.** Unknown tools and bad arguments are refused. Tool output goes back to the AI marked as data.
 - **Login:**
   - scrypt password hashes, stored in the database;
@@ -305,7 +321,7 @@ Not yet in place: the tunnel or VPN itself (to be chosen), limiting the admin pa
 pnpm test
 ```
 
-This runs 112 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 93 server tests (10 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs 116 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 97 server tests (10 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
 
 ## Spike (command line)
 

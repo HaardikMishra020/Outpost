@@ -270,7 +270,7 @@ describe("Outpost server end to end", () => {
     const hello = await s.next((m) => m.type === "hello", 0);
     expect(hello).toMatchObject({ user: "tester", role: "admin" });
     // The first workspace comes from OUTPOST_ALLOWED_ROOT; users see its name, never its path.
-    expect(hello.workspaces).toEqual([{ id: 1, name: "sandbox", mode: "write", available: true, archived: false }]);
+    expect(hello.workspaces).toEqual([{ id: 1, name: "sandbox", mode: "write", maxMode: "risky", available: true, archived: false }]);
     expect(JSON.stringify(hello)).not.toContain(base);
     // The key may use small and medium (from /health); the admin allowed everything.
     expect(hello.models).toEqual({ allowed: ["small", "medium"], default: "small" });
@@ -282,7 +282,7 @@ describe("Outpost server end to end", () => {
     const s = openSocket(cookie);
     await s.next((m) => m.type === "conversation_list", 0);
 
-    await s.send({ type: "instruction", text: "Write a file named First", model: "small" });
+    await s.send({ type: "instruction", text: "Write a file named First", model: "small", mode: "ask" });
     const conv = await s.next((m) => m.type === "conversation" && m.conversation, 0);
     firstId = conv.conversation.id;
     expect(conv.conversation.model).toBe("small");
@@ -326,7 +326,7 @@ describe("Outpost server end to end", () => {
   it("undoes an approved change, once, and only from its own conversation", async () => {
     const s = openSocket(cookie);
     await s.next((m) => m.type === "hello", 0);
-    await s.send({ type: "instruction", text: "Write a file named Undoable" });
+    await s.send({ type: "instruction", text: "Write a file named Undoable", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", 0);
     await s.send({ type: "approval", id: approval.id, approved: true });
     const { change } = await s.next((m) => m.type === "change", 0);
@@ -367,7 +367,7 @@ describe("Outpost server end to end", () => {
     const s = openSocket(cookie);
     await s.next((m) => m.type === "hello", 0);
     const callsBefore = gatewayCalls.length;
-    await s.send({ type: "instruction", text: "Delete old" });
+    await s.send({ type: "instruction", text: "Delete old", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", 0);
     expect(gatewayCalls[callsBefore].instructions).toContain("- delete_path:");
     expect(approval.preview).toMatchObject({ action: "Delete folder", target: "old", warning: "Deletes 1 file and 1 folder inside it." });
@@ -387,12 +387,93 @@ describe("Outpost server end to end", () => {
 
     // Protected names are never deleted, so the user isn't even asked.
     fs.writeFileSync(path.join(root, "old", ".env"), "S=1");
-    await s.send({ type: "instruction", text: "Delete old" });
+    await s.send({ type: "instruction", text: "Delete old", mode: "ask" });
     const blocked = await s.next((m) => m.type === "step" && m.step.kind === "blocked", 0);
     expect(blocked.step.text).toMatch(/protected/);
     await s.next((m) => m.type === "reply", 0);
     expect(s.inbox.filter((m) => m.type === "approval_request")).toHaveLength(1);
     expect(fs.existsSync(path.join(root, "old", ".env"))).toBe(true);
+    s.ws.close();
+  });
+
+  it("asks only for risky changes by default; Auto and Plan only change what runs", async () => {
+    const s = openSocket(cookie);
+    await s.next((m) => m.type === "hello", 0);
+    // A new conversation without a mode: "Ask for risky only".
+    await s.send({ type: "instruction", text: "Write a file named Modes" });
+    const auto = await s.next((m) => m.type === "step" && m.step.kind === "auto", 0);
+    expect(auto.step.text).toMatch(/ran without asking \(Ask for risky only\)/);
+    await s.next((m) => m.type === "change", 0);
+    await finished(s);
+    expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false);
+    expect(fs.existsSync(path.join(root, "Modes.md"))).toBe(true);
+    const conv = s.inbox.findLast((m) => m.type === "conversation").conversation;
+    expect(conv).toMatchObject({ mode: "risky", autoUntil: null });
+    expect(conv).not.toHaveProperty("autoReturn");
+
+    // Deleting is risky: still asked.
+    fs.mkdirSync(path.join(root, "gone"));
+    fs.writeFileSync(path.join(root, "gone", "a.md"), "a");
+    let mark = s.inbox.length;
+    await s.send({ type: "instruction", text: "Delete gone" });
+    const ask = await s.next((m) => m.type === "approval_request", mark);
+    await s.send({ type: "approval", id: ask.id, approved: false });
+    await s.next((m) => m.type === "reply", mark);
+    expect(fs.existsSync(path.join(root, "gone", "a.md"))).toBe(true);
+
+    // Auto is above this workspace's default limit until an admin raises it.
+    const patch = (body: object) => api("PATCH", "/api/admin/workspaces/1", cookie, { confirmPassword: PASSWORD, ...body });
+    await s.send({ type: "set_mode", mode: "auto", minutes: 15 });
+    expect((await s.next((m) => m.type === "error", mark)).message).toContain("doesn't allow");
+    expect((await patch({ maxMode: "auto" })).status).toBe(200);
+    mark = s.inbox.length;
+
+    // Auto needs a time, then runs even the delete without asking (it can still be undone).
+    await s.send({ type: "set_mode", mode: "auto" });
+    const noTime = await s.next((m) => m.type === "error", mark);
+    expect(noTime.message).toContain("how long");
+    await s.send({ type: "set_mode", mode: "auto", minutes: 15 });
+    const listed = await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "auto", mark);
+    const until = Date.parse(listed.items.find((c: any) => c.id === conv.id).autoUntil);
+    expect(until - Date.now()).toBeGreaterThan(14 * 60_000);
+    await s.next((m) => m.type === "step" && m.step.kind === "mode" && /Auto for 15 minutes/.test(m.step.text), mark);
+    mark = s.inbox.length;
+    await s.send({ type: "instruction", text: "Delete gone" });
+    await s.next((m) => m.type === "step" && m.step.kind === "auto" && /\(Auto\)/.test(m.step.text), mark);
+    const { change } = await s.next((m) => m.type === "change", mark);
+    await s.next((m) => m.type === "reply", mark);
+    expect(s.inbox.slice(mark).some((m) => m.type === "approval_request")).toBe(false);
+    expect(fs.existsSync(path.join(root, "gone"))).toBe(false);
+    await s.send({ type: "undo", id: change.id });
+    await s.next((m) => m.type === "change_undone", mark);
+    expect(fs.existsSync(path.join(root, "gone", "a.md"))).toBe(true);
+
+    // Plan only: no tool that changes anything is offered, and the AI is told why.
+    await s.send({ type: "set_mode", mode: "plan" });
+    await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "plan", mark);
+    mark = s.inbox.length;
+    const calls = gatewayCalls.length;
+    await s.send({ type: "instruction", text: "Write a file named Planned" });
+    await s.next((m) => m.type === "reply", mark);
+    expect(gatewayCalls[calls].instructions).toContain("Plan only:");
+    expect(gatewayCalls[calls].instructions).not.toContain("- write_file:");
+    expect(fs.existsSync(path.join(root, "Planned.md"))).toBe(false);
+
+    // A lower limit lowers the conversation, and modes above it are refused.
+    await s.send({ type: "set_mode", mode: "auto", minutes: 30 });
+    await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "auto", mark);
+    expect((await patch({ maxMode: "ask" })).status).toBe(200);
+    await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "ask", mark);
+    await s.next((m) => m.type === "step" && m.step.kind === "mode" && /lowered/.test(m.step.text), mark);
+    await s.send({ type: "set_mode", mode: "risky" });
+    await s.next((m) => m.type === "error" && m.message.includes("doesn't allow"), mark);
+    mark = s.inbox.length;
+    await s.send({ type: "instruction", text: "Write a file named Limited" });
+    const asked = await s.next((m) => m.type === "approval_request", mark);
+    await s.send({ type: "approval", id: asked.id, approved: false });
+    await s.next((m) => m.type === "reply", mark);
+    expect((await patch({ maxMode: "risky" })).status).toBe(200);
+    expect((await patch({ maxMode: "sometimes" })).status).toBe(400);
     s.ws.close();
   });
 
@@ -408,7 +489,7 @@ describe("Outpost server end to end", () => {
 
     const before = gatewayCalls.length;
     const mark = s.inbox.length;
-    await s.send({ type: "instruction", text: "Write a file named Second" });
+    await s.send({ type: "instruction", text: "Write a file named Second", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", mark);
     expect(gatewayCalls[before].model).toBe("medium");
     // The history went along: the first instruction is in this call's input.
@@ -422,7 +503,7 @@ describe("Outpost server end to end", () => {
     const s = openSocket(cookie);
     await openConversation(s, firstId);
     const mark = s.inbox.length;
-    await s.send({ type: "instruction", text: "Write a file named Third" });
+    await s.send({ type: "instruction", text: "Write a file named Third", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", mark);
 
     const closed = new Promise((r) => s.ws.once("close", r));
@@ -490,7 +571,7 @@ describe("Outpost server end to end", () => {
     it("a user cannot use the admin API or see another user's conversations", async () => {
       // The admin has a conversation again.
       const s = openSocket(cookie);
-      await s.send({ type: "instruction", text: "Write a file named Fourth" });
+      await s.send({ type: "instruction", text: "Write a file named Fourth", mode: "ask" });
       const conv = await s.next((m) => m.type === "conversation" && m.conversation, 0);
       const approval = await s.next((m) => m.type === "approval_request", 0);
       await s.send({ type: "approval", id: approval.id, approved: false });
@@ -630,7 +711,7 @@ describe("Outpost server end to end", () => {
       const s = openSocket(meena);
       await s.next((m) => m.type === "hello", 0);
       const callsBefore = gatewayCalls.length;
-      await s.send({ type: "instruction", text: "Write a file named ReadOnly", workspace: docsId });
+      await s.send({ type: "instruction", text: "Write a file named ReadOnly", workspace: docsId, mode: "ask" });
       const conv = await s.next((m) => m.type === "conversation" && m.conversation, 0);
       expect(conv.conversation.workspaceId).toBe(docsId);
       await s.next((m) => m.type === "reply", 0);
@@ -654,10 +735,10 @@ describe("Outpost server end to end", () => {
 
       await openConversation(s, id);
       expect(s.inbox.some((m) => m.type === "user_message")).toBe(true);
-      await s.send({ type: "instruction", text: "Write a file named Archived" });
+      await s.send({ type: "instruction", text: "Write a file named Archived", mode: "ask" });
       await s.next((m) => m.type === "error" && m.message.includes("workspace can't be used"), 0);
       await s.send({ type: "new" });
-      await s.send({ type: "instruction", text: "Write a file named Archived", workspace: docsId });
+      await s.send({ type: "instruction", text: "Write a file named Archived", workspace: docsId, mode: "ask" });
       await s.next((m) => m.type === "error" && m.message.includes("Pick another one"), 0);
       expect((await files(meena, docsId, "")).status).toBe(409);
       s.ws.close();
@@ -689,7 +770,7 @@ describe("Outpost server end to end", () => {
         const s = openSocket(meena);
         await s.next((m) => m.type === "hello", 0);
         const callsBefore = gatewayCalls.length;
-        await s.send({ type: "instruction", text: "Git status of proj", workspace: 1 });
+        await s.send({ type: "instruction", text: "Git status of proj", workspace: 1, mode: "ask" });
         await s.next((m) => m.type === "reply", 0);
         expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false); // read tools need no approval
         expect(gatewayCalls[callsBefore].instructions).toMatch(/- git_status:/);
@@ -719,9 +800,10 @@ describe("Outpost server end to end", () => {
       expect(cat.sources.map((s: any) => s.id)).toEqual(["files", "git"]);
       expect(cat.workspaces.find((w: any) => w.id === 1)).toMatchObject({ mode: "write", available: true });
 
-      expect(tool("write_file")).toMatchObject({ title: "Write a file", source: "files", kind: "change", approval: true, offeredIn: [1] });
+      expect(tool("write_file")).toMatchObject({ title: "Write a file", source: "files", kind: "change", risk: "normal", offeredIn: [1] });
+      expect(tool("delete_path").risk).toBe("risky");
       expect(tool("write_file").size).toBeGreaterThan(100);
-      expect(tool("read_text_file")).toMatchObject({ kind: "read", approval: false });
+      expect(tool("read_text_file")).toMatchObject({ kind: "read", risk: "safe" });
       // Delete is offered exactly where an instruction would get it: write workspaces with undo.
       const ws1 = cat.workspaces.find((w: any) => w.id === 1);
       expect(tool("delete_path")).toMatchObject({ kind: "delete", offeredIn: ws1.undo ? [1] : [] });

@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
+import { capMode, DEFAULT_MODE, MODE_LABELS, modeAllowed, type MaxMode, type PermissionMode } from "@outpost/agent";
 import type { ConversationSummary, ServerMessage, TokenUsage } from "@outpost/shared";
 import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
@@ -16,6 +17,17 @@ import { Conversation } from "./conversation.js";
 export const DEFAULT_TITLE = "New conversation";
 const MAX_RUNNING_PER_USER = 3;
 const CLEANUP_EVERY_MS = 60 * 60_000;
+/** How often Auto's end time is checked (it is also checked before every step). */
+const AUTO_CHECK_MS = 15_000;
+
+export type ModeSetting = { mode: PermissionMode; autoUntil: string | null; autoReturn: PermissionMode | null };
+
+/** Describes a mode for the step log and the audit. */
+export function describeMode(m: { mode: PermissionMode; autoUntil: string | null }): string {
+  if (m.mode !== "auto" || !m.autoUntil) return MODE_LABELS[m.mode];
+  const minutes = Math.max(1, Math.round((Date.parse(m.autoUntil) - Date.now()) / 60_000));
+  return `Auto for ${minutes} minutes`;
+}
 
 @Injectable()
 export class ConversationsService implements OnApplicationBootstrap, OnModuleDestroy {
@@ -23,6 +35,7 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
   private readonly live = new Map<string, Conversation>();
   private readonly listListeners = new Set<(userId: number) => void>();
   private cleanupTimer?: NodeJS.Timeout;
+  private autoTimer?: NodeJS.Timeout;
 
   constructor(
     @Inject(CONFIG) private readonly cfg: ServerConfig,
@@ -34,10 +47,14 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
     this.cleanup();
     this.cleanupTimer = setInterval(() => this.cleanup(), CLEANUP_EVERY_MS);
     this.cleanupTimer.unref();
+    this.endExpiredAuto();
+    this.autoTimer = setInterval(() => this.endExpiredAuto(), AUTO_CHECK_MS);
+    this.autoTimer.unref();
   }
 
   onModuleDestroy() {
     clearInterval(this.cleanupTimer);
+    clearInterval(this.autoTimer);
     for (const c of this.live.values()) c.shutdown("Outpost was shut down while this instruction was running, so it was stopped.");
   }
 
@@ -52,7 +69,7 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
   list(userId: number): ConversationSummary[] {
     return this.store.conversations.listForUser(userId).map((c) => {
       const live = this.live.get(c.id);
-      const { userId: _u, ...rest } = live?.meta ?? c;
+      const { userId: _u, autoReturn: _r, ...rest } = live?.meta ?? c;
       return { ...rest, busy: live?.busy ?? false };
     });
   }
@@ -78,8 +95,13 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
     return conv;
   }
 
-  create(userId: number, workspaceId: number, model: string): Conversation {
-    const meta = this.store.conversations.create(randomUUID(), userId, workspaceId, DEFAULT_TITLE, model);
+  create(
+    userId: number,
+    workspaceId: number,
+    model: string,
+    mode: ModeSetting = { mode: DEFAULT_MODE, autoUntil: null, autoReturn: null },
+  ): Conversation {
+    const meta = this.store.conversations.create(randomUUID(), userId, workspaceId, DEFAULT_TITLE, model, mode);
     const conv = new Conversation({
       meta,
       approvalMs: this.cfg.approvalSeconds * 1000,
@@ -88,6 +110,80 @@ export class ConversationsService implements OnApplicationBootstrap, OnModuleDes
     this.live.set(meta.id, conv);
     this.notifyList(userId);
     return conv;
+  }
+
+  /**
+   * The mode a new conversation starts in, or an error. Without a choice: the
+   * default, lowered to what the workspace allows.
+   */
+  newMode(max: MaxMode, mode?: PermissionMode, minutes?: number): ModeSetting | { error: string } {
+    if (mode === undefined) return { mode: capMode(DEFAULT_MODE, max), autoUntil: null, autoReturn: null };
+    return this.modeSetting(max, mode, minutes, capMode(DEFAULT_MODE, max));
+  }
+
+  private modeSetting(max: MaxMode, mode: PermissionMode, minutes: number | undefined, returnTo: PermissionMode): ModeSetting | { error: string } {
+    if (!modeAllowed(mode, max)) return { error: `This workspace doesn't allow "${MODE_LABELS[mode]}". An admin sets the limit per workspace.` };
+    if (mode !== "auto") return { mode, autoUntil: null, autoReturn: null };
+    if (!minutes) return { error: "Choose how long Auto should last." };
+    return { mode, autoUntil: new Date(Date.now() + minutes * 60_000).toISOString(), autoReturn: returnTo };
+  }
+
+  /** Change a conversation's mode (from the next step on). Returns an error message, or null. */
+  setMode(conv: Conversation, max: MaxMode, mode: PermissionMode, minutes: number | undefined, user: string): string | null {
+    const current = conv.meta.mode === "auto" ? (conv.meta.autoReturn ?? capMode(DEFAULT_MODE, max)) : conv.meta.mode;
+    const next = this.modeSetting(max, mode, minutes, current);
+    if ("error" in next) return next.error;
+    this.audit.record("mode_changed", { user, conversation: conv.id, from: conv.meta.mode, to: next.mode, autoUntil: next.autoUntil });
+    this.applyMode(conv.id, conv.userId, next, `Mode: ${describeMode(next)}.`);
+    return null;
+  }
+
+  /**
+   * The mode that applies to the next step: Auto ends once its time is up, and
+   * a mode above the workspace's limit is lowered to it.
+   */
+  effectiveMode(conv: Conversation, max: MaxMode): PermissionMode {
+    if (conv.meta.mode === "auto" && (!conv.meta.autoUntil || Date.parse(conv.meta.autoUntil) <= Date.now())) this.endAuto(conv.id, conv.userId);
+    return capMode(conv.meta.mode, max);
+  }
+
+  /** Auto's time is up: back to the mode before it. */
+  private endAuto(id: string, userId: number) {
+    const stored = this.live.get(id)?.meta ?? this.store.conversations.get(id);
+    if (!stored || stored.mode !== "auto") return;
+    const workspace = this.store.workspaces.byId(stored.workspaceId);
+    const back = capMode(stored.autoReturn ?? DEFAULT_MODE, workspace?.maxMode ?? "ask");
+    const next: ModeSetting = { mode: back === "auto" ? "risky" : back, autoUntil: null, autoReturn: null };
+    this.audit.record("mode_auto_ended", { conversation: id, to: next.mode });
+    this.applyMode(id, userId, next, `Auto ended. Mode: ${describeMode(next)}.`);
+  }
+
+  private endExpiredAuto() {
+    for (const { id, userId } of this.store.conversations.autoEnded(new Date().toISOString())) this.endAuto(id, userId);
+  }
+
+  /** A workspace's limit dropped: lower every conversation above it. */
+  capWorkspace(workspaceId: number, max: MaxMode) {
+    for (const c of this.store.conversations.inWorkspace(workspaceId)) {
+      const live = this.live.get(c.id)?.meta ?? c;
+      if (modeAllowed(live.mode, max)) continue;
+      const next: ModeSetting = { mode: max, autoUntil: null, autoReturn: null };
+      this.applyMode(c.id, c.userId, next, `An admin lowered this workspace's limit. Mode: ${describeMode(next)}.`);
+    }
+  }
+
+  private applyMode(id: string, userId: number, next: ModeSetting, note: string) {
+    this.store.conversations.setMode(id, next);
+    const live = this.live.get(id);
+    if (live) {
+      live.meta = { ...live.meta, ...next };
+      live.broadcast({ type: "step", step: { kind: "mode", step: 0, text: note, at: new Date().toISOString() } });
+    } else {
+      // Not loaded: keep the note in its timeline all the same.
+      const { nextSeq } = this.store.conversations.timeline(id);
+      this.store.conversations.appendTimeline(id, nextSeq, { type: "step", step: { kind: "mode", step: 0, text: note, at: new Date().toISOString() } });
+    }
+    this.notifyList(userId);
   }
 
   /** Unload once no tab shows it and nothing runs in it. */

@@ -14,6 +14,17 @@ export type ModelName = (typeof MODEL_NAMES)[number];
 const ModelField = z.enum(MODEL_NAMES);
 const ConversationId = z.string().uuid();
 
+/** Permission modes, from least to most automatic (the same list as @outpost/agent's). */
+export const PERMISSION_MODES = ["plan", "ask", "risky", "auto"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+/** The most automatic mode a workspace may allow. */
+export const MAX_MODES = ["ask", "risky", "auto"] as const;
+export type MaxMode = (typeof MAX_MODES)[number];
+/** How long Auto lasts before it switches back. */
+export const AUTO_MINUTES = [15, 30, 60] as const;
+const ModeField = z.enum(PERMISSION_MODES);
+const AutoMinutes = z.union([z.literal(15), z.literal(30), z.literal(60)]);
+
 export const ClientMessage = z.discriminatedUnion("type", [
   /** Runs in the open conversation; with none open, starts a new one (with this model, if given). */
   z.object({
@@ -22,6 +33,9 @@ export const ClientMessage = z.discriminatedUnion("type", [
     model: ModelField.optional(),
     /** For a new conversation: the workspace it works in. */
     workspace: z.number().int().positive().optional(),
+    /** For a new conversation: its permission mode (minutes for Auto). */
+    mode: ModeField.optional(),
+    minutes: AutoMinutes.optional(),
   }),
   z.object({ type: z.literal("approval"), id: z.string().min(1).max(64), approved: z.boolean() }),
   z.object({ type: z.literal("stop") }),
@@ -33,13 +47,15 @@ export const ClientMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("new") }),
   /** Change the model of the open conversation (from the next instruction on). */
   z.object({ type: z.literal("set_model"), model: ModelField }),
+  /** Change the permission mode of the open conversation; applies from the next step. Auto needs minutes. */
+  z.object({ type: z.literal("set_mode"), mode: ModeField, minutes: AutoMinutes.optional() }),
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
 // ---------- server -> browser ----------
 
 /** One line in the live step log. */
-export type StepKind = "thinking" | "tool_call" | "tool_ok" | "tool_error" | "blocked" | "invalid_reply" | "retry";
+export type StepKind = "thinking" | "tool_call" | "tool_ok" | "tool_error" | "blocked" | "invalid_reply" | "retry" | "auto" | "mode";
 
 export type Step = {
   kind: StepKind;
@@ -79,6 +95,10 @@ export type ConversationSummary = {
   updatedAt: string;
   busy: boolean;
   tokens: TokenUsage;
+  /** Its permission mode, already lowered to what the workspace allows. */
+  mode: PermissionMode;
+  /** When Auto switches back (only in Auto). */
+  autoUntil: string | null;
 };
 
 export type ModelChoice = { allowed: string[]; default: string };
@@ -88,6 +108,8 @@ export type WorkspaceInfo = {
   id: number;
   name: string;
   mode: "read" | "write";
+  /** The most automatic permission mode conversations here may use. */
+  maxMode: MaxMode;
   /** False when it is archived, or its folder is missing or no longer inside a workspace root. */
   available: boolean;
   /** Archived workspaces are listed only so their conversations can still be read. */

@@ -78,6 +78,7 @@ select option { background: var(--panel); }
 .badge.ok { background: var(--ok-bg); color: var(--ok); }
 .badge.read { background: rgb(161 161 174 / 0.12); color: var(--ink-2); }
 .badge.bad { background: var(--bad-bg); color: var(--bad); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
 .badge.accent { background: rgb(139 92 246 / 0.14); color: var(--accent-3); }
 
 .logo {
@@ -245,6 +246,8 @@ select option { background: var(--panel); }
 .step .icon { width: 16px; flex: none; text-align: center; }
 .step.tool_ok { color: var(--ok); }
 .step.tool_error, .step.blocked { color: var(--bad); }
+.step.auto { color: var(--accent-3); }
+.step.mode { color: var(--warn); font-style: italic; }
 .step pre { margin: 4px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--muted); }
 
 .approval { align-self: stretch; border-radius: 16px; padding: 16px; display: grid; gap: 10px; background: var(--accent-bg); border: 1px solid rgb(167 139 250 / 0.6); box-shadow: var(--glow); }

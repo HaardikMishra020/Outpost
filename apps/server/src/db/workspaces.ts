@@ -5,6 +5,8 @@
  */
 import { nowIso, type Database } from "./database.js";
 
+import type { MaxMode } from "@outpost/shared";
+
 export type WorkspaceMode = "read" | "write";
 
 export type Workspace = {
@@ -16,6 +18,8 @@ export type Workspace = {
   writeExtensions: string[] | null;
   /** Ids of the extra MCP servers (from mcp.json) turned on here. */
   mcpServers: string[];
+  /** The most automatic permission mode its conversations may use. */
+  maxMode: MaxMode;
   archived: boolean;
   createdAt: string;
 };
@@ -27,6 +31,7 @@ type Row = {
   mode: WorkspaceMode;
   write_extensions: string | null;
   mcp_servers: string;
+  max_mode: MaxMode;
   archived: number;
   created_at: string;
 };
@@ -38,6 +43,7 @@ const toWorkspace = (r: Row): Workspace => ({
   mode: r.mode,
   writeExtensions: r.write_extensions ? (JSON.parse(r.write_extensions) as string[]) : null,
   mcpServers: JSON.parse(r.mcp_servers || "[]") as string[],
+  maxMode: r.max_mode,
   archived: r.archived === 1,
   createdAt: r.created_at,
 });
@@ -70,17 +76,35 @@ export class WorkspacesRepo {
     return (this.d.db.prepare("SELECT COUNT(*) AS n FROM workspaces").get() as { n: number }).n;
   }
 
-  create(w: { name: string; path: string; mode: WorkspaceMode; writeExtensions: string[] | null; mcpServers?: string[] }): Workspace {
+  create(w: {
+    name: string;
+    path: string;
+    mode: WorkspaceMode;
+    writeExtensions: string[] | null;
+    mcpServers?: string[];
+    maxMode?: MaxMode;
+  }): Workspace {
     const t = nowIso();
     const res = this.d.db
-      .prepare("INSERT INTO workspaces (name, path, mode, write_extensions, mcp_servers, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(w.name, w.path, w.mode, w.writeExtensions ? JSON.stringify(w.writeExtensions) : null, JSON.stringify(w.mcpServers ?? []), t, t);
+      .prepare(
+        "INSERT INTO workspaces (name, path, mode, write_extensions, mcp_servers, max_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        w.name,
+        w.path,
+        w.mode,
+        w.writeExtensions ? JSON.stringify(w.writeExtensions) : null,
+        JSON.stringify(w.mcpServers ?? []),
+        w.maxMode ?? "risky",
+        t,
+        t,
+      );
     return this.byId(Number(res.lastInsertRowid))!;
   }
 
   update(
     id: number,
-    c: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; mcpServers?: string[]; archived?: boolean },
+    c: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; mcpServers?: string[]; maxMode?: MaxMode; archived?: boolean },
   ): Workspace | null {
     const sets: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -88,6 +112,7 @@ export class WorkspacesRepo {
     if (c.mode !== undefined) sets.push("mode = ?"), vals.push(c.mode);
     if (c.writeExtensions !== undefined) sets.push("write_extensions = ?"), vals.push(c.writeExtensions ? JSON.stringify(c.writeExtensions) : null);
     if (c.mcpServers !== undefined) sets.push("mcp_servers = ?"), vals.push(JSON.stringify(c.mcpServers));
+    if (c.maxMode !== undefined) sets.push("max_mode = ?"), vals.push(c.maxMode);
     if (c.archived !== undefined) sets.push("archived = ?"), vals.push(c.archived ? 1 : 0);
     if (sets.length) {
       sets.push("updated_at = ?");

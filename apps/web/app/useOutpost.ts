@@ -6,6 +6,8 @@ import {
   type ChangeInfo,
   type ConversationSummary,
   type GatewayStatus,
+  type MaxMode,
+  type PermissionMode,
   type ModelChoice,
   type ServerMessage,
   type Step,
@@ -65,6 +67,8 @@ export function useOutpost() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   /** The workspace for the next new conversation. */
   const [draftWorkspace, setDraftWorkspace] = useState<number | null>(null);
+  /** The permission mode for the next new conversation (minutes for Auto). */
+  const [draftMode, setDraftMode] = useState<{ mode: PermissionMode; minutes?: number } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const push = (item: Item) => setItems((l) => [...l, item]);
@@ -226,7 +230,13 @@ export function useOutpost() {
       send({
         type: "instruction",
         text,
-        ...(currentId ? {} : { model: draftModel ?? undefined, workspace: newWorkspace?.id }),
+        ...(currentId
+          ? {}
+          : {
+              model: draftModel ?? undefined,
+              workspace: newWorkspace?.id,
+              ...(draftMode && newWorkspace && modeAllowed(draftMode.mode, newWorkspace.maxMode) ? draftMode : {}),
+            }),
       }),
     answer: (id: string, approved: boolean) => send({ type: "approval", id, approved }),
     stop: () => send({ type: "stop" }),
@@ -236,6 +246,21 @@ export function useOutpost() {
     setModel: (model: string) => {
       if (currentId) send({ type: "set_model", model });
       else setDraftModel(model);
+    },
+    /**
+     * The permission mode in use: the open conversation's, or the one picked for a
+     * new one (by default "Ask for risky only", lowered to the workspace's limit).
+     */
+    mode: current
+      ? { mode: current.mode, autoUntil: current.autoUntil }
+      : {
+          mode: draftMode && workspace && modeAllowed(draftMode.mode, workspace.maxMode) ? draftMode.mode : workspace ? capMode("risky", workspace.maxMode) : "risky",
+          autoUntil: null,
+          minutes: draftMode?.minutes,
+        },
+    setMode: (mode: PermissionMode, minutes?: number) => {
+      if (currentId) send({ type: "set_mode", mode, ...(minutes ? { minutes: minutes as 15 | 30 | 60 } : {}) });
+      else setDraftMode({ mode, minutes });
     },
   };
 }
@@ -255,3 +280,7 @@ export async function api(method: string, url: string, body?: unknown) {
 export function formatTokens(n: number) {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
 }
+
+const MODE_ORDER: PermissionMode[] = ["plan", "ask", "risky", "auto"];
+export const modeAllowed = (mode: PermissionMode, max: MaxMode) => MODE_ORDER.indexOf(mode) <= MODE_ORDER.indexOf(max);
+export const capMode = (mode: PermissionMode, max: MaxMode): PermissionMode => (modeAllowed(mode, max) ? mode : max);

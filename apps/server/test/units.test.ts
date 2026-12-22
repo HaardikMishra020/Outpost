@@ -10,8 +10,13 @@ import { base32Decode, base32Encode, codeAt, hashRecoveryCode, newRecoveryCodes,
 import { Store } from "../src/db/store.js";
 import { hashPassword, verifyPassword } from "../src/auth/password.js";
 import { loadConfig } from "../src/config.js";
+import type { ServerConfig } from "../src/config.js";
 import { WorkspaceError, WorkspacesService } from "../src/workspaces/workspaces.service.js";
 import { checkUpgrade } from "../src/ws/ws.server.js";
+import { Database } from "../src/db/database.js";
+import type { AuditService } from "../src/audit/audit.service.js";
+import { PERMISSION_MODES as SHARED_MODES } from "@outpost/shared";
+import { PERMISSION_MODES as AGENT_MODES } from "@outpost/agent";
 
 const PASSWORD = "correct horse battery";
 const hash = await hashPassword(PASSWORD);
@@ -322,7 +327,7 @@ describe("WebSocket upgrade check", () => {
 
 const conv = (approvalMs: number) =>
   new Conversation({
-    meta: { id: "c", userId: 1, title: "t", model: "small", createdAt: "", updatedAt: "", tokens: { input: 0, output: 0, cached: 0 } },
+    meta: { id: "c", userId: 1, title: "t", model: "small", createdAt: "", updatedAt: "", tokens: { input: 0, output: 0, cached: 0 }, mode: "ask", autoUntil: null, autoReturn: null },
     approvalMs,
   });
 
@@ -454,7 +459,7 @@ describe("workspaces", () => {
     expect(await refusal(svc.acquire(a.id))).toMatch(/archived/);
     expect(await svc.pickForNew(a.id)).toBeNull();
     expect((await svc.pickForNew())!.name).toBe(path.basename(root));
-    expect((await svc.infos()).find((w) => w.id === a.id)).toEqual({ id: a.id, name: "A", mode: "write", archived: true, available: false });
+    expect((await svc.infos()).find((w) => w.id === a.id)).toEqual({ id: a.id, name: "A", mode: "write", maxMode: "risky", archived: true, available: false });
   });
 
   it("a workspace whose root was removed from the config is unavailable", async () => {
@@ -558,5 +563,43 @@ describe("TOTP", () => {
     for (const c of codes) expect(c).toMatch(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/);
     expect(hashRecoveryCode("ABCD-efgh-2345")).toBe(hashRecoveryCode("abcdefgh2345"));
     expect(otpauthUri("ABC", "sneha")).toBe("otpauth://totp/Outpost%3Asneha?secret=ABC&issuer=Outpost&algorithm=SHA1&digits=6&period=30");
+  });
+});
+
+describe("permission modes in conversations", () => {
+  const setup = (maxMode: "ask" | "risky" | "auto" = "auto") => {
+    const store = new Store(new Database(":memory:"), { configModel: "small", maxRetentionDays: 30 });
+    const ws = store.workspaces.create({ name: "W", path: "/w", mode: "write", writeExtensions: null, maxMode });
+    const audit = { record: () => {} } as unknown as AuditService;
+    const svc = new ConversationsService({ approvalSeconds: 60 } as ServerConfig, store, audit);
+    return { store, ws, svc };
+  };
+
+  it("keeps the same mode names as the agent package", () => {
+    expect([...SHARED_MODES]).toEqual([...AGENT_MODES]);
+  });
+
+  it("starts new conversations in the default, lowered to the workspace's limit", () => {
+    const { svc } = setup("ask");
+    expect(svc.newMode("ask")).toEqual({ mode: "ask", autoUntil: null, autoReturn: null });
+    expect(svc.newMode("ask", "auto", 15)).toMatchObject({ error: expect.stringContaining("doesn't allow") });
+    expect(svc.newMode("auto", "auto")).toMatchObject({ error: expect.stringContaining("how long") });
+  });
+
+  it("ends Auto when its time is up, back to the mode before it", () => {
+    const { store, ws, svc } = setup();
+    const owner = store.users.create("meena", "x", "user").id;
+    const conv = svc.create(owner, ws.id, "small", { mode: "ask", autoUntil: null, autoReturn: null });
+    const sent: any[] = [];
+    conv.attach({ send: (m) => sent.push(m) });
+    expect(svc.setMode(conv, "auto", "auto", 15, "u")).toBeNull();
+    expect(conv.meta).toMatchObject({ mode: "auto", autoReturn: "ask" });
+    expect(svc.effectiveMode(conv, "auto")).toBe("auto");
+    // Time's up.
+    conv.meta = { ...conv.meta, autoUntil: new Date(Date.now() - 1000).toISOString() };
+    store.conversations.setMode(conv.id, { mode: "auto", autoUntil: conv.meta.autoUntil, autoReturn: "ask" });
+    expect(svc.effectiveMode(conv, "auto")).toBe("ask");
+    expect(store.conversations.get(conv.id)).toMatchObject({ mode: "ask", autoUntil: null, autoReturn: null });
+    expect(sent.at(-1)).toMatchObject({ type: "step", step: { kind: "mode", text: expect.stringContaining("Auto ended") } });
   });
 });

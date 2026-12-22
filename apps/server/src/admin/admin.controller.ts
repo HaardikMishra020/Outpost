@@ -12,7 +12,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { Body, Controller, Get, HttpCode, HttpException, Param, Patch, Post, Put, Req } from "@nestjs/common";
 import { DEFAULT_DELETE_MAX_FILES, deleteTool, isProtectedName, type AgentTool } from "@outpost/agent";
-import { MODEL_NAMES } from "@outpost/shared";
+import { MAX_MODES, MODEL_NAMES } from "@outpost/shared";
 import type { FastifyRequest } from "fastify";
 import { z } from "zod";
 import { GatewayStatusService } from "../agent/gateway-status.service.js";
@@ -57,6 +57,7 @@ const UpdateSettings = z.object({
 const Mode = z.enum(["read", "write"]);
 const Extensions = z.array(z.string().max(16)).max(50).nullable();
 const McpServers = z.array(z.string().max(40)).max(20);
+const MaxModeField = z.enum(MAX_MODES);
 const CreateWorkspace = z.object({
   ...Confirm,
   name: z.string().max(100),
@@ -64,6 +65,7 @@ const CreateWorkspace = z.object({
   mode: Mode,
   writeExtensions: Extensions,
   mcpServers: McpServers.optional(),
+  maxMode: MaxModeField.optional(),
 });
 const UpdateWorkspace = z.object({
   ...Confirm,
@@ -71,6 +73,7 @@ const UpdateWorkspace = z.object({
   mode: Mode.optional(),
   writeExtensions: Extensions.optional(),
   mcpServers: McpServers.optional(),
+  maxMode: MaxModeField.optional(),
   archived: z.boolean().optional(),
 });
 
@@ -80,6 +83,7 @@ const workspaceAudit = (w: Workspace) => ({
   mode: w.mode,
   writeExtensions: w.writeExtensions,
   mcpServers: w.mcpServers,
+  maxMode: w.maxMode,
   archived: w.archived,
 });
 
@@ -171,7 +175,7 @@ export class AdminController {
   async createWorkspace(@Req() req: FastifyRequest, @Body() body: unknown) {
     const { session, data } = await this.authorize(req, CreateWorkspace, body);
     const w = await this.workspaceChange(() =>
-      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions, mcpServers: data.mcpServers }),
+      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions, mcpServers: data.mcpServers, maxMode: data.maxMode }),
     );
     this.audit.record("admin_workspace_created", { user: session.user, workspace: workspaceAudit(w) });
     return this.workspacesView();
@@ -182,6 +186,7 @@ export class AdminController {
     const { session, data } = await this.authorize(req, UpdateWorkspace, body);
     const { confirmPassword: _c, ...changes } = data;
     const { before, after } = await this.workspaceChange(() => this.workspaces.update(Number(rawId), changes));
+    if (after.maxMode !== before.maxMode) this.conversations.capWorkspace(after.id, after.maxMode);
     this.audit.record("admin_workspace_updated", { user: session.user, before: workspaceAudit(before), after: workspaceAudit(after) });
     return this.workspacesView();
   }

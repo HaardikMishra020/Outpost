@@ -9,6 +9,10 @@ import {
   deleteTool,
   GatewayClient,
   GatewayError,
+  MODE_LABELS,
+  needsApproval,
+  PLAN_RULE,
+  riskOf,
   runAgent,
   type AgentEvent,
   type AgentTool,
@@ -76,13 +80,18 @@ export class AgentService {
     this.audit.record("instruction", { ...base, instruction, model });
     const usage: TokenUsage = { input: 0, output: 0, cached: 0 };
     const undo = await this.snapshots.status(rt.workspace);
+    // The mode is read again before every change, so switching it mid-run applies from the next step,
+    // and an admin lowering the workspace's limit applies at once.
+    const modeNow = () => this.conversations.effectiveMode(conv, this.store.workspaces.byId(rt.workspace.id)?.maxMode ?? "ask");
+    const planOnly = modeNow() === "plan";
 
     // Every approved write runs between two snapshots and is recorded, so it can be undone.
     // The change is shown right after the tool's result line.
     let recordedChange: ServerMessage | null = null;
     // Deleting is offered only where it can be undone, and only in workspaces that allow changes.
-    const offered: AgentTool[] =
-      rt.workspace.mode === "write" && undo.available
+    const offered: AgentTool[] = planOnly
+      ? rt.tools.filter((t) => !t.writes)
+      : rt.workspace.mode === "write" && undo.available
         ? [
             ...rt.tools,
             deleteTool(rt.guard, {
@@ -136,7 +145,20 @@ export class AgentService {
         model,
         maxSteps: this.cfg.maxSteps,
         signal: conv.abort.signal,
+        rules: planOnly ? [PLAN_RULE] : [],
         approve: async (req) => {
+          const mode = modeNow();
+          if (mode === "plan") {
+            this.audit.record("mode_refused", { ...base, tool: req.tool, args: req.args, mode });
+            return { refused: "the conversation was switched to Plan only, so nothing may be changed" };
+          }
+          const risk = riskOf({ name: req.tool, writes: true }, { undo: undo.available });
+          if (!needsApproval(mode, risk)) {
+            this.audit.record("auto_approved", { ...base, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
+            const what = req.preview ? `${req.preview.action} ${req.preview.target}` : req.tool;
+            step({ kind: "auto", step: req.step, tool: req.tool, text: `${what}: ran without asking (${MODE_LABELS[mode]}).` });
+            return true;
+          }
           this.audit.record("approval_requested", { ...base, tool: req.tool, args: req.args, preview: req.preview });
           const outcome = await conv.requestApproval(req, undo.available ? { available: true } : { available: false, reason: undo.reason });
           this.audit.record("approval_answered", { ...base, tool: req.tool, args: req.args, outcome });

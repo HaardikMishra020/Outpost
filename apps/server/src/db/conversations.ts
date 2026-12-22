@@ -3,7 +3,7 @@
  * call, since the gateway keeps none) and the timeline the browser shows.
  */
 import type { Message } from "@outpost/agent";
-import type { ConversationSummary, ServerMessage, TokenUsage } from "@outpost/shared";
+import type { ConversationSummary, PermissionMode, ServerMessage, TokenUsage } from "@outpost/shared";
 import { nowIso, type Database } from "./database.js";
 
 type Row = {
@@ -18,9 +18,16 @@ type Row = {
   cached_tokens: number;
   created_at: string;
   updated_at: string;
+  mode: PermissionMode;
+  auto_until: string | null;
+  auto_return: PermissionMode | null;
 };
 
-export type StoredConversation = Omit<ConversationSummary, "busy"> & { userId: number };
+export type StoredConversation = Omit<ConversationSummary, "busy"> & {
+  userId: number;
+  /** The mode Auto switches back to when it ends. */
+  autoReturn: PermissionMode | null;
+};
 
 const toStored = (r: Row): StoredConversation => ({
   id: r.id,
@@ -31,6 +38,9 @@ const toStored = (r: Row): StoredConversation => ({
   createdAt: r.created_at,
   updatedAt: r.updated_at,
   tokens: { input: r.input_tokens, output: r.output_tokens, cached: r.cached_tokens },
+  mode: r.mode,
+  autoUntil: r.auto_until,
+  autoReturn: r.auto_return,
 });
 
 /** Only the newest entries of a long timeline are replayed. */
@@ -39,11 +49,20 @@ export const MAX_TIMELINE = 500;
 export class ConversationsRepo {
   constructor(private readonly d: Database) {}
 
-  create(id: string, userId: number, workspaceId: number, title: string, model: string): StoredConversation {
+  create(
+    id: string,
+    userId: number,
+    workspaceId: number,
+    title: string,
+    model: string,
+    mode: { mode: PermissionMode; autoUntil: string | null; autoReturn: PermissionMode | null },
+  ): StoredConversation {
     const t = nowIso();
     this.d.db
-      .prepare("INSERT INTO conversations (id, user_id, workspace_id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(id, userId, workspaceId, title, model, t, t);
+      .prepare(
+        "INSERT INTO conversations (id, user_id, workspace_id, title, model, mode, auto_until, auto_return, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(id, userId, workspaceId, title, model, mode.mode, mode.autoUntil, mode.autoReturn, t, t);
     return this.get(id)!;
   }
 
@@ -87,6 +106,25 @@ export class ConversationsRepo {
 
   setModel(id: string, model: string) {
     this.d.db.prepare("UPDATE conversations SET model = ?, updated_at = ? WHERE id = ?").run(model, nowIso(), id);
+  }
+
+  setMode(id: string, m: { mode: PermissionMode; autoUntil: string | null; autoReturn: PermissionMode | null }) {
+    this.d.db.prepare("UPDATE conversations SET mode = ?, auto_until = ?, auto_return = ? WHERE id = ?").run(m.mode, m.autoUntil, m.autoReturn, id);
+  }
+
+  /** Conversations in Auto whose time is up. */
+  autoEnded(nowIsoStr: string): { id: string; userId: number }[] {
+    return (
+      this.d.db.prepare("SELECT id, user_id FROM conversations WHERE mode = 'auto' AND (auto_until IS NULL OR auto_until <= ?)").all(nowIsoStr) as {
+        id: string;
+        user_id: number;
+      }[]
+    ).map((r) => ({ id: r.id, userId: r.user_id }));
+  }
+
+  /** Conversations of a workspace, for lowering their modes when the workspace's limit drops. */
+  inWorkspace(workspaceId: number): StoredConversation[] {
+    return (this.d.db.prepare("SELECT * FROM conversations WHERE workspace_id = ?").all(workspaceId) as Row[]).map(toStored);
   }
 
   touch(id: string) {

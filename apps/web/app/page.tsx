@@ -1,12 +1,12 @@
 "use client";
 
-import type { ChangedFile, Step } from "@outpost/shared";
+import type { ChangedFile, PermissionMode, Step } from "@outpost/shared";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { FilesPanel } from "./FilesPanel";
 import { Beacon, FileIcon, FolderIcon, MenuIcon, SearchIcon, SendIcon, UndoIcon, WandIcon } from "./icons";
 import { Nav } from "./Nav";
 import { Select } from "./Select";
-import { api, formatTokens, useOutpost, type Approval } from "./useOutpost";
+import { api, formatTokens, modeAllowed, useOutpost, type Approval } from "./useOutpost";
 
 const EXAMPLES = [
   { text: "What is in the folder?", icon: <FolderIcon size={22} /> },
@@ -23,7 +23,19 @@ const STEP_ICON: Record<Step["kind"], string> = {
   blocked: "⛔",
   invalid_reply: "↻",
   retry: "↻",
+  auto: "»",
+  mode: "◆",
 };
+
+const MODE_INFO: Record<PermissionMode, { label: string; hint: string }> = {
+  plan: { label: "Plan only", hint: "Reads, then proposes a plan; changes nothing" },
+  ask: { label: "Ask every time", hint: "Asks before every change" },
+  risky: { label: "Ask for risky only", hint: "Asks for deletes and changes that can't be undone" },
+  auto: { label: "Auto", hint: "Runs without asking, then switches back" },
+};
+
+/** Minutes until Auto ends, at least 1. */
+const minutesLeft = (iso: string | null) => (iso ? Math.max(1, Math.ceil((Date.parse(iso) - Date.now()) / 60_000)) : 0);
 
 export default function Home() {
   const o = useOutpost();
@@ -56,6 +68,35 @@ export default function Home() {
   }, [o.items.length]);
 
   const canSend = o.connection === "open" && !o.busy && text.trim().length > 0;
+
+  // Re-render every 15 s while in Auto, so the time left stays current.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (o.mode.mode !== "auto" || !o.mode.autoUntil) return;
+    const t = setInterval(() => tick((n) => n + 1), 15_000);
+    return () => clearInterval(t);
+  }, [o.mode.mode, o.mode.autoUntil]);
+
+  const max = o.workspace?.maxMode ?? "ask";
+  const notAllowed = "Not allowed in this workspace (an admin sets the limit)";
+  const inAuto = o.mode.mode === "auto";
+  const modeValue = inAuto ? (o.current ? "auto" : `auto:${"minutes" in o.mode ? o.mode.minutes : 30}`) : o.mode.mode;
+  const modeOptions = [
+    ...(["plan", "ask", "risky"] as const).map((m) => ({
+      value: m,
+      label: MODE_INFO[m].label,
+      hint: modeAllowed(m, max) ? MODE_INFO[m].hint : notAllowed,
+      disabled: !modeAllowed(m, max),
+    })),
+    // While Auto runs in a conversation, it shows with its time left; picking a duration starts it again.
+    ...(inAuto && o.current ? [{ value: "auto", label: `Auto · ${minutesLeft(o.mode.autoUntil)} min left`, hint: MODE_INFO.auto.hint }] : []),
+    ...[15, 30, 60].map((n) => ({
+      value: `auto:${n}`,
+      label: `Auto for ${n === 60 ? "1 hour" : `${n} minutes`}`,
+      hint: modeAllowed("auto", max) ? MODE_INFO.auto.hint : notAllowed,
+      disabled: !modeAllowed("auto", max),
+    })),
+  ];
   const submit = () => {
     if (!canSend) return;
     if (o.instruct(text.trim())) setText("");
@@ -189,6 +230,11 @@ export default function Home() {
               {o.workspace.mode === "read" ? "Read only" : "Can change files"}
             </span>
           )}
+          {o.current && o.workspace?.mode === "write" && o.mode.mode === "auto" && (
+            <span className="badge warn" title="Changes run without asking until then; blocked actions still never run">
+              Auto · {minutesLeft(o.mode.autoUntil)} min left
+            </span>
+          )}
           <span className="spacer" />
           <span className="status" title={o.gateway?.reason ?? undefined}>
             <span className={`dot ${gatewayState}`} />
@@ -268,7 +314,15 @@ export default function Home() {
                   {o.workspace ? (
                     <>
                       Outpost works only inside <strong>{o.workspace.name}</strong>
-                      {o.workspace.mode === "read" ? ", which is read only." : " and asks before changing anything."}
+                      {o.workspace.mode === "read"
+                        ? ", which is read only."
+                        : o.mode.mode === "ask"
+                          ? " and asks before changing anything."
+                          : o.mode.mode === "plan"
+                            ? ". In Plan only it reads and proposes; it changes nothing."
+                            : o.mode.mode === "auto"
+                              ? ". In Auto it changes files without asking; every change can still be undone."
+                              : ". It asks before deleting, or before anything that can't be undone."}
                     </>
                   ) : (
                     "Outpost works only inside its workspace."
@@ -373,6 +427,27 @@ export default function Home() {
             <div className="bar">
               <span className="hint">Enter to send, Shift+Enter for a new line. What you send is kept on the AI gateway for 30 days.</span>
               <div className="controls">
+                {o.workspace?.mode === "write" && (
+                  <span
+                    title={
+                      o.current
+                        ? "When this conversation asks before changing files. Applies from the next step."
+                        : "When the new conversation asks before changing files"
+                    }
+                  >
+                    <Select
+                      label="Permission mode"
+                      className="model mode-pick"
+                      value={modeValue}
+                      onChange={(v) => {
+                        const [mode, minutes] = v.split(":");
+                        o.setMode(mode as PermissionMode, minutes ? Number(minutes) : undefined);
+                      }}
+                      disabled={o.connection !== "open"}
+                      options={modeOptions}
+                    />
+                  </span>
+                )}
                 {o.models && o.model && (
                   <span title={o.current ? "Model for this conversation, from the next instruction on" : "Model for the new conversation"}>
                     <Select
