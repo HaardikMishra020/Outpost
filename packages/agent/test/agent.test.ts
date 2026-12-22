@@ -178,6 +178,25 @@ describe("agent loop", () => {
     expect(content.match(/>>>/g)).toHaveLength(2); // the header's mention and the real closing fence only
   });
 
+  it("ends the task when a tool says so, without asking the AI again", async () => {
+    const tool = defineTool({
+      name: "remove_and_copy",
+      description: "test",
+      input: z.object({}),
+      writes: false,
+      run: async () => ({ ok: false, text: "failed", stopTask: "It failed after deleting things. Check, then tell me how to go on." }),
+    });
+    const { result, requests, events } = await run([call("remove_and_copy", {}), call("remove_and_copy", {})], { tools: [tool] });
+    expect(result).toMatchObject({ status: "stopped", reason: "repeat", message: "It failed after deleting things. Check, then tell me how to go on." });
+    expect(requests).toHaveLength(1);
+    expect(events.some((e) => e.type === "stopped")).toBe(true);
+  });
+
+  it("tells the AI to stop after a failed delete rather than guess", async () => {
+    const { requests } = await run([finish("ok")]);
+    expect(requests[0].instructions).toMatch(/If a command that deletes or moves things fails, stop/);
+  });
+
   it("keeps the conversation for the next instruction", async () => {
     const first = await run([finish("Hello.")]);
     const { requests } = await run([finish("Again.")], { history: first.result.history, instruction: "and again" });

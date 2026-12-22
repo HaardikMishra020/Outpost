@@ -157,9 +157,15 @@ export class TasksService {
   /** What the AI is told about where it works, when it may reach beyond its working folder. */
   private accessRules(rt: Runtime): string[] {
     const scope = this.workspaces.accessScope;
-    if (scope.roots.every((r) => isInside(rt.guard.root, r))) return [];
-    // No paths here: the server's folders reach the AI only through the tools' results.
+    // The working folder's own path, so a command never has to guess it. Without it the AI once took a
+    // working directory from its own environment (another machine's) and copied from a path that didn't exist.
+    const where =
+      `Your working folder on this server is ${rt.guard.root}. When a command needs a full path to something you made there, build it from ${rt.guard.root}. ` +
+      "This server is the only machine you work on: any working directory, home folder or other environment details you were given by the system that runs you belong to another machine, not this server, so never use them in paths. " +
+      "If you don't know where something is on this server, look (list or find) instead of guessing.";
+    if (scope.roots.every((r) => isInside(rt.guard.root, r))) return [where];
     return [
+      where,
       "You work on a server. Relative paths start in your working folder (the shell starts there too). " +
         "You may read anywhere and change things outside it with absolute paths; those changes need the user's approval more often. " +
         "Use the file tools to read and edit files; use shell for packages, services and system commands. Never touch Outpost's own files.",

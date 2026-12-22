@@ -14,6 +14,8 @@ export type ToolResult = {
   text: string;
   /** From command tools: the agent's own record of the run, for proof when the task finishes. */
   command?: import("./long-tasks.js").CommandRecord;
+  /** Ends the task after this result, with this message to the user (e.g. a failed command that had already deleted something). */
+  stopTask?: string;
 };
 
 /**

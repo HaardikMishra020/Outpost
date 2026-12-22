@@ -164,6 +164,7 @@ export function buildInstructions(tools: AgentTool[], extraRules: string[] = [])
     "- When asked for a program, write code that does the work itself when run (e.g. reads the folders); never paste in results you looked up.",
     "- When you ran code, finish only after the last run worked, and say what it printed. If it can't be made to work, say so plainly.",
     "- If the same step keeps failing, stop and ask the user rather than repeating it.",
+    "- If a command that deletes or moves things fails, stop and tell the user what it removed; never try again with a guessed path.",
     ...extraRules.map((r) => `- ${r}`),
     "",
     "Tools:",
@@ -293,6 +294,8 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
       if (call.ran) {
         if (call.ran.command) proof.ran(step, call.ran.command);
         else if (call.ran.writes && call.ran.ok) proof.changed(call.ran.tool);
+        // The tool says no more guessing: e.g. a command deleted something, then failed.
+        if (call.ran.stopTask) return stop(step, "repeat", "a command failed after deleting or moving things", call.ran.stopTask);
         const repeat = watch.see(call.ran.tool, call.ran.args, call.ran.ok, call.ran.text);
         if (repeat) {
           return stop(
@@ -387,11 +390,11 @@ async function runToolCall(
   }
   return {
     feedback: toolResultMessage(tool.name, result.ok, result.text),
-    ran: { tool: tool.name, args: args.data, ok: result.ok, text: result.text, writes: tool.writes, command: result.command },
+    ran: { tool: tool.name, args: args.data, ok: result.ok, text: result.text, writes: tool.writes, command: result.command, stopTask: result.stopTask },
   };
 }
 
 type ToolCallOutcome = {
   feedback: string;
-  ran: { tool: string; args: unknown; ok: boolean; text: string; writes: boolean; command?: CommandRecord };
+  ran: { tool: string; args: unknown; ok: boolean; text: string; writes: boolean; command?: CommandRecord; stopTask?: string };
 };

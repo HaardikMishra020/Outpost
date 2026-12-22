@@ -9,7 +9,7 @@ import path from "node:path";
 import { PathGuard, RuleSet, type AccessScope } from "@outpost/agent";
 import { describe, expect, it } from "vitest";
 import { AuditService } from "../src/audit.service.js";
-import { findShell, shellTool } from "../src/commands/shell-tool.js";
+import { findShell, missingSources, removingParts, shellTool } from "../src/commands/shell-tool.js";
 import { loadConfig, type AgentConfig } from "../src/config.js";
 import { Database } from "../src/db/database.js";
 import { AgentStore } from "../src/db/store.js";
@@ -171,5 +171,68 @@ describe("the shell tool", async () => {
     } finally {
       delete process.env.AI_GATEWAY_KEY;
     }
+  });
+});
+
+describe("paths that aren't there, and lines that remove things", async () => {
+  const shell = await findShell("auto");
+  const slash = (p: string) => p.split(path.sep).join("/");
+
+  it("finds a copy's missing sources, and whether an earlier part could make them", () => {
+    const base = tmp();
+    fs.mkdirSync(path.join(base, "site"));
+    fs.writeFileSync(path.join(base, "a.conf"), "x");
+    const b = slash(base);
+    // What happened on EC2: a guessed path from another machine, after an rm of the destination.
+    expect(missingSources(`rm -rf ${b}/html && cp -r /home/ai-route/work/x/site ${b}/html`, base, base)).toEqual([
+      { program: "cp", path: path.resolve("/home/ai-route/work/x/site"), mayBeMade: false },
+    ]);
+    expect(missingSources(`sudo cp -r site ${b}/html`, base, base)).toEqual([]);
+    // Made earlier in the line: only a warning.
+    expect(missingSources("mkdir -p out && cp out/x y", base, base)).toEqual([{ program: "cp", path: path.join(base, "out", "x"), mayBeMade: true }]);
+    // Option values and the -t destination are not sources.
+    expect(missingSources(`install -m 644 -o root a.conf ${b}/b.conf`, base, base)).toEqual([]);
+    expect(missingSources(`cp -t ${b}/nowhere a.conf`, base, base)).toEqual([]);
+    expect(missingSources("rsync -a -e ssh site/ host:/srv/site", base, base)).toEqual([]);
+    expect(missingSources("cp missing.txt b.txt", base, base)).toEqual([{ program: "cp", path: path.join(base, "missing.txt"), mayBeMade: false }]);
+    // cd moves where relative sources are looked for.
+    expect(missingSources(`cd ${b}/site && cp ../a.conf x`, base, base)).toEqual([]);
+    // Globs and variables are left alone.
+    expect(missingSources("cp nothing* x && cp $SRC y", base, base)).toEqual([]);
+  });
+
+  it("names the parts that delete or move things", () => {
+    expect(removingParts("rm -rf /var/www/html && cp -r a /var/www/html")).toEqual(["rm -rf /var/www/html"]);
+    expect(removingParts("sudo mv a b; ls")).toEqual(["sudo mv a b"]);
+    expect(removingParts("cp a b && ls")).toEqual([]);
+  });
+
+  it.skipIf(!shell.path)("refuses a copy from a path that isn't there before anything runs, and stops the task when a removing line fails", async () => {
+    const base = tmp();
+    const work = path.join(base, "work");
+    const html = path.join(base, "html");
+    fs.mkdirSync(work);
+    fs.mkdirSync(html);
+    fs.writeFileSync(path.join(html, "index.html"), "keep me");
+    const scope: AccessScope = { roots: [base], floor: [], secretsAllowed: [] };
+    const guard = await PathGuard.create(work, scope, null);
+    const tool = shellTool({ shell: shell.path!, guard, scope, rules: () => new RuleSet([]), home: base, maxSeconds: 30, user: "test" });
+
+    const guessed = `rm -rf ${slash(html)} && cp -r /home/ai-route/work/x/site ${slash(html)}`;
+    expect(await tool.preview!({ command: guessed, cwd: "." })).toMatchObject({ ok: false, reason: expect.stringMatching(/does not exist on this server; nothing was run/) });
+    expect((await tool.run({ command: guessed, cwd: "." })).text).toMatch(/^Refused/);
+    expect(fs.readFileSync(path.join(html, "index.html"), "utf8")).toBe("keep me");
+
+    // An earlier part might make it: asked, with the warning on the card.
+    const made = await tool.preview!({ command: "mkdir -p out && cp out/x y", cwd: "." });
+    expect(made).toMatchObject({ ok: true, warning: expect.stringMatching(/does not exist yet/) });
+    expect((made as { detail: string }).detail).toMatch(/⚠ cp reads .*out.x, which does not exist yet/);
+
+    // A removing line that fails ends the task; one that only fails doesn't.
+    fs.writeFileSync(path.join(work, "old.txt"), "x");
+    const failed = await tool.run({ command: "rm -f old.txt && false", cwd: "." });
+    expect(failed.ok).toBe(false);
+    expect(failed.stopTask).toMatch(/deletes or moves things \(rm -f old.txt\).*stopped here/);
+    expect((await tool.run({ command: "ls nothing-here", cwd: "." })).stopTask).toBeUndefined();
   });
 });

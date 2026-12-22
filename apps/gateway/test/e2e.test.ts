@@ -558,6 +558,9 @@ describe("Outpost server end to end", () => {
     await s.send({ type: "instruction", text: "Delete old", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", 0);
     expect(gatewayCalls[callsBefore].instructions).toContain("- delete_path{");
+    // The AI is told the working folder's real path, and to ignore other machines' details.
+    expect(gatewayCalls[callsBefore].instructions).toContain(`Your working folder on this server is ${fs.realpathSync.native(root)}.`);
+    expect(gatewayCalls[callsBefore].instructions).toMatch(/belong to another machine, not this server/);
     expect(approval.preview).toMatchObject({ action: "Delete folder", target: "old", warning: "Deletes 1 file and 1 folder inside it." });
     expect(approval.undo).toEqual({ available: true });
     expect(fs.existsSync(path.join(root, "old", "notes.md"))).toBe(true); // nothing before approval
@@ -1484,7 +1487,11 @@ describe("Outpost server end to end", () => {
   it("sent the gateway nothing but the conversation", () => {
     const first = gatewayCalls[0];
     expect(Object.keys(first).sort()).toEqual(["input", "instructions", "job", "model", "output_schema"]);
-    expect(JSON.stringify(gatewayCalls)).not.toContain(root); // no local paths
+    // No local paths, except the working folder's own, named once in the instructions so commands never guess it.
+    const real = fs.realpathSync.native(root);
+    for (const c of gatewayCalls) expect(c.instructions.split(real).length - 1).toBeLessThanOrEqual(2);
+    const rest = JSON.stringify(gatewayCalls.map((c) => ({ ...c, instructions: c.instructions.split(real).join("<working folder>") })));
+    for (const p of new Set([root, real, path.dirname(root), path.dirname(real)])) expect(rest).not.toContain(p.length > 3 ? p : "\0");
   });
 
   it("wrote the audit logs: who asked and approved on the gateway, what ran on the agent", () => {
