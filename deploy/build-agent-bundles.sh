@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the prebuilt agent bundles that the gateway hands out to servers
-# (curl -fsSL https://<gateway>/install-agent.sh | sudo bash -s -- --code ...).
+# (sudo bash -c "$(curl -fsSL https://<gateway>/install-agent.sh)" install-agent --code ...).
 #
 #   pnpm install --frozen-lockfile && pnpm -r build
 #   ./deploy/build-agent-bundles.sh [out-dir]          (default: dist-bundles)

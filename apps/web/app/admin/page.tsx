@@ -292,7 +292,7 @@ function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: 
               It installs git, python3-venv and bubblewrap, downloads agent {data.install?.version} with its own Node.js from this gateway, checks its
               SHA-256, asks for the server&rsquo;s AI gateway key, starts the agent as a service and enrols it, then prints a code to add your passkey
               for approvals on this server. To read it first: download <code>{data.install?.origin}/install-agent.sh</code>, read it, then run{" "}
-              <code>sudo bash install-agent.sh --code …</code>. The same command updates the agent later; <code>--uninstall</code> removes it.
+              <code>sudo bash install-agent.sh --code …</code>. The same command updates the agent later; with <code>--uninstall</code> in place of <code>--code …</code> it removes it.
             </p>
           ) : (
             <p className="muted small">

@@ -850,7 +850,7 @@ describe("the one-line agent install", () => {
     expect(text).not.toMatch(/@(GATEWAY|VERSION|FILE_X64|SHA_X64|FILE_ARM64|SHA_ARM64)@/);
     // The whole script runs only once it has all arrived.
     expect(text.trimEnd().endsWith('main "$@"')).toBe(true);
-    expect(bundles.command("outpost1.abc_-", "ana")).toBe("curl -fsSL https://outpost.example.com/install-agent.sh | sudo bash -s -- --code outpost1.abc_- --passkey-user ana");
+    expect(bundles.command("outpost1.abc_-", "ana")).toBe('sudo bash -c "$(curl -fsSL https://outpost.example.com/install-agent.sh)" install-agent --code outpost1.abc_- --passkey-user ana');
   });
 
   it("refuses a manifest with odd names or hashes, and an address that could break out of the script", () => {

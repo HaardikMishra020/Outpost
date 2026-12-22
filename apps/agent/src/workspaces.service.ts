@@ -421,7 +421,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     if (workspace.commands && workspace.mode === "write" && this.sandbox?.available) {
       // Checked again here: the agent's own list may have shrunk since the admin saved it.
       const hosts = workspace.commandHosts.filter((h) => this.cfg.commandHosts.includes(h) || (!h.startsWith(".") && hostAllowed(h, this.cfg.commandHosts)));
-      commands = { sandbox: this.sandbox, guard, hosts, maxSeconds: this.cfg.commandMaxSeconds };
+      commands = { sandbox: this.sandbox, guard, hosts, maxSeconds: this.cfg.commandMaxSeconds, shell: !!this.shell.path };
       tools = [...tools, checkEnvironmentTool(commands), runCommandTool(commands)];
     }
     if (workspace.commands && workspace.mode === "write" && this.shell.path) {

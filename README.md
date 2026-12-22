@@ -301,7 +301,7 @@ Two parts, usually on two machines:
 - **The gateway** (website, sign-in, admin, the agents' link) on one machine, e.g. an EC2 instance, installed from the source with `deploy/install.sh`. It runs as the limited user `outpost` in a sandboxed service, behind Caddy for HTTPS.
 - **An agent** on each server Outpost works on, installed with **one command** copied from the gateway's admin page. It runs as root with broad access narrowed by permissions (see "Access and rules").
 
-Tested on Ubuntu 24.04 in containers running real systemd: a gateway installed from source and an agent installed with the one-line command from it, on two machines (see "Rehearsal" below).
+Tested on Ubuntu 24.04 in containers running real systemd: a gateway installed from source and an agent installed with the one-line command from it, on two machines (see "Rehearsal" below). An agent also runs on an EC2 instance with Ubuntu 26.04 (kernel 7.0), installed with the one-line command from a gateway on a laptop over an SSH tunnel (`ssh -R 127.0.0.1:3000:127.0.0.1:3000 -R 127.0.0.1:3001:127.0.0.1:3001 …`; the laptop then runs only the gateway, `pnpm start:gateway`, since the enrolled server replaces its own agent).
 
 ### The gateway (EC2)
 
@@ -347,7 +347,7 @@ Agents don't go through Caddy: they dial `wss://<domain>:3001/agent` straight to
 On the admin page, **Server → Add a server**: name it, confirm, and copy the command it shows. On the server (Linux with systemd, x86_64 or arm64):
 
 ```bash
-curl -fsSL https://outpost.example.com/install-agent.sh | sudo bash -s -- --code <one-time code> --passkey-user <you>
+sudo bash -c "$(curl -fsSL https://outpost.example.com/install-agent.sh)" install-agent --code <one-time code> --passkey-user <you>
 ```
 
 The script comes from the gateway with its address and each bundle's SHA-256 written in. It:
@@ -358,9 +358,9 @@ The script comes from the gateway with its address and each bundle's SHA-256 wri
 4. installs to `/opt/outpost/agent` with the `outpost-agent` service and helper, enrols with the one-time code (it checks the gateway's CA fingerprint first), starts it and waits until it is connected, putting the previous version back if the new one doesn't start;
 5. prints a one-time code for `--passkey-user` to add a passkey for approvals on this server (Account → Passkeys for approvals).
 
-Everything is inside one function called on the last line, so a download cut off halfway runs nothing. To read it first: `curl -fsSL https://<domain>/install-agent.sh -o install-agent.sh`, read it, then `sudo bash install-agent.sh --code …`.
+The whole script is downloaded before `bash` starts (not piped into it, which on Ubuntu 26.04 freezes the key prompt under `sudo`), and everything is inside one function called on the last line, so a download cut off halfway runs nothing. To read it first: `curl -fsSL https://<domain>/install-agent.sh -o install-agent.sh`, read it, then `sudo bash install-agent.sh --code …`.
 
-Options: `--scope /srv,/var/www` (what the agent may reach; default `/`), `--workspace <folder>` (the first working folder; default `/srv/outpost`), `--key-file`, `--no-packages`, `--replace` (enrol again after a revoke). **Update:** run the same command again (settings, data and enrolment stay; the used code is ignored). **Remove:** `… | sudo bash -s -- --uninstall` (add `--purge` to delete its data too), then revoke it on the admin page.
+Options: `--scope /srv,/var/www` (what the agent may reach; default `/`), `--workspace <folder>` (the first working folder; default `/srv/outpost`), `--key-file`, `--no-packages`, `--replace` (enrol again after a revoke). **Update:** run the same command again (settings, data and enrolment stay; the used code is ignored). **Remove:** the same command with `--uninstall` in place of `--code …` (add `--purge` to delete its data too), then revoke it on the admin page.
 
 | Path | What |
 | --- | --- |

@@ -45,8 +45,9 @@ ReadOnlyPaths=/opt/outpost /etc/outpost
 ReadOnlyPaths=-/etc/systemd/system/outpost.service -/etc/systemd/system/outpost-agent.service -/usr/local/sbin/outpost-admin -/usr/local/sbin/outpost-agent
 IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 LockPersonality=yes
+# Not ProtectKernelLogs: on newer kernels (Ubuntu 26.04's 7.0) the /proc it hides parts of stops the
+# command sandbox (bubblewrap) from mounting its own /proc, which turns commands off.
 
 # Limits, so a runaway can't take the machine down. They include every command
 # the agent runs (apt and builds included, so they are larger than before).

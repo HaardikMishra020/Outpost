@@ -19,6 +19,8 @@ export type CommandContext = {
   hosts: string[];
   /** The longest a command may run. */
   maxSeconds: number;
+  /** The workspace also has the shell tool, which runs on the server itself (and can install system packages). */
+  shell?: boolean;
 };
 
 const DEFAULT_SECONDS = 120;
@@ -201,7 +203,11 @@ export function checkEnvironmentTool(ctx: CommandContext) {
           lines.push(`${label}: could not check (${String(err).slice(0, 100)})`);
         }
       }
-      lines.push("System packages can't be installed from here: if something is missing, tell the user what an admin should install.");
+      lines.push(
+        ctx.shell
+          ? "System packages: install a missing one with the shell tool (e.g. apt-get install -y <name>). It runs on the server itself, not in this sandbox, and asks the user first; once installed, run_command can use it."
+          : "System packages can't be installed from here: if something is missing, tell the user what an admin should install.",
+      );
       return { ok: true, text: lines.join("\n") };
     },
   }) as AgentTool;

@@ -3,7 +3,7 @@
 # Outpost gateway at @GATEWAY@, which fills in its address and the SHA-256 of
 # each bundle. Copy the command from the admin page (Server card):
 #
-#   curl -fsSL @GATEWAY@/install-agent.sh | sudo bash -s -- --code <one-time code>
+#   sudo bash -c "$(curl -fsSL @GATEWAY@/install-agent.sh)" install-agent --code <one-time code>
 #
 # Or download it, read it, then run it:
 #
@@ -119,7 +119,7 @@ main() {
   done
 
   # ---------- checks ----------
-  [ "$(id -u)" = 0 ] || die "run it as root: ... | sudo bash -s -- ..."
+  [ "$(id -u)" = 0 ] || die "run it as root: sudo bash -c \"\$(curl -fsSL $GATEWAY/install-agent.sh)\" install-agent ..."
   [ "$(uname -s)" = Linux ] || die "the agent runs on Linux"
   [ -d /run/systemd/system ] || die "the agent needs systemd"
   if [ "$remove" = 1 ]; then uninstall "$purge"; return; fi
@@ -271,7 +271,7 @@ ENV
   say "Done: Outpost agent $VERSION"
   note "Settings: $ENV_FILE   Data: $DATA   Audit log: $LOGS/audit.jsonl"
   note "Helper: sudo outpost-agent status | logs | passkey-code <user> | passkeys"
-  note "Update: run the same command again. Remove: ... | sudo bash -s -- --uninstall"
+  note "Update: run the same command again. Remove: the same with --uninstall instead of --code ..."
 }
 
 main "$@"

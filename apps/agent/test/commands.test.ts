@@ -120,6 +120,10 @@ describe.skipIf(!hasPython)("run_command without a sandbox (development setting)
     expect(r.text).toMatch(/Python: Python 3\./);
     expect(r.text).toContain("Network for commands: not limited (no sandbox on this server)");
     expect(r.text).toContain("Sandbox: none");
+    expect(r.text).toContain("System packages can't be installed from here");
+    // With the shell tool, it says how to install one instead.
+    const withShell = await checkEnvironmentTool({ sandbox, guard, hosts: [], maxSeconds: 30, shell: true }).run({});
+    expect(withShell.text).toContain("install a missing one with the shell tool");
   });
 });
 
