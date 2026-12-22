@@ -57,6 +57,7 @@ describe("trusted passkeys", () => {
     const cfg = {
       ...loadConfig({ AI_GATEWAY_KEY: "air_x", OUTPOST_ALLOWED_ROOT: path.join(dir, "sandbox"), OUTPOST_AGENT_DB: ":memory:" }),
       auditLog: path.join(dir, "audit.jsonl"),
+      signedApprovals: true, // these test the passkey path; servers turn it on with OUTPOST_SIGNED_APPROVALS=required
       ...over,
     } as AgentConfig;
     const store = new AgentStore(new Database(":memory:"));
@@ -125,9 +126,10 @@ describe("trusted passkeys", () => {
     expect(svc.autoAllowedUntil("ana", 1)).toBe("unlimited");
   });
 
-  it("settings: signing is on by default; origins must be https or localhost", () => {
+  it("settings: approvals are a click by default, passkeys when required; origins must be https or localhost", () => {
     const env = { AI_GATEWAY_KEY: "air_x", OUTPOST_ALLOWED_ROOT: path.join(os.tmpdir(), "x") };
-    expect(loadConfig(env)).toMatchObject({ signedApprovals: true, approvalOrigins: ["http://localhost:3000"] });
+    expect(loadConfig(env)).toMatchObject({ signedApprovals: false, approvalOrigins: ["http://localhost:3000"] });
+    expect(loadConfig({ ...env, OUTPOST_SIGNED_APPROVALS: "required" }).signedApprovals).toBe(true);
     expect(loadConfig({ ...env, OUTPOST_SIGNED_APPROVALS: "off" }).signedApprovals).toBe(false);
     expect(() => loadConfig({ ...env, OUTPOST_SIGNED_APPROVALS: "maybe" })).toThrow();
     expect(loadConfig({ ...env, OUTPOST_APPROVAL_ORIGINS: "https://outpost.example.com/, http://localhost:3000" }).approvalOrigins).toEqual([

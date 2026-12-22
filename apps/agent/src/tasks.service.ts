@@ -4,7 +4,7 @@
  * approvals through the gateway, and a full audit trail here on the server.
  *
  * The gateway stores the conversation and passes approvals on; this agent
- * decides what may run. With signed approvals (the default), a change that
+ * decides what may run. With signed approvals (OUTPOST_SIGNED_APPROVALS=required), a change that
  * waits for approval runs only when a passkey this server trusts signed that
  * request, and Auto runs only while a passkey's signed grant lasts; otherwise
  * it works as "Ask for risky only". Every change is checked again here: risk

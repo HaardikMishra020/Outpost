@@ -158,7 +158,7 @@ export class AdminController {
     const { session, data } = await this.authorize(req, NewAgent, body);
     const { agentId, code } = this.link.createEnrolment(data.name);
     this.audit.record("admin_agent_code_created", { user: session.user, agent: agentId, name: data.name });
-    return { agentId, code, minutes: this.cfg.enrolMinutes, command: this.bundles.manifest() ? this.bundles.command(code, session.user) : null };
+    return { agentId, code, minutes: this.cfg.enrolMinutes, command: this.bundles.manifest() ? this.bundles.command(code) : null };
   }
 
   @Post("agents/:id/revoke")

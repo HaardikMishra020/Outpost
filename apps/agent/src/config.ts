@@ -57,7 +57,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   // This agent's private key and certificate, and the gateway's CA. In the hard floor.
   const identityDir = path.resolve(env.OUTPOST_AGENT_IDENTITY_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "identity"));
   const gatewayLink = env.OUTPOST_GATEWAY_LINK?.trim() || null;
-  const signedSetting = (env.OUTPOST_SIGNED_APPROVALS?.trim() || "required").toLowerCase();
+  const signedSetting = (env.OUTPOST_SIGNED_APPROVALS?.trim() || "off").toLowerCase();
   if (signedSetting !== "required" && signedSetting !== "off") throw new Error('OUTPOST_SIGNED_APPROVALS must be "required" or "off".');
   const signed = signedSetting === "required";
   const approvalOrigins = (env.OUTPOST_APPROVAL_ORIGINS?.trim() || "http://localhost:3000")
@@ -141,8 +141,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     /** How often the agent pings the gateway; no answer, and it reconnects. */
     linkHeartbeatMs: Number(env.OUTPOST_LINK_HEARTBEAT_MS ?? 15_000),
     /**
-     * Changes waiting for approval, and Auto, need a passkey this server trusts (default).
-     * "off" lets the gateway's word be enough, as before step 4.
+     * "off" (default): approving is a click in the browser; the gateway's word is enough.
+     * "required": changes waiting for approval, Auto and loosening rules need a passkey this server trusts.
      */
     signedApprovals: signed,
     /** The pages (origins) passkey signatures may come from: where people use Outpost in a browser. */

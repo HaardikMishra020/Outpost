@@ -79,9 +79,11 @@ Each conversation has a mode, picked next to the model in the message box. It ap
 - Admins set a **permission limit** per workspace (Ask every time, Ask for risky only, or Auto allowed); users can pick any mode up to it. New workspaces get Ask for risky only. Lowering the limit lowers every conversation above it straight away, with a note in each.
 - Mode changes, Auto ending, and the limit lowering a conversation are all noted in the conversation and the audit log.
 
-## Approvals with passkeys
+## Approvals: a click, or your passkey
 
-Approving a change, and turning on Auto, need your **passkey** (fingerprint, face or device PIN). The server's agent keeps the passkeys it trusts and checks every signature itself, so the gateway in between can pass approvals on but can't make them.
+By default, approving a change is **a click** on the card, as in Claude Code, and Auto and rules need no more than that. The click goes through the gateway, so the gateway's word is enough: whoever controls the gateway, or a signed-in browser session, can approve on the server. With the gateway on your own machine (or behind password and 2FA), that is usually fine.
+
+For servers where it isn't, require a **passkey** (fingerprint, face or device PIN): set `OUTPOST_SIGNED_APPROVALS=required` in the server's settings and restart it, or install with `--passkey-user <you>`. Then approving a change, turning on Auto and loosening rules need your passkey's signature. The server's agent keeps the passkeys it trusts and checks every signature itself, so the gateway in between can pass approvals on but can't make them. To add a passkey:
 
 1. On the server, someone with access makes a one-time code for you: `pnpm passkey-code <username>` (it works once, for 15 minutes).
 2. In the browser, open **Account → Passkeys for approvals**, name the passkey and type the code. Your device makes the passkey; the code never leaves the browser (only an HMAC of it, tied to the new key, is sent), so a gateway that swapped in its own key couldn't use it.
@@ -90,7 +92,7 @@ Approving a change, and turning on Auto, need your **passkey** (fingerprint, fac
 - Without a passkey's grant, a conversation set to Auto runs as Ask for risky only, with a note. Ask for risky only itself needs no signature: what it runs without asking can be undone.
 - `pnpm passkeys` lists the trusted passkeys; `pnpm passkeys remove <id>` removes one (or **Remove** on the Account page). Removing one ends the Auto it granted.
 - The agent accepts signatures only from the addresses in `OUTPOST_APPROVAL_ORIGINS` (default `http://localhost:3000`). Passkeys need https, except on localhost.
-- `OUTPOST_SIGNED_APPROVALS=off` on the agent turns this off (the gateway's word is enough, as before).
+- `OUTPOST_SIGNED_APPROVALS=off` (the default) goes back to a click. Passkeys added earlier stay saved and are used again if it is set to `required`.
 - What it doesn't cover: the gateway also serves the page, so a gateway taken over could show one change and have you sign another. It stops approvals made without you, not a page that misleads you.
 
 ## Access and rules
@@ -101,7 +103,7 @@ Like a developer's own agent, Outpost starts with broad access and is narrowed b
 | --- | --- | --- |
 | **Never** | Outpost's own files: its code, settings, databases, keys, snapshots, audit logs, systemd units and the `outpost-admin` helper (`OUTPOST_FLOOR` adds more). Secrets: protected names (`.env`, keys), `/etc/shadow`, SSH host keys, TLS private keys, `/proc/*/environ`, `.aws`, `.kube`, `.docker`, `.netrc`, `.pgpass`... The cloud metadata service | Secrets only, by path, in the agent's settings (`OUTPOST_SECRETS_ALLOW`) |
 | **Always asks**, even in Auto | **Critical:** SSH access, sudoers, users and groups, PAM, `/etc/fstab`, the network and firewall, `/boot`, GRUB, `/dev`, `/proc`, `/sys`, rebooting, disks, and any command line Outpost can't check part by part (`$(...)`, backticks, loops, a variable as the program, piping into a shell, `eval`) | No |
-| **Rules** | The admins' allow / ask / deny rules (admin page, **Access and rules**): `Command(apt install *)`, `Write(/etc/nginx/**)`, `Read(/var/lib/postgresql/**)` (deny only), `Host(github.com)`. Deny beats ask beats allow; an allow only counts when it covers every part of the action, and never skips a critical one. The package mirrors, PyPI and npm come allowed | Adding an allow, or removing a deny or ask, needs the admin's passkey, checked on the agent |
+| **Rules** | The admins' allow / ask / deny rules (admin page, **Access and rules**): `Command(apt install *)`, `Write(/etc/nginx/**)`, `Read(/var/lib/postgresql/**)` (deny only), `Host(github.com)`. Deny beats ask beats allow; an allow only counts when it covers every part of the action, and never skips a critical one. The package mirrors, PyPI and npm come allowed | Admins only, with their password again; with passkeys required, adding an allow or removing a deny or ask also needs the admin's passkey, checked on the agent |
 | **Mode** | Each conversation's permission mode (above). Outside the working folder a change counts as risky | Up to the workspace's limit |
 
 - **Kept on the agent.** The rules live in `agent.db` and every change is in the agent's audit log. A gateway taken over could tighten them, never loosen them.
@@ -347,7 +349,7 @@ Agents don't go through Caddy: they dial `wss://<domain>:3001/agent` straight to
 On the admin page, **Server → Add a server**: name it, confirm, and copy the command it shows. On the server (Linux with systemd, x86_64 or arm64):
 
 ```bash
-sudo bash -c "$(curl -fsSL https://outpost.example.com/install-agent.sh)" install-agent --code <one-time code> --passkey-user <you>
+sudo bash -c "$(curl -fsSL https://outpost.example.com/install-agent.sh)" install-agent --code <one-time code>
 ```
 
 The script comes from the gateway with its address and each bundle's SHA-256 written in. It:
@@ -356,7 +358,7 @@ The script comes from the gateway with its address and each bundle's SHA-256 wri
 2. downloads the agent bundle for the server's CPU and checks its SHA-256 (nothing changes if it doesn't match);
 3. writes `/etc/outpost/agent.env` (root only, 0600) with the whole system as its scope and the gateway as the only place passkey signatures may come from. Nothing is asked: the server gets no AI key, because the gateway calls the AI for it;
 4. installs to `/opt/outpost/agent` with the `outpost-agent` service and helper, enrols with the one-time code (it checks the gateway's CA fingerprint first), starts it and waits until it is connected, putting the previous version back if the new one doesn't start;
-5. prints a one-time code for `--passkey-user` to add a passkey for approvals on this server (Account → Passkeys for approvals).
+5. leaves approvals as a click. With `--passkey-user <you>` it requires passkeys on this server instead, and prints a one-time code to add yours (Account → Passkeys for approvals).
 
 The whole script is downloaded before `bash` starts (not piped into it, which on Ubuntu 26.04 freezes the key prompt under `sudo`), and everything is inside one function called on the last line, so a download cut off halfway runs nothing. To read it first: `curl -fsSL https://<domain>/install-agent.sh -o install-agent.sh`, read it, then `sudo bash install-agent.sh --code …`.
 
@@ -411,7 +413,7 @@ docker run --rm outpost-linux-check
 
 - **Path guard inside every tool:** real paths only, so `..`, symlinks and junctions can't escape. Protected names are refused and hidden: `.env`, `.git`, `.ssh`, key files.
 - **Changes follow the permission mode;** risky ones (deleting, anything that can't be undone) ask unless the conversation is in Auto, which needs the workspace's limit to allow it. If the guard would refuse a write anyway, Outpost doesn't even ask.
-- **Approvals and Auto are signed** with the person's passkey and checked on the agent (WebAuthn: the agent's own challenge, the allowed origin and site, user verification, the counter). New passkeys need a one-time code made on the server (see "Approvals with passkeys").
+- **Approvals are a click by default**, so the gateway (and a signed-in session) can approve. With `OUTPOST_SIGNED_APPROVALS=required`, **approvals and Auto are signed** with the person's passkey and checked on the agent (WebAuthn: the agent's own challenge, the allowed origin and site, user verification, the counter). New passkeys need a one-time code made on the server (see "Approvals: a click, or your passkey").
 - **AI answers are validated.** Unknown tools and bad arguments are refused. Tool output goes back to the AI marked as data.
 - **Login:**
   - scrypt password hashes, stored in the database;
@@ -427,7 +429,7 @@ docker run --rm outpost-linux-check
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it, list its address in `OUTPOST_PUBLIC_ORIGINS` and set `OUTPOST_TRUST_PROXY=true`.
 - **On a Linux server:** the gateway as a limited user in a sandboxed service; the agent as root with read-only code and settings and no metadata service (see "Run on servers").
-- **Broad access, narrowed:** Outpost's own files and secrets are never touched, critical changes always ask, admins' rules are kept on the agent and loosening them needs a passkey (see "Access and rules").
+- **Broad access, narrowed:** Outpost's own files and secrets are never touched, critical changes always ask, admins' rules are kept on the agent and loosening them needs the password again (and a passkey where required; see "Access and rules").
 - **Audit logs:** the gateway's `logs/audit.jsonl` has who did what: every login, instruction, approval, result, undo, conversation created or deleted, model and mode change, file opened in the file browser, admin change, and the agent connecting or being refused. The agent's `logs/agent-audit.jsonl` has what ran: every instruction, AI answer, tool call, change made without asking, recorded change and undo. Both are among Outpost's own files, which the AI never reads or changes.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
 - **Commands:** off until an admin turns them on per workspace. System commands go through `shell`, each part of each line checked; project programs through `run_command`, one at a time with no shell, in a bubblewrap sandbox with no network except the sites allowed (see "Commands"). A file-type limit doesn't stop a command from writing other files.

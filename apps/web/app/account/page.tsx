@@ -72,11 +72,11 @@ function PasskeysCard({ user }: { user: string }) {
       <h2>Passkeys for approvals</h2>
       <p className="muted small">
         {data?.required === false
-          ? "The server doesn't ask for passkeys yet (OUTPOST_SIGNED_APPROVALS is off), so approvals work without one."
+          ? "Approving a change on this server is a click: no passkey needed. To require one, the server's admin sets OUTPOST_SIGNED_APPROVALS=required in its settings (or reinstalls with --passkey-user); then the agent itself checks your passkey's signature on every approval, so not even a gateway taken over could approve for you."
           : "The server only makes a change you approve, or runs Auto, when your passkey signed it (fingerprint, face or device PIN). The server's agent keeps these passkeys and checks each signature itself, so not even the gateway in between can approve for you."}
       </p>
       {error && <div className="banner bad">{error}</div>}
-      {data && here && !data.origins.includes(here) && (
+      {data && data.required !== false && here && !data.origins.includes(here) && (
         <div className="banner bad">
           The server accepts passkey signatures only from {data.origins.join(", ")}, not from this page ({here}). Open Outpost at that address, or add this one to
           OUTPOST_APPROVAL_ORIGINS on the server.
@@ -112,7 +112,7 @@ function PasskeysCard({ user }: { user: string }) {
       )}
       {data && data.items.length === 0 && data.required && <p className="small">You have no passkey on this server yet, so you can't approve changes.</p>}
 
-      {passkeysSupported() ? (
+      {data?.required === false ? null : passkeysSupported() ? (
         <form className="add-workspace" onSubmit={add}>
           <h3>Add a passkey</h3>
           <p className="muted small wide-row">

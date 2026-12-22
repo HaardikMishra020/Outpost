@@ -1,7 +1,7 @@
 /**
  * Which passkeys may approve changes on this server, and the checks.
  *
- * With signed approvals on (the default), the agent makes a change that
+ * With signed approvals on (OUTPOST_SIGNED_APPROVALS=required; off by default), the agent makes a change that
  * waits for approval only when a passkey it trusts for the task's user signed
  * that very request, and runs Auto only while such a passkey's grant lasts.
  * The gateway relays the signatures but can't make them, and can't add a

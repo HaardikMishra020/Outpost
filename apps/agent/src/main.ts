@@ -44,7 +44,7 @@ function passkeyCode(args: string[]) {
     new AuditService(cfg).record("passkey_code_created", { user, minutes: cfg.pairMinutes });
     console.log(`One-time code for ${user}: ${code}`);
     console.log(`On the Account page, choose "Add a passkey" and type it in within ${cfg.pairMinutes} minutes. It works once.`);
-    if (!cfg.signedApprovals) console.log("Note: OUTPOST_SIGNED_APPROVALS is off, so approvals don't need a passkey yet.");
+    if (!cfg.signedApprovals) console.log("Note: approvals here are a click (OUTPOST_SIGNED_APPROVALS=off): the passkey is used only once that is set to required.");
   } finally {
     store.database.close();
   }

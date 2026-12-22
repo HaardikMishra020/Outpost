@@ -268,7 +268,8 @@ beforeAll(async () => {
     // Renew at every connection, so renewal and switching certificates are always exercised.
     OUTPOST_RENEW_BEFORE_HOURS: "100000",
     OUTPOST_RECONNECT_MAX_MS: "500",
-    // Passkey signatures from the test's "browser" (approvals need one: the default).
+    // Passkey signatures from the test's "browser": this run tests the passkey path (servers default to a click).
+    OUTPOST_SIGNED_APPROVALS: "required",
     OUTPOST_APPROVAL_ORIGINS: origin,
     // No sandbox, so this runs on any test machine; the bubblewrap sandbox has its own tests on Linux.
     OUTPOST_COMMAND_SANDBOX: "none",

@@ -14,7 +14,8 @@
 # Options:
 #   --code <code>          enrol with this one-time code from the admin page (first install,
 #                          or with --replace after the server was revoked)
-#   --passkey-user <name>  print a one-time code for that Outpost user to add a passkey
+#   --passkey-user <name>  require a passkey for approvals on this server, and print a one-time code
+#                          for that Outpost user to add one (default: approving is a click in the browser)
 #   --scope <paths>        what the agent may reach (comma-separated; default: the whole system, /)
 #   --workspace <folder>   the first working folder (default: /srv/outpost)
 #   --replace              enrol again with --code, replacing this server's identity
@@ -181,6 +182,9 @@ main() {
 OUTPOST_SCOPE=${scope:-/}
 # The first working folder, offered to the gateway when it has no workspaces yet.
 OUTPOST_ALLOWED_ROOT=${workspace:-/srv/outpost}
+# Approving a change: off = a click in the browser; required = signed with your passkey too
+# (add one with: sudo outpost-agent passkey-code <user>, then Account -> Passkeys for approvals).
+OUTPOST_SIGNED_APPROVALS=off
 # Where passkey signatures for approvals may come from: the gateway's own address.
 OUTPOST_APPROVAL_ORIGINS=$GATEWAY
 # Secrets the agent may read after all (full paths, comma-separated). It never reads them by default.
@@ -188,6 +192,14 @@ OUTPOST_SECRETS_ALLOW=
 ENV
   elif [ -n "$scope" ]; then
     sed -i "s#^OUTPOST_SCOPE=.*#OUTPOST_SCOPE=$scope#" "$ENV_FILE"
+  fi
+  # Approvals: a click unless --passkey-user asks for passkeys. Older installs have no line: the default (off) applies.
+  if [ -n "$passkey_user" ]; then
+    if grep -q '^OUTPOST_SIGNED_APPROVALS=' "$ENV_FILE"; then
+      sed -i 's/^OUTPOST_SIGNED_APPROVALS=.*/OUTPOST_SIGNED_APPROVALS=required/' "$ENV_FILE"
+    else
+      printf '\n# Approving a change needs your passkey (off = a click in the browser).\nOUTPOST_SIGNED_APPROVALS=required\n' >>"$ENV_FILE"
+    fi
   fi
   # An older install kept the AI key here. The gateway holds it now: take it off this server.
   if grep -q '^AI_GATEWAY_KEY=' "$ENV_FILE"; then
@@ -248,13 +260,18 @@ ENV
   if [ "$connected" = 1 ]; then note "Running, and connected to the gateway."; else note "Running, but not connected to the gateway yet: check with: sudo outpost-agent logs"; fi
 
   if [ -n "$passkey_user" ]; then
-    say "Passkey for approvals"
+    say "Passkey for approvals (required on this server)"
     "$HELPER" passkey-code "$passkey_user" || note "Couldn't make a passkey code; later: sudo outpost-agent passkey-code $passkey_user"
     note "Type it on the Account page (Passkeys for approvals) while signed in as $passkey_user."
   fi
 
   say "Done: Outpost agent $VERSION"
   note "Settings: $ENV_FILE   Data: $DATA   Audit log: $LOGS/audit.jsonl"
+  if grep -q '^OUTPOST_SIGNED_APPROVALS=required' "$ENV_FILE"; then
+    note "Approvals: signed with your passkey (OUTPOST_SIGNED_APPROVALS=required in the settings)."
+  else
+    note "Approvals: a click in the browser. To require your passkey: the same command with --passkey-user <you>."
+  fi
   note "Helper: sudo outpost-agent status | logs | passkey-code <user> | passkeys"
   note "Update: run the same command again. Remove: the same with --uninstall instead of --code ..."
 }

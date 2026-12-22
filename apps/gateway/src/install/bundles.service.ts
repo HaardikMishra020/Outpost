@@ -54,9 +54,10 @@ export class BundlesService {
   }
 
   /** The one-line command the admin page shows with a new code. */
-  command(code: string, passkeyUser: string): string {
+  command(code: string): string {
     // Not "curl | sudo bash": sudo would get the script on stdin and, where it uses its own terminal (Ubuntu 26.04),
-    // stop the installer when it asks for the AI key. Here the whole script is fetched first and sudo keeps the keyboard.
-    return `sudo bash -c "$(curl -fsSL ${this.cfg.publicOrigin.replace(/\/$/, "")}/install-agent.sh)" install-agent --code ${code} --passkey-user ${passkeyUser}`;
+    // could stop it at a prompt. Here the whole script is fetched first and sudo keeps the keyboard.
+    // Approvals are a click by default; adding --passkey-user <you> makes that server require a passkey.
+    return `sudo bash -c "$(curl -fsSL ${this.cfg.publicOrigin.replace(/\/$/, "")}/install-agent.sh)" install-agent --code ${code}`;
   }
 }
