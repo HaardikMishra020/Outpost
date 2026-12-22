@@ -24,7 +24,12 @@ import type { Workspace } from "./workspaces.service.js";
 export const SNAPSHOT_LIMITS = { files: 20_000, bytes: 500 * 1024 * 1024 };
 
 const SECRET_GLOBS = [".env", ".env.*", ".ssh", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", ".npmrc", "npmrc", "credentials", "credentials.json"];
-const EXCLUDE = SECRET_GLOBS.flatMap((g) => [`:(exclude,glob,icase)**/${g}`, `:(exclude,glob,icase)**/${g}/**`]);
+/** Made by tools and rebuilt at will (a command's venv, packages, caches): never snapshotted, so not undone. */
+export const REBUILT_DIRS = [".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
+const EXCLUDE = [
+  ...SECRET_GLOBS.flatMap((g) => [`:(exclude,glob,icase)**/${g}`, `:(exclude,glob,icase)**/${g}/**`]),
+  ...REBUILT_DIRS.map((d) => `:(exclude,glob)**/${d}/**`),
+];
 
 const GIT_CONFIG = [
   "core.autocrlf=false",
@@ -343,6 +348,7 @@ async function measure(root: string): Promise<{ files: number; bytes: number }> 
     for (const e of entries) {
       if (total.files > SNAPSHOT_LIMITS.files || total.bytes > SNAPSHOT_LIMITS.bytes) return;
       if (e.name === ".git" || isProtectedName(e.name) || e.isSymbolicLink()) continue;
+      if (e.isDirectory() && REBUILT_DIRS.includes(e.name)) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) await walk(full);
       else if (e.isFile()) {

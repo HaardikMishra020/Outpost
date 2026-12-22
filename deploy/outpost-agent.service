@@ -46,20 +46,28 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-ProcSubset=pid
-RestrictNamespaces=yes
+# No ProcSubset=pid: bubblewrap reads /proc/sys/kernel (read-only here, ProtectKernelTunables).
+# Commands run in a bubblewrap sandbox, which needs new namespaces of its own
+# (as this unprivileged user, never root), two system calls to enter them,
+# and netlink to set up the sandbox's own loopback. Tested under exactly these
+# settings (deploy/rehearse.Dockerfile). Set OUTPOST_COMMAND_SANDBOX=off and
+# these can go back to RestrictNamespaces=yes and no AF_NETLINK / @mount.
+RestrictNamespaces=user mnt pid net ipc uts cgroup
 RestrictRealtime=yes
 LockPersonality=yes
 RemoveIPC=yes
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+SystemCallFilter=@system-service @mount
 SystemCallFilter=~@privileged @resources
-# Local sockets (MCP servers) and the network (the AI gateway, the link to the Outpost gateway).
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=capset pivot_root
+# Local sockets (MCP servers, the commands' network gate), the network (the AI gateway,
+# the link to the Outpost gateway) and netlink (the sandbox's loopback).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
-# Limits, so a runaway can't take the machine down.
-MemoryMax=1G
-TasksMax=256
+# Limits, so a runaway can't take the machine down. They include every command
+# the agent runs (memory is capped here, not per command).
+MemoryMax=2G
+TasksMax=512
 LimitNOFILE=4096
 
 [Install]

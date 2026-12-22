@@ -122,11 +122,30 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     approvalOrigins,
     /** How long a code from `pnpm passkey-code` works. */
     pairMinutes: 15,
+    /**
+     * The sandbox for commands: "auto" (bubblewrap on Linux when it is installed and works,
+     * otherwise commands are off), "bwrap" (required: refuse to start without it), "off",
+     * or "none" (no sandbox at all: for development on a laptop only).
+     */
+    commandSandbox: commandSandbox(env.OUTPOST_COMMAND_SANDBOX),
+    /** Sites a workspace may let commands reach (HTTPS only). ".example.org" also allows its subdomains. */
+    commandHosts: (env.OUTPOST_COMMAND_HOSTS ?? "pypi.org,files.pythonhosted.org")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+    /** The longest one command may run. */
+    commandMaxSeconds: Number(env.OUTPOST_COMMAND_MAX_SECONDS ?? 600),
     /** Instructions running at once on this server. */
     maxTasks: Number(env.OUTPOST_AGENT_MAX_TASKS ?? 4),
     /** Waits between reconnect attempts: 1 s, doubling up to this. */
     maxReconnectMs: Number(env.OUTPOST_RECONNECT_MAX_MS ?? 30_000),
   };
+}
+
+function commandSandbox(raw: string | undefined): "auto" | "bwrap" | "none" | "off" {
+  const v = (raw?.trim() || "auto").toLowerCase();
+  if (v === "auto" || v === "bwrap" || v === "none" || v === "off") return v;
+  throw new Error(`OUTPOST_COMMAND_SANDBOX must be auto, bwrap, none or off (got "${raw}").`);
 }
 
 export const CONFIG = Symbol("CONFIG");

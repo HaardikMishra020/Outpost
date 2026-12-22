@@ -118,6 +118,11 @@ const MIGRATIONS: string[] = [
     used_at    TEXT
   );
   `,
+  // 9: commands per workspace (off until an admin turns them on) and the sites they may reach
+  `
+  ALTER TABLE workspaces ADD COLUMN commands INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE workspaces ADD COLUMN command_hosts TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export class Database {

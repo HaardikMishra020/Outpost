@@ -93,6 +93,37 @@ Approving a change, and turning on Auto, need your **passkey** (fingerprint, fac
 - `OUTPOST_SIGNED_APPROVALS=off` on the agent turns this off (the gateway's word is enough, as before).
 - What it doesn't cover: the gateway also serves the page, so a gateway taken over could show one change and have you sign another. It stops approvals made without you, not a page that misleads you.
 
+## Commands
+
+Where an admin turns commands on for a workspace (admin page, **Commands** column), the AI gets two more tools:
+
+- `check_environment`: the system, Python and whether venv and pip work, Node, git, free disk and the network rules. It changes nothing.
+- `run_command`: one program and its arguments, for example `python3 app.py` or `.venv/bin/pip install flask`. There is no shell, so no pipes, `&&`, `;`, `$(...)` or redirection; the AI runs steps one by one.
+
+**Fixed rules judge every command** (`packages/agent/src/commands.ts`), and the permission mode decides whether to ask:
+
+| Risk | Examples | Asks in |
+| --- | --- | --- |
+| Safe | `ls`, `cat`, `python3 --version`, `git status`, `pip list` | never |
+| Normal | `python3 app.py`, `python3 -m venv .venv`, `pip install flask`, `pytest`, `npm test`, `mkdir` | Ask every time |
+| Risky | anything not on the lists, `rm`, `python3 -c ...`, `sh`, `curl`, git commits, `pip install` from a URL | Ask every time, Ask for risky only |
+| Blocked | `sudo`, `su`, `docker`, `systemctl`, `apt`, `bwrap`, any path outside the workspace, protected files such as `.env` | never runs |
+
+Without undo in that workspace, a normal command counts as risky.
+
+**The sandbox (bubblewrap, Linux).** Each command runs in fresh namespaces as the agent's unprivileged user:
+
+- the system is read-only, and home folders and the rest of the machine aren't there;
+- `/tmp` is empty;
+- the workspace is the only thing that can be changed. Its protected files are hidden, and `.git` is read-only;
+- the environment is empty apart from a few plain settings, so it has no AI key and no credentials;
+- there is no network. A workspace can allow some sites (admin page, **Network**), only from the agent's own list, `OUTPOST_COMMAND_HOSTS` (default `pypi.org,files.pythonhosted.org`). Then the only way out is the agent's gate: HTTPS to those names only, never to a private address;
+- each command has a time limit (default 120 s, at most `OUTPOST_COMMAND_MAX_SECONDS`, 600) and limits on processes, file size and output. Memory is capped for the agent and everything it runs by its service.
+
+Output streams into the chat while the command runs. The result line keeps the exit code and the start and end of the output, which is also what the AI gets, with secrets redacted. **Stop** ends the command and everything it started. Files a command changes are snapshotted like any other change and can be undone; `.venv`, `node_modules` and caches are left out of snapshots.
+
+`OUTPOST_COMMAND_SANDBOX` on the agent: `auto` (the default: bubblewrap when it is installed and works, otherwise commands are off and the admin page says why), `bwrap` (refuse to start without it), `off`, or `none`. `none` runs commands with no sandbox and no network rules, for development on a laptop only (Windows has no bubblewrap); the admin page and every approval say so. The tools never install system packages: `check_environment` tells the AI to ask an admin.
+
 ## Saved conversations and models
 
 - Conversations are saved on the server (`data/outpost.db`, SQLite) and survive restarts. The sidebar lists yours, newest first; **+ New conversation** starts another.
@@ -237,7 +268,7 @@ Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd
 On Ubuntu:
 
 ```bash
-sudo apt install git python3 python3-venv libatomic1
+sudo apt install git python3 python3-venv libatomic1 bubblewrap
 ```
 
 **Copy the code over.** The repo has no remote yet, so pack it on the laptop:
@@ -343,6 +374,7 @@ docker run --rm outpost-linux-check
 - **On a Linux server:** a limited user, read-only code and a sandboxed systemd service (see "Run on a Linux server").
 - **Audit logs:** the gateway's `logs/audit.jsonl` has who did what: every login, instruction, approval, result, undo, conversation created or deleted, model and mode change, file opened in the file browser, admin change, and the agent connecting or being refused. The agent's `logs/agent-audit.jsonl` has what ran: every instruction, AI answer, tool call, change made without asking, recorded change and undo. Both must be outside every workspace root, checked at start-up.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
+- **Commands:** off until an admin turns them on per workspace; one program at a time with no shell, judged by fixed rules, in a bubblewrap sandbox with no network except the sites allowed (see "Commands"). A file-type limit doesn't stop a command from writing other files in the workspace.
 
 - **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
 
@@ -356,9 +388,16 @@ pnpm test
 
 This runs:
 
-- 116 tests of the agent library (`packages/agent`): 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed.
-- 33 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, and 10 that run undo against real git in a temp folder.
-- 93 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant. No key is needed.
+- 122 tests of the agent library (`packages/agent`): 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed; 6 cover the command rules.
+- 54 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, and 20 for commands. Eight of those need Linux with bubblewrap: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
+- 94 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off. No key is needed.
+
+On Linux, with the sandbox (Docker's default profiles block the namespaces bubblewrap needs; a real server doesn't need these flags):
+
+```powershell
+docker build -f deploy/linux-check.Dockerfile -t outpost-linux-check .
+docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined outpost-linux-check
+```
 
 Tests use temporary databases, never the ones in `data/`.
 

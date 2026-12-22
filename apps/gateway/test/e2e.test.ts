@@ -145,8 +145,11 @@ function startFakeGateway(port: number) {
         const name = /named (\w+)/.exec(instruction)?.[1] ?? "E2E";
         const del = /^Delete (\S+)/.exec(instruction)?.[1];
         const gitRepo = /^Git status of (\S+)/.exec(instruction)?.[1];
+        const command = /^Run (.+)$/.exec(instruction)?.[1]?.split(" ");
         const reply = last.startsWith("TOOL RESULT")
           ? { action: "finish", tool: "", arguments: "{}", message: "Done." }
+          : command
+            ? { action: "call_tool", tool: "run_command", arguments: JSON.stringify({ program: command[0], args: command.slice(1) }), message: "Running it." }
           : gitRepo
             ? { action: "call_tool", tool: "git_status", arguments: JSON.stringify({ repo_path: gitRepo }), message: "Checking." }
             : del
@@ -250,6 +253,8 @@ beforeAll(async () => {
     OUTPOST_RECONNECT_MAX_MS: "500",
     // Passkey signatures from the test's "browser" (approvals need one: the default).
     OUTPOST_APPROVAL_ORIGINS: origin,
+    // No sandbox, so this runs on any test machine; the bubblewrap sandbox has its own tests on Linux.
+    OUTPOST_COMMAND_SANDBOX: "none",
     // The repository's own mcp.json (the Git server), so the policy tested is the real one.
     OUTPOST_MCP_CONFIG: path.join(serverDir, "..", "..", "mcp.json"),
   };
@@ -1121,6 +1126,73 @@ describe("Outpost server end to end", () => {
       expect(changed).toMatchObject({ before: { mcpServers: ["git"] }, after: { mcpServers: [] } });
     });
 
+    it("admins turn commands on per workspace; commands are judged by the rules, stream output, and can be undone", async () => {
+      const py = process.platform === "win32" ? "python" : "python3";
+      const patch = (body: object, c = cookie) => api("PATCH", "/api/admin/workspaces/1", c, { confirmPassword: PASSWORD, ...body });
+      const view = await (await api("GET", "/api/admin/workspaces", cookie)).json();
+      expect(view.commands).toMatchObject({ sandbox: "none", hosts: ["pypi.org", "files.pythonhosted.org"] });
+      expect((await patch({ commands: true }, meena)).status).toBe(403);
+      const far = await patch({ commands: true, commandHosts: ["evil.example"] });
+      expect(far.status).toBe(400);
+      expect((await far.json()).message).toMatch(/does not let commands reach evil.example/);
+      const on = await patch({ commands: true, commandHosts: ["https://PyPI.org/simple"] });
+      expect(on.status).toBe(200);
+      expect((await on.json()).items.find((w: any) => w.id === 1)).toMatchObject({ commands: true, commandHosts: ["pypi.org"] });
+
+      fs.writeFileSync(path.join(root, "count.py"), "import time\nfor i in range(3):\n    print('line', i, flush=True)\n    time.sleep(0.2)\nopen('counted.txt', 'w').write('3')\n");
+      const s = openSocket(meena);
+      await s.next((m) => m.type === "hello", 0);
+
+      // A normal command runs without asking in "Ask for risky only", streams its output, and its change is recorded.
+      const callsBefore = gatewayCalls.length;
+      await s.send({ type: "instruction", text: `Run ${py} count.py`, workspace: 1, mode: "risky" });
+      const reply = await s.next((m) => m.type === "reply", 0);
+      expect(reply.status).toBe("finished");
+      expect(gatewayCalls[callsBefore].instructions).toMatch(/- run_command:/);
+      expect(gatewayCalls[callsBefore].instructions).toMatch(/- check_environment:/);
+      expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false);
+      expect(s.inbox.filter((m) => m.type === "output").map((m) => m.text).join("")).toContain("line 2");
+      const ok = s.inbox.find((m) => m.type === "step" && m.step.kind === "tool_ok" && m.step.tool === "run_command");
+      expect(ok.step.text).toContain("Exit code: 0");
+      const change = s.inbox.find((m) => m.type === "change");
+      expect(change.change.files.map((f: any) => f.path)).toEqual(["counted.txt"]);
+      expect(fs.readFileSync(path.join(root, "counted.txt"), "utf8")).toBe("3");
+
+      // Inline code is risky: it asks. A blocked command never gets that far.
+      const s2 = openSocket(meena);
+      await s2.next((m) => m.type === "hello", 0);
+      await s2.send({ type: "instruction", text: `Run ${py} -c print(1)`, workspace: 1, mode: "risky" });
+      const ask = await s2.next((m) => m.type === "approval_request", 0);
+      expect(ask.preview).toMatchObject({ action: "Run command", target: `${py} -c "print(1)"` });
+      await s2.send({ type: "approval", id: ask.id, approved: false });
+      await s2.next((m) => m.type === "reply", 0);
+      await s2.send({ type: "new" });
+      const sudoMark = s2.inbox.length;
+      await s2.send({ type: "instruction", text: "Run sudo ls", workspace: 1, mode: "risky" });
+      await s2.next((m) => m.type === "reply", sudoMark);
+      expect(s2.inbox.filter((m) => m.type === "approval_request")).toHaveLength(1);
+      expect(s2.inbox.filter((m) => m.type === "step" && m.step.kind === "blocked").at(-1)?.step.text).toMatch(/sudo is never allowed/);
+
+      // Live output is not saved: reopening shows the result line only.
+      const convId = s.inbox.find((m) => m.type === "conversation" && m.conversation).conversation.id;
+      const mark = s2.inbox.length;
+      await openConversation(s2, convId);
+      await s2.next((m) => m.type === "step" && m.step.kind === "tool_ok" && m.step.tool === "run_command", mark);
+      expect(s2.inbox.slice(mark).some((m) => m.type === "output")).toBe(false);
+      s.ws.close();
+      s2.ws.close();
+
+      // Off again: the tools are no longer offered.
+      expect((await patch({ commands: false })).status).toBe(200);
+      const s3 = openSocket(meena);
+      await s3.next((m) => m.type === "hello", 0);
+      const before3 = gatewayCalls.length;
+      await s3.send({ type: "instruction", text: "Write a file named NoCommands", workspace: 1, mode: "risky" });
+      await s3.next((m) => m.type === "reply", 0);
+      expect(gatewayCalls[before3].instructions).not.toMatch(/- run_command:/);
+      s3.ws.close();
+    });
+
     it("admins see every tool, in plain words, and which workspaces offer it", async () => {
       expect((await api("GET", "/api/admin/tools", meena)).status).toBe(403);
       const patch = (body: object) => api("PATCH", "/api/admin/workspaces/1", cookie, { confirmPassword: PASSWORD, ...body });
@@ -1130,7 +1202,7 @@ describe("Outpost server end to end", () => {
       expect(res.status).toBe(200);
       const cat = await res.json();
       const tool = (name: string) => cat.tools.find((t: any) => t.name === name);
-      expect(cat.sources.map((s: any) => s.id)).toEqual(["files", "git"]);
+      expect(cat.sources.map((s: any) => s.id)).toEqual(["files", "commands", "git"]);
       expect(cat.workspaces.find((w: any) => w.id === 1)).toMatchObject({ mode: "write", available: true });
 
       expect(tool("write_file")).toMatchObject({ title: "Write a file", source: "files", kind: "change", risk: "normal", offeredIn: [1] });

@@ -11,7 +11,7 @@ import { Injectable, Logger, type OnModuleInit } from "@nestjs/common";
 import type { MaxMode, WorkspaceInfo } from "@outpost/shared";
 import { AgentError, AgentLinkService, NOT_CONNECTED } from "../agent/agent-link.service.js";
 import { Store } from "../db/store.js";
-import { WORKSPACE_NAME_RE, type Workspace, type WorkspaceMode } from "../db/workspaces.js";
+import { WORKSPACE_NAME_RE, type Workspace, type WorkspaceChanges, type WorkspaceMode } from "../db/workspaces.js";
 
 /** A refusal with a message for the person (admin page or chat). */
 export class WorkspaceError extends Error {
@@ -36,9 +36,18 @@ type AgentInfo = {
   mcpServers: McpServerView[];
   problems: Record<number, string | null>;
   suggestions: string[];
+  /** Commands on the agent: its sandbox ("off" with a reason when there is none), and the sites workspaces may allow. */
+  commands: { sandbox: "bwrap" | "none" | "off"; reason: string | null; hosts: string[]; maxSeconds: number };
 };
 
-const OFFLINE: AgentInfo = { roots: [], serverWriteExtensions: [], mcpServers: [], problems: {}, suggestions: [] };
+const OFFLINE: AgentInfo = {
+  roots: [],
+  serverWriteExtensions: [],
+  mcpServers: [],
+  problems: {},
+  suggestions: [],
+  commands: { sandbox: "off", reason: "the server's agent is not connected", hosts: [], maxSeconds: 0 },
+};
 
 @Injectable()
 export class WorkspacesService implements OnModuleInit {
@@ -130,6 +139,7 @@ export class WorkspacesService implements OnModuleInit {
       roots: info.roots,
       serverWriteExtensions: info.serverWriteExtensions,
       mcpServers: info.mcpServers,
+      commands: info.commands ?? OFFLINE.commands,
       items: await this.adminList(info),
       suggestions: info.suggestions,
     };
@@ -152,9 +162,17 @@ export class WorkspacesService implements OnModuleInit {
     writeExtensions: string[] | null;
     mcpServers?: string[];
     maxMode?: MaxMode;
+    commands?: boolean;
+    commandHosts?: string[];
   }): Promise<Workspace> {
     const name = this.checkName(input.name);
-    const checked = await this.check({ path: input.path, writeExtensions: input.writeExtensions, mcpServers: input.mcpServers ?? [] });
+    const checked = await this.check({
+      path: input.path,
+      writeExtensions: input.writeExtensions,
+      mcpServers: input.mcpServers ?? [],
+      commands: input.commands ?? false,
+      commandHosts: input.commandHosts ?? [],
+    });
     if (this.store.workspaces.byPath(checked.path)) throw new WorkspaceError("That folder is already a workspace.", 409);
     const w = this.store.workspaces.create({
       name,
@@ -163,6 +181,8 @@ export class WorkspacesService implements OnModuleInit {
       writeExtensions: checked.writeExtensions,
       mcpServers: checked.mcpServers,
       maxMode: input.maxMode,
+      commands: checked.commands,
+      commandHosts: checked.commandHosts,
     });
     this.push();
     this.changed();
@@ -171,31 +191,41 @@ export class WorkspacesService implements OnModuleInit {
 
   async update(
     id: number,
-    changes: { name?: string; mode?: WorkspaceMode; writeExtensions?: string[] | null; mcpServers?: string[]; maxMode?: MaxMode; archived?: boolean },
+    changes: WorkspaceChanges,
   ): Promise<{ before: Workspace; after: Workspace }> {
     const before = this.store.workspaces.byId(id);
     if (!before) throw new WorkspaceError("No such workspace.", 404);
     const name = changes.name !== undefined ? this.checkName(changes.name, id) : undefined;
-    // File types and MCP servers are the agent's to allow.
+    // File types, MCP servers and commands are the agent's to allow.
     const checked =
-      changes.writeExtensions !== undefined || changes.mcpServers !== undefined
-        ? await this.check({ writeExtensions: changes.writeExtensions ?? before.writeExtensions, mcpServers: changes.mcpServers ?? before.mcpServers })
+      changes.writeExtensions !== undefined || changes.mcpServers !== undefined || changes.commands !== undefined || changes.commandHosts !== undefined
+        ? await this.check({
+            writeExtensions: changes.writeExtensions ?? before.writeExtensions,
+            mcpServers: changes.mcpServers ?? before.mcpServers,
+            commands: changes.commands ?? before.commands,
+            commandHosts: changes.commandHosts ?? before.commandHosts,
+          })
         : null;
     const after = this.store.workspaces.update(id, {
       ...changes,
       ...(name !== undefined ? { name } : {}),
       ...(checked && changes.writeExtensions !== undefined ? { writeExtensions: checked.writeExtensions } : {}),
       ...(checked && changes.mcpServers !== undefined ? { mcpServers: checked.mcpServers } : {}),
+      ...(checked && changes.commands !== undefined ? { commands: checked.commands } : {}),
+      ...(checked && changes.commandHosts !== undefined ? { commandHosts: checked.commandHosts } : {}),
     })!;
     this.push();
     this.changed();
     return { before, after };
   }
 
-  /** The agent's verdict on a folder, file types and MCP servers. */
-  private async check(input: { path?: string; writeExtensions: string[] | null; mcpServers: string[] }) {
+  /** The agent's verdict on a folder, file types, MCP servers and commands. */
+  private async check(input: { path?: string; writeExtensions: string[] | null; mcpServers: string[]; commands: boolean; commandHosts: string[] }) {
     try {
-      return await this.link.request<{ path: string; writeExtensions: string[] | null; mcpServers: string[] }>("check_workspace", input);
+      return await this.link.request<{ path: string; writeExtensions: string[] | null; mcpServers: string[]; commands: boolean; commandHosts: string[] }>(
+        "check_workspace",
+        input,
+      );
     } catch (err) {
       if (err instanceof AgentError) throw new WorkspaceError(err.message, err.status);
       throw err;
@@ -227,6 +257,8 @@ export class WorkspacesService implements OnModuleInit {
         writeExtensions: w.writeExtensions,
         mcpServers: w.mcpServers,
         maxMode: w.maxMode,
+        commands: w.commands,
+        commandHosts: w.commandHosts,
         archived: w.archived,
       })),
     );

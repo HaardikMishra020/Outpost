@@ -9,6 +9,7 @@
  */
 import { z } from "zod";
 import type { GatewayClient, Message, Model, RespondResponse } from "./gateway.js";
+import type { Risk } from "./permissions.js";
 import type { AgentTool } from "./tools.js";
 
 /** JSON Schema sent as output_schema. Kept flat and strict for the widest schema support. */
@@ -43,6 +44,8 @@ export type AgentEvent =
   | { type: "invalid_reply"; step: number; problem: string }
   | { type: "tool_call"; step: number; tool: string; args: unknown }
   | { type: "tool_result"; step: number; tool: string; ok: boolean; text: string }
+  /** Output a running tool (a command) shows as it comes. */
+  | { type: "tool_output"; step: number; tool: string; text: string }
   | { type: "blocked"; step: number; tool: string; reason: string }
   | { type: "finish"; step: number; message: string }
   | { type: "stopped"; step: number; reason: string };
@@ -55,6 +58,8 @@ export type ApprovalRequest = {
   why: string;
   /** What our code says will actually happen. */
   preview?: { action: string; target: string; warning?: string; detail?: string };
+  /** For tools whose risk depends on the call (commands), the fixed rules' verdict. */
+  risk?: Risk;
 };
 
 export type RunOptions = {
@@ -183,7 +188,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
       return { status: "finished", message: reply.message, steps: step, history: messages };
     }
 
-    const feedback = await runToolCall(reply, byName, step, approve, emit);
+    const feedback = await runToolCall(reply, byName, step, approve, emit, signal);
     messages.push({ role: "user", content: feedback });
   }
 
@@ -197,6 +202,7 @@ async function runToolCall(
   step: number,
   approve: RunOptions["approve"],
   emit: (e: AgentEvent) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   const tool = byName.get(reply.tool);
   if (!tool) {
@@ -230,7 +236,7 @@ async function runToolCall(
       }
       preview = { action: p.action, target: p.target, warning: p.warning, detail: p.detail };
     }
-    const ok = await approve({ step, tool: tool.name, args: args.data, why: reply.message, preview });
+    const ok = await approve({ step, tool: tool.name, args: args.data, why: reply.message, preview, risk: tool.risk?.(args.data) });
     if (typeof ok === "object") {
       emit({ type: "blocked", step, tool: tool.name, reason: ok.refused });
       return toolResultMessage(tool.name, false, `Refused: ${ok.refused}. Do not retry it; tell the user.`);
@@ -244,7 +250,7 @@ async function runToolCall(
   emit({ type: "tool_call", step, tool: tool.name, args: args.data });
   let result;
   try {
-    result = await tool.run(args.data);
+    result = await tool.run(args.data, { signal, output: (text) => emit({ type: "tool_output", step, tool: tool.name, text }) });
     emit({ type: "tool_result", step, tool: tool.name, ok: result.ok, text: result.text });
   } catch (err) {
     // Details go to the local log only; everything the AI sees is stored on the gateway.

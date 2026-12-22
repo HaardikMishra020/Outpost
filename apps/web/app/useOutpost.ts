@@ -37,11 +37,16 @@ export type Item =
   | { key: string; type: "user"; text: string }
   | { key: string; type: "reply"; status: "finished" | "stopped"; text: string; usage?: TokenUsage }
   | { key: string; type: "step"; step: Step }
+  /** A command's output while it runs; replaced by its result line when it ends. */
+  | { key: string; type: "output"; step: number; tool: string; text: string }
   | { key: string; type: "approval"; approval: Approval }
   | { key: string; type: "notice"; text: string }
   | { key: string; type: "change"; change: ChangeInfo; undone: boolean };
 
 type Hello = Extract<ServerMessage, { type: "hello" }>;
+
+/** Characters of live command output kept on the page. */
+const OUTPUT_KEEP = 64 * 1024;
 
 let counter = 0;
 const key = () => `i${++counter}`;
@@ -141,8 +146,25 @@ export function useOutpost() {
           case "user_message":
             push({ key: key(), type: "user", text: msg.text });
             break;
-          case "step":
-            push({ key: key(), type: "step", step: msg.step });
+          case "step": {
+            const s = msg.step;
+            // The result line keeps the start and end of the output: the live box goes.
+            const ended = s.kind === "tool_ok" || s.kind === "tool_error" || s.kind === "blocked";
+            setItems((l) => [
+              ...(ended ? l.filter((it) => !(it.type === "output" && it.step === s.step && it.tool === s.tool)) : l),
+              { key: key(), type: "step", step: s },
+            ]);
+            break;
+          }
+          case "output":
+            setItems((l) => {
+              const last = l[l.length - 1];
+              if (last?.type === "output" && last.step === msg.step && last.tool === msg.tool) {
+                // Keep the newest part only: a long build can print a lot.
+                return [...l.slice(0, -1), { ...last, text: (last.text + msg.text).slice(-OUTPUT_KEEP) }];
+              }
+              return [...l, { key: key(), type: "output", step: msg.step, tool: msg.tool, text: msg.text.slice(-OUTPUT_KEEP) }];
+            });
             break;
           case "approval_request":
             push({ key: key(), type: "approval", approval: { ...msg } });

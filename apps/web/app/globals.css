@@ -249,6 +249,11 @@ select option { background: var(--panel); }
 .step.auto { color: var(--accent-3); }
 .step.mode { color: var(--warn); font-style: italic; }
 .step pre { margin: 4px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--muted); }
+.step.command code { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+.live-output { align-self: stretch; font-size: 12px; color: var(--muted); margin-left: 24px; }
+.live-output pre { margin: 6px 0 0; max-height: 260px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--field); border: 1px solid var(--line); font-family: var(--mono); font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); }
+.live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-2); margin-right: 4px; animation: live-pulse 1.2s ease-in-out infinite; }
+@keyframes live-pulse { 50% { opacity: 0.3; } }
 
 .approval { align-self: stretch; border-radius: 16px; padding: 16px; display: grid; gap: 10px; background: var(--accent-bg); border: 1px solid rgb(167 139 250 / 0.6); box-shadow: var(--glow); }
 .approval.closed { background: var(--panel); border-color: var(--line); box-shadow: none; padding: 12px 16px; }

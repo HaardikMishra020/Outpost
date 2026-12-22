@@ -44,6 +44,8 @@ command -v git >/dev/null || die "git is needed (undo uses it): apt install git"
 PY=$(command -v python3) || die "python3 is needed (for the Git MCP server)"
 "$PY" -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 10))' 2>/dev/null ||
   die "Python 3.10+ with venv is needed: apt install python3-venv"
+command -v bwrap >/dev/null ||
+  say "Note: bubblewrap is not installed, so commands stay off. To let the AI run commands in a sandbox: apt install bubblewrap"
 if ! command -v pnpm >/dev/null || [ "$(pnpm --version)" != "$PNPM_VERSION" ]; then
   say "Installing pnpm $PNPM_VERSION"
   npm install -g --no-fund --no-audit "pnpm@$PNPM_VERSION" >/dev/null
@@ -118,6 +120,11 @@ OUTPOST_TRUST_PROXY=false
 # Where passkey signatures for approvals may come from: the same https address as above.
 # Add a passkey: outpost-admin passkey-code <username>, then Account -> Passkeys for approvals.
 OUTPOST_APPROVAL_ORIGINS=
+
+# Commands (python, pip, pytest...) run in a bubblewrap sandbox: auto (on when bubblewrap works), off.
+# An admin still turns them on per workspace. Sites a workspace may let commands reach (HTTPS only):
+OUTPOST_COMMAND_SANDBOX=auto
+OUTPOST_COMMAND_HOSTS=pypi.org,files.pythonhosted.org
 ENV
 fi
 chown root:outpost "$ENV_FILE"

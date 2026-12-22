@@ -33,6 +33,12 @@ const INFO: Record<string, Info> = {
   // Built in (when the Filesystem MCP server is off)
   create_folder: { title: "Create a folder", summary: "Creates a folder, and any missing folders above it." },
   list_folder: { title: "List a folder", summary: "Lists what is inside one folder." },
+  // Commands (where a workspace allows them)
+  check_environment: { title: "Check the environment", summary: "What the server offers for running code: system, language versions, free disk, network rules." },
+  run_command: {
+    title: "Run a command",
+    summary: "Runs one program with its arguments in the server's sandbox, without a shell. Fixed rules judge each command safe, normal or risky; some never run.",
+  },
   // Git (read only)
   git_status: { title: "Status", summary: "Which files in a repository are changed, staged or new." },
   git_diff_unstaged: { title: "Unstaged changes", summary: "The changes not yet staged for a commit." },
@@ -73,7 +79,8 @@ export function buildCatalog(input: {
   workspaces: (CatalogWorkspace & { tools: AgentTool[] })[];
 }): { sources: CatalogSource[]; workspaces: CatalogWorkspace[]; tools: CatalogTool[] } {
   const byName = new Map<string, CatalogTool>();
-  const sourceOf = (name: string) => Object.entries(input.serverTools).find(([, names]) => names.includes(name))?.[0] ?? "files";
+  const sourceOf = (name: string) =>
+    COMMAND_TOOLS.has(name) ? "commands" : (Object.entries(input.serverTools).find(([, names]) => names.includes(name))?.[0] ?? "files");
   const add = (name: string, tool?: AgentTool) => {
     let t = byName.get(name);
     if (!t) {
@@ -85,7 +92,7 @@ export function buildCatalog(input: {
         summary: info?.summary ?? firstSentence(tool?.description ?? ""),
         source: sourceOf(name),
         kind,
-        risk: riskOf({ name, writes: kind !== "read" }, { undo: true }),
+        risk: riskFor(name, kind),
         undo: kind !== "read",
         told: null,
         size: null,
@@ -97,7 +104,7 @@ export function buildCatalog(input: {
       t.told = tool.description;
       t.kind = kindOf(name, tool);
       t.undo = t.kind !== "read";
-      t.risk = riskOf({ name, writes: t.kind !== "read" }, { undo: true });
+      t.risk = riskFor(name, t.kind);
       t.size = buildInstructions([tool]).length - EMPTY;
     }
     return t;
@@ -105,7 +112,7 @@ export function buildCatalog(input: {
 
   for (const w of input.workspaces) for (const tool of w.tools) add(tool.name, tool).offeredIn.push(w.id);
   // Known tools no workspace offers now still show, so the admin sees what could be turned on.
-  for (const name of [...OFFERED_TOOLS, "delete_path"]) add(name);
+  for (const name of [...OFFERED_TOOLS, "delete_path", ...COMMAND_TOOLS]) add(name);
   for (const names of Object.values(input.serverTools)) for (const name of names) add(name);
 
   return {
@@ -116,7 +123,13 @@ export function buildCatalog(input: {
 }
 
 /** Tools that change files, for when no workspace offers one and so it can't tell us itself. */
-const WRITES = new Set(["create_directory", "create_folder", "write_file", "append_file", "edit_file", "move_file", "copy_file"]);
+const WRITES = new Set(["create_directory", "create_folder", "write_file", "append_file", "edit_file", "move_file", "copy_file", "run_command"]);
+const COMMAND_TOOLS = new Set(["check_environment", "run_command"]);
+
+/** A command's risk depends on the command: shown as normal, the level of ordinary work such as running a script. */
+function riskFor(name: string, kind: ToolKind): Risk {
+  return name === "run_command" ? "normal" : riskOf({ name, writes: kind !== "read" }, { undo: true });
+}
 
 function kindOf(name: string, tool?: AgentTool): ToolKind {
   if (name === "delete_path") return "delete";

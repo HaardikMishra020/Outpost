@@ -188,9 +188,10 @@ export class TasksService {
           : {
               ...t,
               preview: t.preview?.bind(t),
-              run: async (args) => {
+              risk: t.risk?.bind(t),
+              run: async (args, ctx) => {
                 const { result, recorded: r } = await this.snapshots.around(rt.workspace, rt.guard, t.name, args as Record<string, unknown>, () =>
-                  t.run(args),
+                  t.run(args, ctx),
                 );
                 if (r) {
                   const change = this.store.changes.create({
@@ -223,7 +224,8 @@ export class TasksService {
           this.audit.record("mode_refused", { ...audited, tool: req.tool, args: req.args, mode });
           return { refused: "the conversation was switched to Plan only, so nothing may be changed" };
         }
-        const risk = riskOf({ name: req.tool, writes: true }, { undo: undo.available });
+        // Commands carry their own verdict from the fixed rules; without undo, nothing that changes things is "normal".
+        const risk = req.risk ? (req.risk === "normal" && !undo.available ? "risky" : req.risk) : riskOf({ name: req.tool, writes: true }, { undo: undo.available });
         if (!needsApproval(mode, risk)) {
           this.audit.record("auto_approved", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
           const what = req.preview ? `${req.preview.action} ${req.preview.target}` : req.tool;
@@ -264,6 +266,10 @@ export class TasksService {
             usage.input += e.usage.input_tokens ?? 0;
             usage.output += e.usage.output_tokens ?? 0;
             usage.cached += e.usage.cached_tokens ?? 0;
+          }
+          if (e.type === "tool_output") {
+            send({ kind: "message", message: { type: "output", step: e.step, tool: e.tool, text: e.text } });
+            return;
           }
           this.audit.record("agent_event", { ...audited, event: e });
           const s = toStep(e);
@@ -306,7 +312,7 @@ function toStep(e: AgentEvent): Omit<Step, "at"> | null {
     case "tool_call":
       return { kind: "tool_call", step: e.step, tool: e.tool, text: JSON.stringify(e.args) };
     case "tool_result":
-      return { kind: e.ok ? "tool_ok" : "tool_error", step: e.step, tool: e.tool, text: e.text.slice(0, 2_000) };
+      return { kind: e.ok ? "tool_ok" : "tool_error", step: e.step, tool: e.tool, text: e.text.slice(0, e.tool === "run_command" ? 6_000 : 2_000) };
     case "blocked":
       return { kind: "blocked", step: e.step, tool: e.tool, text: e.reason };
     case "invalid_reply":

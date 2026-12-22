@@ -78,7 +78,8 @@ export class AgentService implements OnModuleInit {
         const report = (e: TaskEvent) => {
           switch (e.kind) {
             case "message":
-              conv.broadcast(e.message);
+              // Only what a task may add to a conversation.
+              if (e.message.type === "step" || e.message.type === "change" || e.message.type === "output") conv.broadcast(e.message);
               break;
             case "approval":
               this.audit.record("approval_requested", { ...base, tool: e.request.tool, args: e.request.args, preview: e.request.preview });

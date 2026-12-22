@@ -141,6 +141,8 @@ export type ServerMessage =
   | { type: "busy"; busy: boolean }
   | { type: "user_message"; text: string; at: string }
   | { type: "step"; step: Step }
+  /** Output of a running command, as it comes. Shown live only; the step after it keeps the start and end. */
+  | { type: "output"; step: number; tool: string; text: string }
   | {
       type: "approval_request";
       id: string;

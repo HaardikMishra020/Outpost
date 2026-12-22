@@ -36,6 +36,9 @@ export const WorkspaceDef = z.object({
   writeExtensions: z.array(z.string()).nullable(),
   mcpServers: z.array(z.string()),
   maxMode: z.enum(MAX_MODES),
+  /** Commands allowed here, and the sites they may reach (HTTPS only). */
+  commands: z.boolean().default(false),
+  commandHosts: z.array(z.string()).default([]),
   archived: z.boolean(),
 });
 export type WorkspaceDef = z.infer<typeof WorkspaceDef>;
@@ -136,7 +139,7 @@ export type GatewayToAgent = z.infer<typeof GatewayToAgent>;
 
 /** What a running task reports. Steps and changes go to the conversation as they are. */
 export type TaskEvent =
-  | { kind: "message"; message: Extract<ServerMessage, { type: "step" } | { type: "change" }> }
+  | { kind: "message"; message: Extract<ServerMessage, { type: "step" } | { type: "change" } | { type: "output" }> }
   | {
       kind: "approval";
       requestId: string;

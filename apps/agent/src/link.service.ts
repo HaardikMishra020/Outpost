@@ -58,6 +58,8 @@ const CheckParams = z.object({
   path: z.string().max(4096).optional(),
   writeExtensions: z.array(z.string().max(16)).max(50).nullable(),
   mcpServers: z.array(z.string().max(40)).max(20),
+  commands: z.boolean().optional(),
+  commandHosts: z.array(z.string().max(253)).max(20).optional(),
 });
 const UserParams = z.object({ user: z.string().min(1).max(100) });
 const AutoParams = UserParams.extend({ workspaceId: z.number().int().positive(), minutes: z.union([z.literal(15), z.literal(30), z.literal(60)]) });
@@ -382,6 +384,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
           roots: this.workspaces.roots,
           serverWriteExtensions: this.workspaces.serverWriteExtensions,
           mcpServers: this.workspaces.mcpServers,
+          commands: this.workspaces.commands,
           problems: await this.workspaces.problems(),
           suggestions: await this.workspaces.suggestions(),
         };
@@ -475,6 +478,18 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         label: "Files",
         description: "Outpost's own file tools. They work only inside the workspace folder, never on protected files such as .env.",
         installed: true,
+        readOnly: false,
+      },
+      {
+        id: "commands",
+        label: "Commands",
+        description:
+          this.workspaces.commands.sandbox === "bwrap"
+            ? "Programs run one at a time in a sandbox: only the workspace can be changed, no network except the sites a workspace allows. Turned on per workspace."
+            : this.workspaces.commands.sandbox === "none"
+              ? "Programs run WITHOUT a sandbox on this server (development setting). Turned on per workspace."
+              : `Off on this server: ${this.workspaces.commands.reason}.`,
+        installed: this.workspaces.commands.sandbox !== "off",
         readOnly: false,
       },
       ...servers.map((m) => ({ id: m.id, label: m.label, description: m.description, installed: m.installed, readOnly: true })),

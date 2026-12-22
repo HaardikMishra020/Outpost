@@ -5,6 +5,7 @@
 import fs from "node:fs/promises";
 import { z } from "zod";
 import { isProtectedName, type PathGuard } from "./guard.js";
+import type { Risk } from "./permissions.js";
 
 export type ToolResult = { ok: boolean; text: string };
 
@@ -23,6 +24,9 @@ export type ToolPreview =
     }
   | { ok: false; reason: string };
 
+/** Given to a tool while it runs: Stop, and a way to show output as it comes. */
+export type ToolContext = { signal?: AbortSignal; output?(text: string): void };
+
 export type AgentTool<S extends z.ZodType = z.ZodType> = {
   name: string;
   description: string;
@@ -31,7 +35,9 @@ export type AgentTool<S extends z.ZodType = z.ZodType> = {
   writes: boolean;
   /** For writes: describe the real effect before approval. */
   preview?(args: z.infer<S>): Promise<ToolPreview>;
-  run(args: z.infer<S>): Promise<ToolResult>;
+  /** For tools whose risk depends on the call (commands): judged by fixed rules, never by the AI. */
+  risk?(args: z.infer<S>): Risk;
+  run(args: z.infer<S>, ctx?: ToolContext): Promise<ToolResult>;
 };
 
 export function defineTool<S extends z.ZodType>(t: AgentTool<S>): AgentTool<S> {

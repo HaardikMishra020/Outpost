@@ -63,9 +63,12 @@ export default function Home() {
   }, []);
 
   // Braces matter: scrollIntoView can return a Promise, which React would take as a cleanup function.
+  // A command's live output box grows until its height limit (about 16 lines): follow it while it does.
+  const last = o.items[o.items.length - 1];
+  const growing = last?.type === "output" ? Math.min(16, last.text.split("\n").length) : 0;
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [o.items.length]);
+  }, [o.items.length, growing]);
 
   const canSend = o.connection === "open" && !o.busy && text.trim().length > 0;
 
@@ -386,6 +389,8 @@ export default function Home() {
                   );
                 case "step":
                   return <StepLine key={it.key} step={it.step} />;
+                case "output":
+                  return <LiveOutput key={it.key} text={it.text} />;
                 case "approval":
                   return <ApprovalCard key={it.key} a={it.approval} answer={o.answer} />;
                 case "notice":
@@ -499,7 +504,62 @@ function timeAgo(iso: string) {
   return new Date(iso).toLocaleDateString();
 }
 
+/** A running command's output, kept scrolled to the newest line. */
+function LiveOutput({ text }: { text: string }) {
+  const ref = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <div className="live-output" aria-live="off">
+      <span className="live-dot" aria-hidden /> Running…
+      <pre ref={ref}>{text}</pre>
+    </div>
+  );
+}
+
+/** "$ python3 app.py" for a run_command call, from its arguments. */
+function commandText(json: string): string | null {
+  try {
+    const a = JSON.parse(json) as { program?: unknown; args?: unknown; cwd?: unknown };
+    if (typeof a.program !== "string") return null;
+    const args = Array.isArray(a.args) ? a.args.map(String) : [];
+    const q = (s: string) => (/^[\w./:=@%+,-]+$/.test(s) ? s : JSON.stringify(s));
+    return `$ ${[a.program, ...args].map(q).join(" ")}${typeof a.cwd === "string" && a.cwd !== "." && a.cwd ? `   (in ${a.cwd})` : ""}`;
+  } catch {
+    return null;
+  }
+}
+
 function StepLine({ step }: { step: Step }) {
+  const command = step.kind === "tool_call" && step.tool === "run_command" ? commandText(step.text) : null;
+  if (command) {
+    return (
+      <div className="step tool_call command">
+        <span className="icon" aria-hidden>
+          {STEP_ICON.tool_call}
+        </span>
+        <code>{command}</code>
+      </div>
+    );
+  }
+  // A command's result: "Exit code: 0 (3.0 s)", with the output below (its first line repeats the command).
+  if ((step.kind === "tool_ok" || step.kind === "tool_error") && step.tool === "run_command" && step.text.startsWith("$ ")) {
+    const [, ...rest] = step.text.split("\n");
+    const head = rest.findIndex((l) => l.startsWith("Exit code:"));
+    return (
+      <div className={`step ${step.kind}`}>
+        <span className="icon" aria-hidden>
+          {STEP_ICON[step.kind]}
+        </span>
+        <span>
+          {rest.slice(0, head + 1).join(" · ") || step.text.split("\n")[0]}
+          {rest.length > head + 1 && <pre>{rest.slice(head + 1).join("\n")}</pre>}
+        </span>
+      </div>
+    );
+  }
   const label =
     step.kind === "thinking"
       ? step.text

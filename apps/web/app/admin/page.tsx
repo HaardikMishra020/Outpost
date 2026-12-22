@@ -36,6 +36,8 @@ type AdminWorkspace = {
   writeExtensions: string[] | null;
   mcpServers: string[];
   maxMode: "ask" | "risky" | "auto";
+  commands: boolean;
+  commandHosts: string[];
   archived: boolean;
   available: boolean;
   problem: string | null;
@@ -47,6 +49,8 @@ type Workspaces = {
   roots: string[];
   serverWriteExtensions: string[];
   mcpServers: McpServerView[];
+  /** Commands on the agent: its sandbox, and the sites a workspace may let commands reach. */
+  commands: { sandbox: "bwrap" | "none" | "off"; reason: string | null; hosts: string[]; maxSeconds: number };
   items: AdminWorkspace[];
   suggestions: string[];
 };
@@ -383,12 +387,15 @@ function Users({ users, me, confirm }: { users: User[]; me: string; confirm: (l:
 function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: string, r: Pending["run"]) => void }) {
   const [newMode, setNewMode] = useState("write");
   const [newLimit, setNewLimit] = useState("risky");
+  const [newCommands, setNewCommands] = useState(false);
+  const cmd = data.commands;
+  const parseHosts = (raw: string) => raw.split(/[\s,]+/).filter(Boolean);
   const types = (w: { writeExtensions: string[] | null }) => (w.writeExtensions ? w.writeExtensions.join(", ") : "all the server allows");
   const parseTypes = (raw: string) => {
     const list = raw.split(/[\s,]+/).filter(Boolean);
     return list.length ? list : null;
   };
-  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "maxMode" | "archived">>) =>
+  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "maxMode" | "commands" | "commandHosts" | "archived">>) =>
     confirm(`${label} (${w.name})`, (c) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, ...c }));
 
   const add = (e: FormEvent<HTMLFormElement>) => {
@@ -402,12 +409,15 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       mode: String(f.get("mode") ?? "write"),
       maxMode: String(f.get("maxMode") ?? "risky"),
       writeExtensions: parseTypes(String(f.get("types") ?? "")),
+      commands: f.get("commands") === "on",
+      commandHosts: parseHosts(String(f.get("hosts") ?? "")),
     };
     confirm(`Add workspace ${name}`, async (c) => {
       await api("POST", "/api/admin/workspaces", { ...body, ...c });
       form.reset();
       setNewMode("write");
       setNewLimit("risky");
+      setNewCommands(false);
     });
   };
 
@@ -438,6 +448,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
             <th title="The most users may let it run without asking. Deletes and changes that can't be undone are risky.">Permission limit</th>
             <th>File types it may write</th>
             {data.mcpServers.length > 0 && <th>Extra tools</th>}
+            <th title="Run programs (python, pip, pytest...) in the server's sandbox">Commands</th>
             <th>Status</th>
             <th />
           </tr>
@@ -495,6 +506,29 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                   })}
                 </td>
               )}
+              <td className="small">
+                {w.mode === "read" ? (
+                  <span className="muted">none (read only)</span>
+                ) : (
+                  <>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={w.commands}
+                        disabled={!w.commands && cmd.sandbox === "off"}
+                        title={cmd.sandbox === "off" ? `Off on this server: ${cmd.reason}` : undefined}
+                        onChange={() => update(w, w.commands ? "Turn off commands" : "Turn on commands", { commands: !w.commands })}
+                      />
+                      {w.commands ? "On" : "Off"}
+                    </label>
+                    {w.commands && (
+                      <div className="muted" title="Sites commands may reach (HTTPS only)">
+                        Network: {cmd.sandbox === "none" ? "not limited (no sandbox)" : w.commandHosts.length ? w.commandHosts.join(", ") : "none"}
+                      </div>
+                    )}
+                  </>
+                )}
+              </td>
               <td className="small">{w.archived ? "Archived" : w.available ? "Active" : <span className="bad">{w.problem}</span>}</td>
               <td className="row-actions">
                 <button
@@ -516,6 +550,19 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                 >
                   File types
                 </button>
+                {w.commands && (
+                  <button
+                    onClick={() => {
+                      const raw = window.prompt(
+                        `Sites commands may reach over HTTPS, separated by commas. Leave empty for no network. The server allows: ${cmd.hosts.join(", ") || "none"}.`,
+                        w.commandHosts.join(", "),
+                      );
+                      if (raw !== null) update(w, "Change the sites commands may reach", { commandHosts: parseHosts(raw) });
+                    }}
+                  >
+                    Network
+                  </button>
+                )}
                 <button onClick={() => update(w, w.archived ? "Restore" : "Archive", { archived: !w.archived })}>{w.archived ? "Restore" : "Archive"}</button>
               </td>
             </tr>
@@ -526,6 +573,24 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
       <p className="muted small">
         Archiving stops new instructions in a workspace. Its conversations stay readable, and nothing in the folder is deleted.
       </p>
+      <div className="mcp-servers small">
+        <h3>Commands</h3>
+        {cmd.sandbox === "bwrap" && (
+          <p className="muted">
+            Where commands are on, the AI can run programs such as <code>python3</code>, <code>pip</code> and <code>pytest</code>, one at a time and
+            without a shell, in a sandbox on the server: only the workspace can be changed, its protected files are hidden, there is no network
+            except the sites you allow (from the server's list: {cmd.hosts.join(", ") || "none"}), and each command stops after at most{" "}
+            {cmd.maxSeconds} s. Fixed rules decide what is safe, normal or risky; <code>sudo</code> and the like never run.
+          </p>
+        )}
+        {cmd.sandbox === "none" && (
+          <p className="bad">
+            This server runs commands without a sandbox (OUTPOST_COMMAND_SANDBOX=none): with the agent's own access to the machine and no
+            network rules. Use it only for development.
+          </p>
+        )}
+        {cmd.sandbox === "off" && <p className="muted">Commands are off on this server: {cmd.reason}.</p>}
+      </div>
       {data.mcpServers.length > 0 && (
         <div className="mcp-servers small">
           <h3>Extra tools (MCP servers)</h3>
@@ -576,6 +641,18 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
           File types it may write <span className="muted small">(empty: all the server allows)</span>
           <input name="types" autoComplete="off" placeholder={data.serverWriteExtensions.join(", ")} />
         </label>
+        {newMode === "write" && cmd.sandbox !== "off" && (
+          <label className="check">
+            <input type="checkbox" name="commands" checked={newCommands} onChange={(e) => setNewCommands(e.target.checked)} />
+            Allow commands
+          </label>
+        )}
+        {newMode === "write" && newCommands && (
+          <label className="wide">
+            Sites commands may reach <span className="muted small">(HTTPS only; empty: no network)</span>
+            <input name="hosts" autoComplete="off" placeholder={cmd.hosts.join(", ")} />
+          </label>
+        )}
         <button className="primary" type="submit">
           Add
         </button>

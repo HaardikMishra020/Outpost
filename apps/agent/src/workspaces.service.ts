@@ -28,6 +28,9 @@ import {
   type AgentTool,
 } from "@outpost/agent";
 import type { WorkspaceDef } from "@outpost/shared";
+import { checkEnvironmentTool, runCommandTool } from "./commands/command-tools.js";
+import { hostAllowed } from "./commands/net-gate.js";
+import { Sandbox } from "./commands/sandbox.js";
 import { CONFIG, type ServerConfig } from "./config.js";
 import { loadMcpConfig, type McpServerDef } from "./mcp-config.js";
 
@@ -68,6 +71,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
   private realRoots: string[] = [];
   private mcpDefs: McpServerDef[] = [];
   private idleTimer?: NodeJS.Timeout;
+  private sandbox: Sandbox | null = null;
 
   constructor(@Inject(CONFIG) private readonly cfg: ServerConfig) {}
 
@@ -83,6 +87,11 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
       else this.logger.warn(`Workspace root ${root} does not exist; workspaces inside it are unavailable.`);
     }
     this.logger.log(`Workspace roots: ${this.realRoots.join(", ") || "(none)"}`);
+
+    this.sandbox = await Sandbox.detect(this.cfg.commandSandbox);
+    if (this.sandbox.kind === "bwrap") this.logger.log(`Commands: in a bubblewrap sandbox; sites workspaces may allow: ${this.cfg.commandHosts.join(", ") || "none"}`);
+    else if (this.sandbox.kind === "none") this.logger.warn("Commands run WITHOUT A SANDBOX (OUTPOST_COMMAND_SANDBOX=none): with the agent's own access, and no network rules. Development only.");
+    else this.logger.log(`Commands are off: ${this.sandbox.reason}.`);
 
     this.idleTimer = setInterval(() => void this.stopIdle(), 60_000);
     this.idleTimer.unref();
@@ -154,12 +163,35 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
    * A workspace the admin page wants to add or change, checked against this
    * agent's limits. Returns the cleaned values to store; throws a WorkspaceError.
    */
-  async check(input: { path?: string; writeExtensions: string[] | null; mcpServers: string[] }) {
+  async check(input: { path?: string; writeExtensions: string[] | null; mcpServers: string[]; commands?: boolean; commandHosts?: string[] }) {
+    const commands = input.commands ?? false;
+    if (commands && !this.sandbox?.available) throw new WorkspaceError(`Commands can't be turned on: ${this.sandbox?.reason ?? "not ready"}.`);
     return {
       path: input.path === undefined ? null : await this.checkPath(input.path),
       writeExtensions: this.checkExtensions(input.writeExtensions),
       mcpServers: this.checkMcpServers(input.mcpServers),
+      commands,
+      commandHosts: this.checkHosts(input.commandHosts ?? []),
     };
+  }
+
+  /** Sites for commands: only within the server's own list (OUTPOST_COMMAND_HOSTS). */
+  checkHosts(list: string[]): string[] {
+    const clean = [...new Set(list.map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "")).filter(Boolean))];
+    const bad = clean.filter((h) => !/^\.?[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/.test(h));
+    if (bad.length) throw new WorkspaceError(`Not a site name: ${bad.join(", ")}. Give names like pypi.org.`);
+    const server = this.cfg.commandHosts;
+    const extra = clean.filter((h) => !server.includes(h) && (h.startsWith(".") || !hostAllowed(h, server)));
+    if (extra.length) {
+      throw new WorkspaceError(`The server does not let commands reach ${extra.join(", ")}. Its list (OUTPOST_COMMAND_HOSTS): ${server.join(", ") || "none"}.`);
+    }
+    return clean;
+  }
+
+  /** What the admin page shows about commands on this server. */
+  get commands() {
+    const s = this.sandbox;
+    return { sandbox: s?.kind ?? "off", reason: s?.reason ?? null, hosts: this.cfg.commandHosts, maxSeconds: this.cfg.commandMaxSeconds };
   }
 
   /** File types the server allows the agent to write; a workspace can only narrow this. */
@@ -283,6 +315,12 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     tools ??= outpostTools(guard);
     if (workspace.mode === "read") tools = tools.filter((t) => !t.writes);
     tools = [...tools, ...(await this.extraTools(workspace, guard, bridges, tools))];
+    if (workspace.commands && workspace.mode === "write" && this.sandbox?.available) {
+      // Checked again here: the agent's own list may have shrunk since the admin saved it.
+      const hosts = workspace.commandHosts.filter((h) => this.cfg.commandHosts.includes(h) || (!h.startsWith(".") && hostAllowed(h, this.cfg.commandHosts)));
+      const ctx = { sandbox: this.sandbox, guard, hosts, maxSeconds: this.cfg.commandMaxSeconds };
+      tools = [...tools, checkEnvironmentTool(ctx), runCommandTool(ctx)];
+    }
     this.logger.log(`Workspace "${workspace.name}" (${workspace.mode}): ${tools.map((t) => t.name).join(", ")}`);
     return { workspace, guard, tools, bridges, users: 0, lastUsed: Date.now(), stale: false };
   }

@@ -17,7 +17,7 @@ const refusal = async (p: Promise<unknown>) => {
 };
 
 describe("workspaces on the agent", () => {
-  const setup = async (opts: { roots?: string[]; writeExtensions?: string[] } = {}) => {
+  const setup = async (opts: { roots?: string[]; writeExtensions?: string[]; commandSandbox?: string } = {}) => {
     const base = tmp();
     const root = path.join(base, "root");
     fs.mkdirSync(path.join(root, "a", "b"), { recursive: true });
@@ -30,6 +30,9 @@ describe("workspaces on the agent", () => {
       mcpFilesystem: false,
       mcpConfig: path.join(base, "no-mcp.json"),
       writeExtensions: opts.writeExtensions ?? ["md", "txt"],
+      commandSandbox: opts.commandSandbox ?? "off",
+      commandHosts: ["pypi.org", ".pythonhosted.org"],
+      commandMaxSeconds: 60,
     } as any);
     await svc.onModuleInit();
     return { base, root, svc };
@@ -40,6 +43,8 @@ describe("workspaces on the agent", () => {
     writeExtensions: null,
     mcpServers: [],
     maxMode: "risky",
+    commands: false,
+    commandHosts: [],
     archived: false,
     ...over,
   });
@@ -64,11 +69,39 @@ describe("workspaces on the agent", () => {
       path: path.join(root, "a"),
       writeExtensions: ["md"],
       mcpServers: [],
+      commands: false,
+      commandHosts: [],
     });
-    expect(await svc.check({ writeExtensions: null, mcpServers: [] })).toEqual({ path: null, writeExtensions: null, mcpServers: [] });
+    expect(await svc.check({ writeExtensions: null, mcpServers: [] })).toEqual({ path: null, writeExtensions: null, mcpServers: [], commands: false, commandHosts: [] });
     expect(await refusal(svc.check({ writeExtensions: ["md", "exe"], mcpServers: [] }))).toMatch(/exe/);
     expect(await refusal(svc.check({ writeExtensions: [], mcpServers: [] }))).toMatch(/at least one/);
     expect(await refusal(svc.check({ writeExtensions: null, mcpServers: ["shell"] }))).toMatch(/mcp\.json/);
+  });
+
+  it("allows commands only with a sandbox, and sites only from the server's own list", async () => {
+    const off = (await setup()).svc;
+    expect(await refusal(off.check({ writeExtensions: null, mcpServers: [], commands: true }))).toMatch(/Commands can't be turned on: commands are turned off/);
+    const { root, svc } = await setup({ commandSandbox: "none" });
+    const ok = await svc.check({ writeExtensions: null, mcpServers: [], commands: true, commandHosts: ["https://PyPI.org/simple/", "files.pythonhosted.org"] });
+    expect(ok).toMatchObject({ commands: true, commandHosts: ["pypi.org", "files.pythonhosted.org"] });
+    expect(await refusal(svc.check({ writeExtensions: null, mcpServers: [], commands: true, commandHosts: ["evil.example"] }))).toMatch(/does not let commands reach evil.example/);
+    expect(await refusal(svc.check({ writeExtensions: null, mcpServers: [], commands: true, commandHosts: [".org"] }))).toMatch(/Not a site name|does not let/);
+    expect(await refusal(svc.check({ writeExtensions: null, mcpServers: [], commands: true, commandHosts: [".pythonhosted.org.evil"] }))).toMatch(/does not let/);
+    expect(await refusal(svc.check({ writeExtensions: null, mcpServers: [], commands: true, commandHosts: ["10.0.0.1:22"] }))).toMatch(/Not a site name|does not let/);
+
+    // The tools come only where commands are on and the workspace may change things.
+    svc.setDefinitions([
+      def({ id: 1, path: path.join(root, "a"), commands: true, commandHosts: ["pypi.org"] }),
+      def({ id: 2, path: path.join(root, "a", "b"), commands: true, mode: "read" }),
+    ]);
+    const names = async (id: number) => {
+      const rt = await svc.acquire(id);
+      svc.release(rt);
+      return rt.tools.map((t) => t.name);
+    };
+    expect(await names(1)).toEqual(expect.arrayContaining(["run_command", "check_environment"]));
+    expect(await names(2)).not.toContain("run_command");
+    expect(svc.commands).toMatchObject({ sandbox: "none", hosts: ["pypi.org", ".pythonhosted.org"] });
   });
 
   it("works only in workspaces the gateway sent, and checks each again", async () => {
