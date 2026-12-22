@@ -370,6 +370,7 @@ select option { background: var(--panel); }
 .add-workspace { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
 .add-workspace button { justify-self: start; }
 .row-actions.start { justify-content: flex-start; }
+.wide-row { grid-column: 1 / -1; margin: 0; }
 .enrol-code { margin-top: 16px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; display: grid; gap: 10px; }
 .enrol-code h3, .enrol-code p { margin: 0; }
 .enrol-code pre { margin: 0; padding: 12px; border-radius: 8px; background: rgb(0 0 0 / 0.25); white-space: pre-wrap; word-break: break-all; user-select: all; }

@@ -79,6 +79,20 @@ Each conversation has a mode, picked next to the model in the message box. It ap
 - Admins set a **permission limit** per workspace (Ask every time, Ask for risky only, or Auto allowed); users can pick any mode up to it. New workspaces get Ask for risky only. Lowering the limit lowers every conversation above it straight away, with a note in each.
 - Mode changes, Auto ending, and the limit lowering a conversation are all noted in the conversation and the audit log.
 
+## Approvals with passkeys
+
+Approving a change, and turning on Auto, need your **passkey** (fingerprint, face or device PIN). The server's agent keeps the passkeys it trusts and checks every signature itself, so the gateway in between can pass approvals on but can't make them.
+
+1. On the server, someone with access makes a one-time code for you: `pnpm passkey-code <username>` (it works once, for 15 minutes).
+2. In the browser, open **Account → Passkeys for approvals**, name the passkey and type the code. Your device makes the passkey; the code never leaves the browser (only an HMAC of it, tied to the new key, is sent), so a gateway that swapped in its own key couldn't use it.
+3. From then on, **Approve with passkey** signs that one request (the agent made its challenge), and picking **Auto** signs a grant for that workspace and time.
+
+- Without a passkey's grant, a conversation set to Auto runs as Ask for risky only, with a note. Ask for risky only itself needs no signature: what it runs without asking can be undone.
+- `pnpm passkeys` lists the trusted passkeys; `pnpm passkeys remove <id>` removes one (or **Remove** on the Account page). Removing one ends the Auto it granted.
+- The agent accepts signatures only from the addresses in `OUTPOST_APPROVAL_ORIGINS` (default `http://localhost:3000`). Passkeys need https, except on localhost.
+- `OUTPOST_SIGNED_APPROVALS=off` on the agent turns this off (the gateway's word is enough, as before).
+- What it doesn't cover: the gateway also serves the page, so a gateway taken over could show one change and have you sign another. It stops approvals made without you, not a page that misleads you.
+
 ## Saved conversations and models
 
 - Conversations are saved on the server (`data/outpost.db`, SQLite) and survive restarts. The sidebar lists yours, newest first; **+ New conversation** starts another.
@@ -275,6 +289,8 @@ It also installs the `outpost` (gateway) and `outpost-agent` systemd services an
 - **Logs:** `journalctl -u outpost -u outpost-agent`. The audit logs are `/var/log/outpost/audit.jsonl` (gateway) and `agent-audit.jsonl` (agent).
 - **Update:** unpack the new version and run `install.sh` again. If the new version doesn't start, the installer puts the previous one back.
 - **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]`.
+- **Passkeys for approvals:** `sudo outpost-admin passkey-code <user>` makes a one-time code; `sudo outpost-admin passkeys` lists them. Set `OUTPOST_APPROVAL_ORIGINS` to the https address people use.
+- **Enrol the agent with a gateway elsewhere:** `sudo outpost-admin enrol <code> --replace`, then `sudo systemctl restart outpost-agent`.
 - **Back up** `/var/lib/outpost` and `/etc/outpost`.
 - **Workspaces outside `/srv/outpost`:** add the folder to `OUTPOST_WORKSPACE_ROOTS`. Also add it to `ReadWritePaths` with `sudo systemctl edit outpost-agent`, otherwise the sandbox keeps it read-only.
 
@@ -309,6 +325,7 @@ docker run --rm outpost-linux-check
 
 - **Path guard inside every tool:** real paths only, so `..`, symlinks and junctions can't escape. Protected names are refused and hidden: `.env`, `.git`, `.ssh`, key files.
 - **Changes follow the permission mode;** risky ones (deleting, anything that can't be undone) ask unless the conversation is in Auto, which needs the workspace's limit to allow it. If the guard would refuse a write anyway, Outpost doesn't even ask.
+- **Approvals and Auto are signed** with the person's passkey and checked on the agent (WebAuthn: the agent's own challenge, the allowed origin and site, user verification, the counter). New passkeys need a one-time code made on the server (see "Approvals with passkeys").
 - **AI answers are validated.** Unknown tools and bad arguments are refused. Tool output goes back to the AI marked as data.
 - **Login:**
   - scrypt password hashes, stored in the database;
@@ -340,8 +357,8 @@ pnpm test
 This runs:
 
 - 116 tests of the agent library (`packages/agent`): 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed.
-- 25 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, the agent's saved identity, and 10 that run undo against real git in a temp folder.
-- 91 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA. No key is needed.
+- 33 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, and 10 that run undo against real git in a temp folder.
+- 93 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant. No key is needed.
 
 Tests use temporary databases, never the ones in `data/`.
 

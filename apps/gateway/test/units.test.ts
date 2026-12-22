@@ -245,7 +245,7 @@ describe("saved conversations", () => {
     expect(svc.exportMarkdown(c.id, other)).toBeNull();
   });
 
-  it("after a restart, open approvals are expired and a running instruction is marked stopped", () => {
+  it("after a restart, open approvals are expired and a running instruction is marked stopped", async () => {
     const { store, owner, ws, svc } = setup();
     const c = svc.create(owner, ws, "small");
     c.broadcast({ type: "user_message", text: "make it", at: "t" });
@@ -257,7 +257,7 @@ describe("saved conversations", () => {
     expect(shown.at(-2)).toMatchObject({ type: "approval_closed", id: "a1", outcome: "expired" });
     expect(shown.at(-1)).toMatchObject({ type: "reply", status: "stopped" });
     // The approval cannot be used.
-    expect(again.answer("a1", true)).toBe(false);
+    expect(await again.answer("a1", true)).toMatch(/no longer open/);
   });
 
   it("names a conversation after its first instruction, and can be renamed", () => {
@@ -346,9 +346,45 @@ describe("Conversation approvals", () => {
     c.attach({ send: (m) => sent.push(m) });
     const p = c.requestApproval(req);
     const id = sent.find((m) => m.type === "approval_request").id;
-    expect(c.answer(id, true)).toBe(true);
+    expect(await c.answer(id, true)).toBeNull();
     expect(await p).toBe("approved");
-    expect(c.answer(id, true)).toBe(false);
+    expect(await c.answer(id, true)).toMatch(/no longer open/);
+  });
+
+  it("with a check (the agent and the passkey), a refusal keeps it open, and it can't expire while checking", async () => {
+    vi.useFakeTimers();
+    const c = conv(1_000);
+    const sent: any[] = [];
+    c.attach({ send: (m) => sent.push(m) });
+    let answerCheck: (v: string | null) => void = () => undefined;
+    const checks: unknown[] = [];
+    const p = c.requestApproval(req, undefined, { challenge: "abc", credentials: ["k1"] }, (a) => {
+      checks.push(a);
+      return new Promise((r) => (answerCheck = r));
+    });
+    const open = sent.find((m) => m.type === "approval_request");
+    expect(open.signing).toEqual({ challenge: "abc", credentials: ["k1"] });
+
+    const first = c.answer(open.id, true);
+    expect(await c.answer(open.id, true)).toMatch(/no longer open/); // one check at a time
+    vi.advanceTimersByTime(5_000); // past its expiry: still waiting for the check
+    answerCheck("The passkey signature is not valid.");
+    expect(await first).toBe("The passkey signature is not valid.");
+    expect(sent.some((m) => m.type === "approval_closed")).toBe(false);
+
+    const second = c.answer(open.id, true, { id: "k1", clientDataJSON: "", authenticatorData: "", signature: "" });
+    answerCheck(null);
+    expect(await second).toBeNull();
+    expect(await p).toBe("approved");
+    expect(checks).toHaveLength(2);
+    // Rejecting needs no check.
+    const sent2: any[] = [];
+    const c2 = conv(60_000);
+    c2.attach({ send: (m) => sent2.push(m) });
+    const p2 = c2.requestApproval(req, undefined, undefined, async () => "never asked");
+    expect(await c2.answer(sent2[0].id, false)).toBeNull();
+    expect(await p2).toBe("rejected");
+    vi.useRealTimers();
   });
 
   it("expires", async () => {

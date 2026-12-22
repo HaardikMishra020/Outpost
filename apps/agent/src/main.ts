@@ -4,12 +4,16 @@
  *
  *   node dist/main.js               run
  *   node dist/main.js enrol <code>  enrol with a code from the admin page, then run normally
+ *   node dist/main.js passkey-code <username>   a one-time code to add a passkey for approvals
+ *   node dist/main.js passkeys [remove <id>]    the passkeys this server trusts
  */
 import "reflect-metadata";
 import { Logger } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { AgentModule } from "./agent.module.js";
 import { loadConfig } from "./config.js";
+import { AuditService } from "./audit.service.js";
+import { AgentStore } from "./db/store.js";
 import { certExpiry, enrol, loadIdentity, saveIdentity } from "./identity.js";
 
 async function enrolCommand(args: string[]) {
@@ -26,6 +30,43 @@ async function enrolCommand(args: string[]) {
   console.log("Start (or restart) the agent to connect.");
 }
 
+/** Run on the server, so only someone with access to it can let a new passkey approve changes. */
+function passkeyCode(args: string[]) {
+  const cfg = loadConfig();
+  const user = args[0]?.trim();
+  if (!user || !/^[A-Za-z0-9._-]{2,40}$/.test(user)) throw new Error("Usage: pnpm passkey-code <username>  (the Outpost user who will add the passkey)");
+  const store = AgentStore.open(cfg);
+  try {
+    const code = store.passkeys.createCode(user, cfg.pairMinutes);
+    new AuditService(cfg).record("passkey_code_created", { user, minutes: cfg.pairMinutes });
+    console.log(`One-time code for ${user}: ${code}`);
+    console.log(`On the Account page, choose "Add a passkey" and type it in within ${cfg.pairMinutes} minutes. It works once.`);
+    if (!cfg.signedApprovals) console.log("Note: OUTPOST_SIGNED_APPROVALS is off, so approvals don't need a passkey yet.");
+  } finally {
+    store.database.close();
+  }
+}
+
+function passkeysCommand(args: string[]) {
+  const cfg = loadConfig();
+  const store = AgentStore.open(cfg);
+  try {
+    if (args[0] === "remove") {
+      const key = args[1] ? store.passkeys.byId(args[1]) : null;
+      if (!key) throw new Error("Usage: pnpm passkeys remove <id>  (ids from: pnpm passkeys)");
+      store.passkeys.remove(key.id);
+      new AuditService(cfg).record("passkey_removed", { user: key.username, passkey: key.id, name: key.name, by: "command line" });
+      console.log(`Removed "${key.name}" (${key.username}).`);
+      return;
+    }
+    const all = store.passkeys.list();
+    if (!all.length) return console.log("No passkeys yet. Make a code with: pnpm passkey-code <username>");
+    for (const k of all) console.log(`${k.username}\t${k.name}\tadded ${k.createdAt.slice(0, 10)}\tlast used ${k.lastUsed?.slice(0, 10) ?? "never"}\t${k.id}`);
+  } finally {
+    store.database.close();
+  }
+}
+
 async function bootstrap() {
   const cfg = loadConfig();
   const app = await NestFactory.createApplicationContext(AgentModule.forConfig(cfg), { logger: ["log", "warn", "error"] });
@@ -34,7 +75,10 @@ async function bootstrap() {
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
-(cmd === "enrol" ? enrolCommand(rest) : bootstrap()).catch((err) => {
+const commands: Record<string, (args: string[]) => unknown> = { enrol: enrolCommand, "passkey-code": passkeyCode, passkeys: passkeysCommand };
+Promise.resolve()
+  .then(() => (cmd && commands[cmd] ? commands[cmd]!(rest) : bootstrap()))
+  .catch((err) => {
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);
 });

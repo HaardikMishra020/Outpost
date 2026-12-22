@@ -265,9 +265,11 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
         if (error) sink.send({ type: "error", message: error });
         break;
       }
-      case "approval":
-        if (!conv?.answer(msg.id, msg.approved)) sink.send({ type: "error", message: "That approval is no longer open." });
+      case "approval": {
+        const problem = conv ? await conv.answer(msg.id, msg.approved, msg.assertion) : "That approval is no longer open.";
+        if (problem) sink.send({ type: "error", message: problem });
         break;
+      }
       case "undo":
         if (conv) await this.undo(tab, conv, msg.id);
         break;

@@ -509,9 +509,12 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
 
   // ---------- used by the rest of the gateway ----------
 
-  /** Ask the agent; rejects with an AgentError (503 when it is not connected or does not answer). */
-  request<T>(method: RequestMethod, params: unknown = {}): Promise<T> {
-    if (!this.connected) return Promise.reject(new AgentError(503, NOT_CONNECTED));
+  /**
+   * Ask the agent; rejects with an AgentError (503 when it is not connected or does not answer).
+   * With `waitForResume`, a request made while the link is briefly down waits for it to come back.
+   */
+  request<T>(method: RequestMethod, params: unknown = {}, opts: { waitForResume?: boolean } = {}): Promise<T> {
+    if (!this.connected && !(opts.waitForResume && this.session)) return Promise.reject(new AgentError(503, NOT_CONNECTED));
     if (this.pending.size >= MAX_PENDING) return Promise.reject(new AgentError(503, "The server's agent is busy. Try again in a moment."));
     const id = randomUUID();
     return new Promise<T>((resolve, reject) => {
@@ -543,6 +546,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     if (this.tasks.has(taskId)) this.send({ type: "task_mode", taskId, mode });
   }
 
+  /** Not approved (approving is the "approve" request, with the passkey's signature). */
   taskApproval(taskId: string, requestId: string, outcome: Extract<GatewayToAgent, { type: "task_approval" }>["outcome"]) {
     if (this.tasks.has(taskId)) this.send({ type: "task_approval", taskId, requestId, outcome });
   }

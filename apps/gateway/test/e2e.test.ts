@@ -16,6 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { hashPassword } from "../src/auth/password.js";
 import { codeAt, stepOf } from "../src/auth/totp.js";
+import { FakePasskey } from "../../agent/test/fake-passkey.js";
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PASSWORD = "test password for e2e";
@@ -65,6 +66,14 @@ function startProxy(target: number) {
       }),
     ),
   );
+}
+
+/** The tester's passkey, added in the first approval test; approving signs with it as a browser would. */
+const passkey = new FakePasskey(-7);
+let passkeyOrigin = "";
+function approve(s: { send: (m: unknown) => Promise<unknown> }, approval: { id: string; signing?: { challenge: string } }) {
+  if (!approval.signing) throw new Error("expected the approval to ask for a passkey");
+  return s.send({ type: "approval", id: approval.id, approved: true, assertion: passkey.sign(approval.signing.challenge, { origin: passkeyOrigin }) });
 }
 
 /** Wait until fn() is true (checked every 100 ms, up to 10 s). */
@@ -200,6 +209,7 @@ beforeAll(async () => {
   const enrolFile = path.join(base, "data", "agent-enrol");
   gateway = await startFakeGateway(gwPort);
   origin = `http://localhost:${port}`;
+  passkeyOrigin = origin;
   // The gateway: users, conversations, the admin API. No AI key, no folders.
   serverEnv = {
     PATH: process.env.PATH,
@@ -238,6 +248,8 @@ beforeAll(async () => {
     // Renew at every connection, so renewal and switching certificates are always exercised.
     OUTPOST_RENEW_BEFORE_HOURS: "100000",
     OUTPOST_RECONNECT_MAX_MS: "500",
+    // Passkey signatures from the test's "browser" (approvals need one: the default).
+    OUTPOST_APPROVAL_ORIGINS: origin,
     // The repository's own mcp.json (the Git server), so the policy tested is the real one.
     OUTPOST_MCP_CONFIG: path.join(serverDir, "..", "..", "mcp.json"),
   };
@@ -394,6 +406,28 @@ describe("Outpost server end to end", () => {
     s.ws.close();
   });
 
+  it("adds a passkey for approvals only with a one-time code made on the server", async () => {
+    const first = await (await api("GET", "/api/passkeys", cookie)).json();
+    expect(first).toEqual({ required: true, origins: [origin], items: [] });
+
+    // Without a code from the server, nothing is added.
+    expect((await api("POST", "/api/passkeys", cookie, passkey.registration("tester", "Laptop", "2222-3333-4444"))).status).toBe(403);
+    const made = await agentCli(["passkey-code", "tester"]);
+    expect(made.code).toBe(0);
+    const code = made.out.match(/[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}/)![0];
+    // The code is tied to the user and the key: a gateway swapping in its own key can't use it.
+    const intruder = new FakePasskey();
+    expect((await api("POST", "/api/passkeys", cookie, { ...passkey.registration("tester", "Laptop", code), publicKey: intruder.spki })).status).toBe(403);
+    expect((await api("POST", "/api/passkeys", cookie, { ...passkey.registration("tester", "Laptop", code), alg: 7 })).status).toBe(403);
+    const added = await api("POST", "/api/passkeys", cookie, passkey.registration("tester", "Laptop", code));
+    expect(added.status).toBe(201);
+    expect((await api("POST", "/api/passkeys", cookie, intruder.registration("tester", "Other", code))).status).toBe(403); // used
+    const listed = await (await api("GET", "/api/passkeys", cookie)).json();
+    expect(listed.items).toEqual([expect.objectContaining({ id: passkey.id, name: "Laptop", lastUsed: null })]);
+    expect((await agentCli(["passkeys"])).out).toContain("tester\tLaptop");
+    expect(fs.readFileSync(agentAudit, "utf8")).not.toContain(code);
+  });
+
   it("starts a saved conversation with the first instruction, with an approval", async () => {
     const s = openSocket(cookie);
     await s.next((m) => m.type === "conversation_list", 0);
@@ -418,7 +452,22 @@ describe("Outpost server end to end", () => {
     expect(tab2.inbox.some((m) => m.type === "user_message")).toBe(true);
     tab2.ws.close();
 
+    // The approval asks for this user's passkey; approving without it, or with another key, is refused and it stays open.
+    expect(approval.signing).toEqual({ challenge: expect.any(String), credentials: [passkey.id] });
+    let mark = s.inbox.length;
     await s.send({ type: "approval", id: approval.id, approved: true });
+    expect((await s.next((m) => m.type === "error", mark)).message).toMatch(/needs your passkey/);
+    mark = s.inbox.length;
+    const stranger = new FakePasskey();
+    await s.send({ type: "approval", id: approval.id, approved: true, assertion: { ...stranger.sign(approval.signing.challenge, { origin }), id: passkey.id } });
+    expect((await s.next((m) => m.type === "error", mark)).message).toMatch(/not valid/);
+    mark = s.inbox.length;
+    await s.send({ type: "approval", id: approval.id, approved: true, assertion: passkey.sign(approval.signing.challenge, { origin: "https://evil.example" }) });
+    expect((await s.next((m) => m.type === "error", mark)).message).toMatch(/doesn't accept/);
+    expect(s.inbox.some((m) => m.type === "approval_closed")).toBe(false);
+    expect(fs.existsSync(path.join(root, "First.md"))).toBe(false);
+
+    await approve(s, approval);
     const reply = await s.next((m) => m.type === "reply", 0);
     expect(reply).toMatchObject({ status: "finished", text: "Done.", usage: { input: 200, output: 20, cached: 80 } });
     expect(fs.readFileSync(path.join(root, "First.md"), "utf8")).toBe("hello from First");
@@ -428,7 +477,7 @@ describe("Outpost server end to end", () => {
     expect(after.items[0].tokens).toEqual({ input: 200, output: 20, cached: 80 });
 
     // The approval was single-use.
-    await s.send({ type: "approval", id: approval.id, approved: true });
+    await approve(s, approval);
     await s.next((m) => m.type === "error" && m.message.includes("no longer open"), 0);
 
     // Malformed messages are refused, not crashed on.
@@ -444,7 +493,7 @@ describe("Outpost server end to end", () => {
     await s.next((m) => m.type === "hello", 0);
     await s.send({ type: "instruction", text: "Write a file named Undoable", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", 0);
-    await s.send({ type: "approval", id: approval.id, approved: true });
+    await approve(s, approval);
     const { change } = await s.next((m) => m.type === "change", 0);
     expect(change).toMatchObject({ tool: "write_file", files: [{ path: "Undoable.md", status: "added" }], createdDirs: [] });
     await s.next((m) => m.type === "reply", 0);
@@ -490,7 +539,7 @@ describe("Outpost server end to end", () => {
     expect(approval.undo).toEqual({ available: true });
     expect(fs.existsSync(path.join(root, "old", "notes.md"))).toBe(true); // nothing before approval
 
-    await s.send({ type: "approval", id: approval.id, approved: true });
+    await approve(s, approval);
     const { change } = await s.next((m) => m.type === "change", 0);
     expect(change.files).toEqual([{ path: "old/notes.md", status: "deleted" }]);
     await finished(s);
@@ -548,6 +597,30 @@ describe("Outpost server end to end", () => {
     await s.send({ type: "set_mode", mode: "auto" });
     const noTime = await s.next((m) => m.type === "error", mark);
     expect(noTime.message).toContain("how long");
+
+    // The gateway's word isn't enough: without a grant signed by the passkey, the agent runs it as Ask for risky only.
+    await s.send({ type: "set_mode", mode: "auto", minutes: 15 });
+    await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "auto", mark);
+    mark = s.inbox.length;
+    await s.send({ type: "instruction", text: "Delete gone" });
+    await s.next((m) => m.type === "step" && m.step.kind === "mode" && /not confirmed with your passkey/.test(m.step.text), mark);
+    const unsigned = await s.next((m) => m.type === "approval_request", mark);
+    await s.send({ type: "approval", id: unsigned.id, approved: false });
+    await s.next((m) => m.type === "reply", mark);
+    expect(fs.existsSync(path.join(root, "gone", "a.md"))).toBe(true);
+
+    // Signed for this workspace and time: the agent grants it.
+    const ch = await (await api("POST", "/api/auto/challenge", cookie, { workspace: 1, minutes: 15 })).json();
+    expect(ch).toEqual({ required: true, challenge: expect.any(String), credentials: [passkey.id] });
+    expect((await api("POST", "/api/auto/grant", cookie, { workspace: 1, minutes: 30, challenge: ch.challenge, assertion: passkey.sign(ch.challenge, { origin }) })).status).toBe(403);
+    const ch2 = await (await api("POST", "/api/auto/challenge", cookie, { workspace: 1, minutes: 15 })).json();
+    const granted = await api("POST", "/api/auto/grant", cookie, { workspace: 1, minutes: 15, challenge: ch2.challenge, assertion: passkey.sign(ch2.challenge, { origin }) });
+    expect(granted.status).toBe(200);
+    expect(Date.parse((await granted.json()).until) - Date.now()).toBeGreaterThan(14 * 60_000);
+    mark = s.inbox.length;
+    await s.send({ type: "set_mode", mode: "risky" });
+    await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "risky", mark);
+    mark = s.inbox.length;
     await s.send({ type: "set_mode", mode: "auto", minutes: 15 });
     const listed = await s.next((m) => m.type === "conversation_list" && m.items.find((c: any) => c.id === conv.id)?.mode === "auto", mark);
     const until = Date.parse(listed.items.find((c: any) => c.id === conv.id).autoUntil);
@@ -640,7 +713,7 @@ describe("Outpost server end to end", () => {
     expect(t.inbox.find((m) => m.type === "approval_closed" && m.id === approval.id)?.outcome).toBe("expired");
     expect(t.inbox.filter((m) => m.type === "reply").at(-1)).toMatchObject({ status: "stopped", text: expect.stringMatching(/restarted|shut down/) });
 
-    await t.send({ type: "approval", id: approval.id, approved: true });
+    await approve(t, approval);
     await t.next((m) => m.type === "error" && m.message.includes("no longer open"), 0);
     expect(fs.existsSync(path.join(root, "Third.md"))).toBe(false);
     t.ws.close();
@@ -684,7 +757,7 @@ describe("Outpost server end to end", () => {
 
     proxy.cut();
     await s.next((m) => m.type === "gateway" && !m.status.usable, mark);
-    await s.send({ type: "approval", id: approval.id, approved: true });
+    await approve(s, approval);
     // The agent dials again within the grace period; the answer reaches it and the instruction finishes.
     const reply = await s.next((m) => m.type === "reply", mark);
     expect(reply).toMatchObject({ status: "finished" });

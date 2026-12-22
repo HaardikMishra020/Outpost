@@ -441,7 +441,7 @@ export default function Home() {
                       value={modeValue}
                       onChange={(v) => {
                         const [mode, minutes] = v.split(":");
-                        o.setMode(mode as PermissionMode, minutes ? Number(minutes) : undefined);
+                        void o.setMode(mode as PermissionMode, minutes ? Number(minutes) : undefined);
                       }}
                       disabled={o.connection !== "open"}
                       options={modeOptions}
@@ -523,8 +523,18 @@ function StepLine({ step }: { step: Step }) {
   );
 }
 
-function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boolean) => boolean }) {
+function ApprovalCard({ a, answer }: { a: Approval; answer: (a: Approval, ok: boolean) => Promise<string | null> }) {
   const [left, setLeft] = useState(() => secondsLeft(a.expiresAt));
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const noPasskey = !!a.signing && a.signing.credentials.length === 0;
+  const reply = async (ok: boolean) => {
+    setBusy(true);
+    setProblem(null);
+    const p = await answer(a, ok);
+    setBusy(false);
+    if (p) setProblem(p);
+  };
   useEffect(() => {
     if (a.outcome) return;
     const t = setInterval(() => setLeft(secondsLeft(a.expiresAt)), 1000);
@@ -563,11 +573,23 @@ function ApprovalCard({ a, answer }: { a: Approval; answer: (id: string, ok: boo
           {a.undo ? (a.undo.available ? "You can undo this afterwards. " : `This can't be undone afterwards: ${a.undo.reason}. `) : ""}
           Expires in {formatLeft(left)}.
         </span>
-        <button onClick={() => answer(a.id, false)}>Reject</button>
-        <button className="primary" onClick={() => answer(a.id, true)}>
-          Approve
+        <button onClick={() => void reply(false)} disabled={busy}>
+          Reject
+        </button>
+        <button className="primary" onClick={() => void reply(true)} disabled={busy || noPasskey} title={a.signing ? "Confirm with your passkey" : undefined}>
+          {busy ? "Waiting for your passkey…" : a.signing ? "Approve with passkey" : "Approve"}
         </button>
       </div>
+      {noPasskey && (
+        <div className="warning">
+          This server only accepts approvals signed with your passkey, and you have none there yet. Add one on the <a href="/account/">Account</a> page.
+        </div>
+      )}
+      {problem && (
+        <div className="warning" role="alert">
+          {problem}
+        </div>
+      )}
     </section>
   );
 }

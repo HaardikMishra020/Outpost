@@ -4,8 +4,10 @@
  * approvals through the gateway, and a full audit trail here on the server.
  *
  * The gateway stores the conversation and passes approvals on; this agent
- * decides what may run. The mode comes from the gateway (signed by the
- * browser from step 4 on), and every change is checked again here: risk
+ * decides what may run. With signed approvals (the default), a change that
+ * waits for approval runs only when a passkey this server trusts signed that
+ * request, and Auto runs only while a passkey's signed grant lasts; otherwise
+ * it works as "Ask for risky only". Every change is checked again here: risk
  * rules, the workspace's limit, the guard inside each tool.
  */
 import { randomUUID } from "node:crypto";
@@ -28,20 +30,33 @@ import {
   type Model,
   type PermissionMode,
 } from "@outpost/agent";
-import type { ApprovalOutcome, GatewayToAgent, ModeState, Step, TaskEvent } from "@outpost/shared";
+import type { ApprovalOutcome, GatewayToAgent, ModeState, PasskeyAssertion, Step, TaskEvent } from "@outpost/shared";
 import { AuditService } from "./audit.service.js";
 import { CONFIG, type AgentConfig } from "./config.js";
 import { changeInfo } from "./db/changes.js";
 import { AgentStore } from "./db/store.js";
+import { PasskeysService } from "./passkeys.service.js";
 import { SnapshotsService } from "./snapshots.service.js";
+import { WebAuthnError } from "./webauthn.js";
 import { WorkspaceError, WorkspacesService, type Runtime } from "./workspaces.service.js";
 
 type Start = Extract<GatewayToAgent, { type: "task_start" }>;
 type Running = {
+  user: string;
   abort: AbortController;
   mode: ModeState;
-  approvals: Map<string, (outcome: ApprovalOutcome) => void>;
+  approvals: Map<string, { resolve: (outcome: ApprovalOutcome) => void; challenge: Buffer | null }>;
 };
+
+/** Approving was refused; status is HTTP-like. */
+export class ApproveError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 /** The mode for the next step: Auto ends once its time is up; nothing goes above the workspace's limit. */
 export function effectiveMode(m: ModeState, now = Date.now()): PermissionMode {
@@ -63,6 +78,7 @@ export class TasksService {
     private readonly workspaces: WorkspacesService,
     private readonly snapshots: SnapshotsService,
     private readonly store: AgentStore,
+    private readonly passkeys: PasskeysService,
   ) {}
 
   get count() {
@@ -74,15 +90,34 @@ export class TasksService {
     if (t) t.mode = mode;
   }
 
-  answer(taskId: string, requestId: string, outcome: ApprovalOutcome) {
-    const resolve = this.running.get(taskId)?.approvals.get(requestId);
-    resolve?.(outcome);
+  /** Not approved: rejected, expired or stopped. */
+  answer(taskId: string, requestId: string, outcome: Exclude<ApprovalOutcome, "approved">) {
+    this.running.get(taskId)?.approvals.get(requestId)?.resolve(outcome);
+  }
+
+  /** Approve one waiting change: with signed approvals, only with a valid signature from the task user's passkey. */
+  approve(taskId: string, requestId: string, assertion: PasskeyAssertion | undefined) {
+    const t = this.running.get(taskId);
+    const waiting = t?.approvals.get(requestId);
+    if (!t || !waiting) throw new ApproveError(404, "That approval is no longer open.");
+    if (waiting.challenge) {
+      if (!assertion) throw new ApproveError(403, "Approving needs your passkey on this server.");
+      try {
+        const key = this.passkeys.check(t.user, waiting.challenge, assertion);
+        this.audit.record("approval_signed", { user: t.user, task: taskId, request: requestId, passkey: key.id });
+      } catch (err) {
+        if (!(err instanceof WebAuthnError)) throw err;
+        this.audit.record("signature_refused", { user: t.user, task: taskId, request: requestId, reason: err.message });
+        throw new ApproveError(403, err.message);
+      }
+    }
+    waiting.resolve("approved");
   }
 
   stop(taskId: string) {
     const t = this.running.get(taskId);
     if (!t) return;
-    for (const resolve of t.approvals.values()) resolve("stopped");
+    for (const w of t.approvals.values()) w.resolve("stopped");
     t.abort.abort();
   }
 
@@ -108,7 +143,7 @@ export class TasksService {
       return;
     }
 
-    const running: Running = { abort: new AbortController(), mode: task.mode, approvals: new Map() };
+    const running: Running = { user: task.user, abort: new AbortController(), mode: task.mode, approvals: new Map() };
     this.running.set(task.taskId, running);
     const workspace = rt.workspace.name;
     const audited = { ...base, workspace };
@@ -118,7 +153,18 @@ export class TasksService {
     try {
       const undo = await this.snapshots.status(rt.workspace);
       // The mode is read again before every change, so a switch mid-run applies from the next step.
-      const modeNow = () => effectiveMode(running.mode);
+      // Auto also needs this server's own grant (a passkey's signature) while signed approvals are on.
+      let unsignedAutoNoted = false;
+      const modeNow = (): PermissionMode => {
+        const mode = effectiveMode(running.mode);
+        if (mode !== "auto" || this.passkeys.autoAllowedUntil(task.user, task.workspaceId)) return mode;
+        if (!unsignedAutoNoted) {
+          unsignedAutoNoted = true;
+          this.audit.record("auto_unsigned", audited);
+          step({ kind: "mode", step: 0, text: "Auto was not confirmed with your passkey on this server, so this runs as Ask for risky only." });
+        }
+        return capMode("risky", running.mode.max);
+      };
       const planOnly = modeNow() === "plan";
 
       // Every write runs between two snapshots and is recorded, so it can be undone.
@@ -186,14 +232,16 @@ export class TasksService {
         }
         const requestId = randomUUID();
         this.audit.record("approval_requested", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
+        const challenge = this.passkeys.required ? this.passkeys.newChallenge() : null;
         const outcome = await new Promise<ApprovalOutcome>((resolve) => {
-          running.approvals.set(requestId, resolve);
+          running.approvals.set(requestId, { resolve, challenge });
           if (running.abort.signal.aborted) return resolve("stopped");
           send({
             kind: "approval",
             requestId,
             request: { step: req.step, tool: req.tool, args: req.args, why: req.why, preview: req.preview },
             undo: undo.available ? { available: true } : { available: false, reason: undo.reason },
+            signing: challenge ? { challenge: challenge.toString("base64url"), credentials: this.passkeys.credentials(task.user) } : undefined,
           });
         });
         running.approvals.delete(requestId);

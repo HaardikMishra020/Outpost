@@ -1,6 +1,7 @@
 /**
  * The agent's own data: the changes it made and the snapshots around them,
- * kept with the snapshots so undo works without the gateway holding any of it.
+ * kept with the snapshots so undo works without the gateway holding any of it;
+ * and the passkeys it trusts to approve changes, which the gateway can't add to.
  * SQLite through Node's built-in node:sqlite (no native dependency).
  *
  * The file lives outside every folder the agent may touch (checked in config).
@@ -28,6 +29,32 @@ const MIGRATIONS = [
     undone_at       TEXT
   );
   CREATE INDEX changes_by_conversation ON changes (conversation_id);
+  `,
+  // 2: passkeys this server trusts to approve changes, the one-time codes that add them, and Auto grants
+  `
+  CREATE TABLE passkeys (
+    id          TEXT PRIMARY KEY,
+    username    TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    public_key  TEXT NOT NULL,
+    alg         INTEGER NOT NULL,
+    sign_count  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    last_used   TEXT
+  );
+  CREATE INDEX passkeys_by_user ON passkeys (username);
+  CREATE TABLE pair_codes (
+    code        TEXT PRIMARY KEY,
+    username    TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+  );
+  CREATE TABLE auto_grants (
+    username     TEXT NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    until        TEXT NOT NULL,
+    passkey_id   TEXT NOT NULL,
+    PRIMARY KEY (username, workspace_id)
+  );
   `,
 ];
 

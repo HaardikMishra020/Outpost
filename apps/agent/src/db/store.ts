@@ -1,14 +1,17 @@
-/** The agent's database: the changes it made, for undo. */
+/** The agent's database: the changes it made, for undo, and the passkeys it trusts. */
 import type { OnModuleDestroy } from "@nestjs/common";
 import type { AgentConfig } from "../config.js";
 import { ChangesRepo } from "./changes.js";
 import { Database } from "./database.js";
+import { PasskeysRepo } from "./passkeys.js";
 
 export class AgentStore implements OnModuleDestroy {
   readonly changes: ChangesRepo;
+  readonly passkeys: PasskeysRepo;
 
   constructor(readonly database: Database) {
     this.changes = new ChangesRepo(database);
+    this.passkeys = new PasskeysRepo(database);
   }
 
   static open(cfg: Pick<AgentConfig, "dbFile">) {

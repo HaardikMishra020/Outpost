@@ -52,11 +52,58 @@ export type ModeState = z.infer<typeof ModeState>;
 export const APPROVAL_OUTCOMES = ["approved", "rejected", "expired", "stopped"] as const;
 export type ApprovalOutcome = (typeof APPROVAL_OUTCOMES)[number];
 
-export const REQUEST_METHODS = ["info", "check_workspace", "files_list", "files_read", "tool_catalog", "undo"] as const;
+export const REQUEST_METHODS = [
+  "info",
+  "check_workspace",
+  "files_list",
+  "files_read",
+  "tool_catalog",
+  "undo",
+  // Passkeys (step 4): the agent keeps the list and checks every signature.
+  "passkeys_list",
+  "passkey_add",
+  "passkey_remove",
+  "approve",
+  "auto_challenge",
+  "auto_grant",
+] as const;
 export type RequestMethod = (typeof REQUEST_METHODS)[number];
 
 /** One message of the AI conversation (the gateway stores them; the agent sends them to the AI). */
 const HistoryMessage = z.object({ role: z.enum(["user", "assistant"]), content: z.string() });
+
+// ---------- passkeys (step 4) ----------
+
+/** What a passkey must sign: a challenge made by the agent, and the credential ids it trusts for the person. */
+export type PasskeyChallenge = { challenge: string; credentials: string[] };
+
+const B64Url = (max: number) => z.string().max(max).regex(/^[A-Za-z0-9_-]*$/);
+
+/** A WebAuthn assertion, as the browser's navigator.credentials.get() gives it, base64url. */
+export const PasskeyAssertion = z.object({
+  id: B64Url(1_400).min(1),
+  clientDataJSON: B64Url(4_000),
+  authenticatorData: B64Url(4_000),
+  signature: B64Url(2_000),
+});
+export type PasskeyAssertion = z.infer<typeof PasskeyAssertion>;
+
+/** A new passkey, proven with a code made on the server: proof = HMAC-SHA256(code, passkeyProofText(...)). */
+export const PasskeyRegistration = z.object({
+  id: B64Url(1_400).min(1),
+  /** SPKI DER, base64. */
+  publicKey: z.string().max(2_000).regex(/^[A-Za-z0-9+/=]+$/),
+  alg: z.number().int(),
+  name: z.string().trim().min(1).max(60),
+  proof: B64Url(100).min(1),
+});
+export type PasskeyRegistration = z.infer<typeof PasskeyRegistration>;
+
+/** What the pairing code is mixed with. The code itself never leaves the browser. */
+export const passkeyProofText = (user: string, id: string, publicKey: string, alg: number) => `outpost-passkey\n${user}\n${id}\n${publicKey}\n${alg}`;
+
+/** Normalises a pairing code as typed (case, dashes, spaces). */
+export const normalPairCode = (code: string) => code.toUpperCase().replace(/[^0-9A-Z]/g, "");
 
 // ---------- gateway -> agent ----------
 
@@ -77,7 +124,8 @@ export const GatewayToAgent = z.discriminatedUnion("type", [
   }),
   /** The conversation's mode changed while the task runs: applies from the next step. */
   z.object({ type: z.literal("task_mode"), taskId: z.string().max(64), mode: ModeState }),
-  z.object({ type: z.literal("task_approval"), taskId: z.string().max(64), requestId: z.string().max(64), outcome: z.enum(APPROVAL_OUTCOMES) }),
+  /** Not approved. Approving goes through the "approve" request, which carries the passkey's signature. */
+  z.object({ type: z.literal("task_approval"), taskId: z.string().max(64), requestId: z.string().max(64), outcome: z.enum(["rejected", "expired", "stopped"]) }),
   z.object({ type: z.literal("task_stop"), taskId: z.string().max(64) }),
   /** The answer to the agent's renew: a new certificate for its new key. */
   z.object({ type: z.literal("renewed"), id: z.string().max(64), ok: z.boolean(), cert: z.string().max(8_000).optional(), message: z.string().max(500).optional() }),
@@ -94,6 +142,8 @@ export type TaskEvent =
       requestId: string;
       request: { step: number; tool: string; args: unknown; why: string; preview?: ApprovalPreview };
       undo: { available: boolean; reason?: string };
+      /** With signed approvals: what the person's passkey must sign (base64url), and which passkeys may. */
+      signing?: PasskeyChallenge;
     }
   | {
       kind: "done";

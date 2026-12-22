@@ -12,7 +12,16 @@
 import fs from "node:fs";
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
 import { DEFAULT_DELETE_MAX_FILES, deleteTool, type AgentTool } from "@outpost/agent";
-import { GatewayFrame, LinkPeer, MAX_LINK_MESSAGE_BYTES, type AgentFrame, type AgentToGateway, type GatewayToAgent } from "@outpost/shared";
+import {
+  GatewayFrame,
+  LinkPeer,
+  MAX_LINK_MESSAGE_BYTES,
+  PasskeyAssertion,
+  PasskeyRegistration,
+  type AgentFrame,
+  type AgentToGateway,
+  type GatewayToAgent,
+} from "@outpost/shared";
 import type { KeyObject } from "node:crypto";
 import WebSocket from "ws";
 import { z } from "zod";
@@ -23,7 +32,9 @@ import { AgentStore } from "./db/store.js";
 import { listFiles, readFile } from "./files.js";
 import { certExpiry, enrol, loadIdentity, renewKey, saveIdentity, withNewCert, type Identity } from "./identity.js";
 import { SnapshotsService, UndoError } from "./snapshots.service.js";
-import { TasksService } from "./tasks.service.js";
+import { PasskeysService } from "./passkeys.service.js";
+import { ApproveError, TasksService } from "./tasks.service.js";
+import { WebAuthnError } from "./webauthn.js";
 import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WorkspaceError, WorkspacesService } from "./workspaces.service.js";
 
@@ -48,6 +59,8 @@ const CheckParams = z.object({
   writeExtensions: z.array(z.string().max(16)).max(50).nullable(),
   mcpServers: z.array(z.string().max(40)).max(20),
 });
+const UserParams = z.object({ user: z.string().min(1).max(100) });
+const AutoParams = UserParams.extend({ workspaceId: z.number().int().positive(), minutes: z.union([z.literal(15), z.literal(30), z.literal(60)]) });
 const UndoParams = z.object({ changeId: z.string().uuid(), conversationId: z.string().max(64) });
 
 /** Frames from the gateway: a burst of this many, refilled at this rate per second. */
@@ -82,6 +95,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly snapshots: SnapshotsService,
     private readonly store: AgentStore,
     private readonly aiStatus: AiStatusService,
+    private readonly passkeys: PasskeysService,
   ) {}
 
   onApplicationBootstrap() {
@@ -389,8 +403,50 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         return this.catalog();
       case "undo":
         return this.undo(parse(UndoParams, params));
+      case "passkeys_list": {
+        const p = parse(UserParams, params);
+        return { required: this.passkeys.required, origins: this.cfg.approvalOrigins, items: this.passkeys.list(p.user) };
+      }
+      case "passkey_add": {
+        const p = parse(UserParams.extend({ passkey: PasskeyRegistration }), params);
+        return this.passkeyCall(() => this.passkeys.add({ user: p.user, ...p.passkey }));
+      }
+      case "passkey_remove": {
+        const p = parse(UserParams.extend({ id: z.string().max(1_400) }), params);
+        if (!this.passkeys.remove(p.user, p.id)) throw new RequestError(404, "No such passkey.");
+        return { ok: true };
+      }
+      case "approve": {
+        const p = parse(z.object({ taskId: z.string().max(64), requestId: z.string().max(64), assertion: PasskeyAssertion.optional() }), params);
+        try {
+          this.tasks.approve(p.taskId, p.requestId, p.assertion);
+        } catch (err) {
+          if (err instanceof ApproveError) throw new RequestError(err.status, err.message);
+          throw err;
+        }
+        return { ok: true };
+      }
+      case "auto_challenge": {
+        const p = parse(AutoParams, params);
+        if (!this.passkeys.required) return { required: false };
+        return this.passkeyCall(() => ({ required: true, ...this.passkeys.autoChallenge(p.user, p.workspaceId, p.minutes) }));
+      }
+      case "auto_grant": {
+        const p = parse(AutoParams.extend({ challenge: z.string().max(100), assertion: PasskeyAssertion }), params);
+        return this.passkeyCall(() => ({ until: this.passkeys.grantAuto(p.user, p.workspaceId, p.minutes, p.challenge, p.assertion).toISOString() }));
+      }
       default:
         throw new RequestError(400, "Unknown request.");
+    }
+  }
+
+  /** A passkey check that failed goes back as a 403 with its reason. */
+  private passkeyCall<T>(fn: () => T): T {
+    try {
+      return fn();
+    } catch (err) {
+      if (err instanceof WebAuthnError) throw new RequestError(403, err.message);
+      throw err;
     }
   }
 

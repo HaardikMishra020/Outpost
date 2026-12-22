@@ -68,6 +68,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     path.resolve(env.OUTPOST_AGENT_IDENTITY_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "identity")),
   );
   const gatewayLink = env.OUTPOST_GATEWAY_LINK?.trim() || null;
+  const signedSetting = (env.OUTPOST_SIGNED_APPROVALS?.trim() || "required").toLowerCase();
+  if (signedSetting !== "required" && signedSetting !== "off") throw new Error('OUTPOST_SIGNED_APPROVALS must be "required" or "off".');
+  const signed = signedSetting === "required";
+  const approvalOrigins = (env.OUTPOST_APPROVAL_ORIGINS?.trim() || "http://localhost:3000")
+    .split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+  for (const o of approvalOrigins) {
+    const u = new URL(o);
+    if (u.origin !== o) throw new Error(`OUTPOST_APPROVAL_ORIGINS: "${o}" is not an origin (scheme://host[:port]).`);
+    if (u.protocol !== "https:" && u.hostname !== "localhost") throw new Error(`OUTPOST_APPROVAL_ORIGINS: "${o}" must use https (passkeys need it, except on localhost).`);
+  }
   if (gatewayLink && !gatewayLink.startsWith("wss://")) throw new Error("OUTPOST_GATEWAY_LINK must start with wss://");
 
   return {
@@ -101,6 +113,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     linkGraceMs: Number(env.OUTPOST_LINK_GRACE_MS ?? 30_000),
     /** How often the agent pings the gateway; no answer, and it reconnects. */
     linkHeartbeatMs: Number(env.OUTPOST_LINK_HEARTBEAT_MS ?? 15_000),
+    /**
+     * Changes waiting for approval, and Auto, need a passkey this server trusts (default).
+     * "off" lets the gateway's word be enough, as before step 4.
+     */
+    signedApprovals: signed,
+    /** The pages (origins) passkey signatures may come from: where people use Outpost in a browser. */
+    approvalOrigins,
+    /** How long a code from `pnpm passkey-code` works. */
+    pairMinutes: 15,
     /** Instructions running at once on this server. */
     maxTasks: Number(env.OUTPOST_AGENT_MAX_TASKS ?? 4),
     /** Waits between reconnect attempts: 1 s, doubling up to this. */

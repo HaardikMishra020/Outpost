@@ -9,12 +9,14 @@ import {
   type MaxMode,
   type PermissionMode,
   type ModelChoice,
+  type PasskeyChallenge,
   type ServerMessage,
   type Step,
   type TokenUsage,
   type WorkspaceInfo,
 } from "@outpost/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { signChallenge } from "./passkey";
 
 export type Connection = "connecting" | "open" | "reconnecting";
 
@@ -26,6 +28,8 @@ export type Approval = {
   preview?: ApprovalPreview;
   expiresAt: string;
   undo?: { available: boolean; reason?: string };
+  /** Approving needs the person's passkey. */
+  signing?: PasskeyChallenge;
   outcome?: "approved" | "rejected" | "expired" | "stopped";
 };
 
@@ -238,7 +242,16 @@ export function useOutpost() {
               ...(draftMode && newWorkspace && modeAllowed(draftMode.mode, newWorkspace.maxMode) ? draftMode : {}),
             }),
       }),
-    answer: (id: string, approved: boolean) => send({ type: "approval", id, approved }),
+    /** Approving signs with a passkey when the server asks for one. Resolves with an error message, or null. */
+    answer: async (a: Approval, approved: boolean): Promise<string | null> => {
+      if (!approved || !a.signing) return send({ type: "approval", id: a.id, approved }) ? null : "Not connected.";
+      try {
+        const assertion = await signChallenge(a.signing);
+        return send({ type: "approval", id: a.id, approved: true, assertion }) ? null : "Not connected.";
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    },
     stop: () => send({ type: "stop" }),
     undo: (id: string) => send({ type: "undo", id }),
     open: (id: string) => send({ type: "open", id }),
@@ -258,11 +271,29 @@ export function useOutpost() {
           autoUntil: null,
           minutes: draftMode?.minutes,
         },
-    setMode: (mode: PermissionMode, minutes?: number) => {
+    /** Auto first needs the person's passkey, when the server asks for one; a refusal is shown as a notice. */
+    setMode: async (mode: PermissionMode, minutes?: number) => {
+      const ws = current ? current.workspaceId : workspace?.id;
+      if (mode === "auto" && ws) {
+        try {
+          await grantAuto(ws, (minutes ?? 30) as 15 | 30 | 60);
+        } catch (err) {
+          push({ key: key(), type: "notice", text: `Auto was not turned on: ${err instanceof Error ? err.message : String(err)}` });
+          return;
+        }
+      }
       if (currentId) send({ type: "set_mode", mode, ...(minutes ? { minutes: minutes as 15 | 30 | 60 } : {}) });
       else setDraftMode({ mode, minutes });
     },
   };
+}
+
+/** Let Auto run in a workspace: signed with a passkey if the server's agent asks for that. */
+async function grantAuto(workspace: number, minutes: 15 | 30 | 60) {
+  const c = (await api("POST", "/api/auto/challenge", { workspace, minutes })) as { required: boolean } & Partial<PasskeyChallenge>;
+  if (!c.required) return;
+  const assertion = await signChallenge({ challenge: c.challenge!, credentials: c.credentials ?? [] });
+  await api("POST", "/api/auto/grant", { workspace, minutes, challenge: c.challenge, assertion });
 }
 
 export async function api(method: string, url: string, body?: unknown) {

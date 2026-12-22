@@ -5,6 +5,7 @@ import { ConversationsController } from "./agent/conversations.controller.js";
 import { ConversationsService } from "./agent/conversations.service.js";
 import { AgentLinkService } from "./agent/agent-link.service.js";
 import { CaService } from "./link/ca.service.js";
+import { PasskeysController } from "./passkeys/passkeys.controller.js";
 import { AuditService } from "./audit/audit.service.js";
 import { AuthController } from "./auth/auth.controller.js";
 import { AuthService } from "./auth/auth.service.js";
@@ -19,7 +20,7 @@ export class AppModule {
   static forConfig(cfg: ServerConfig): DynamicModule {
     return {
       module: AppModule,
-      controllers: [AuthController, ConversationsController, AdminController, FilesController],
+      controllers: [AuthController, ConversationsController, AdminController, FilesController, PasskeysController],
       providers: [
         { provide: CONFIG, useValue: cfg },
         { provide: Store, useFactory: () => Store.open(cfg) },

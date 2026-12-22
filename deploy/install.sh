@@ -115,6 +115,9 @@ OUTPOST_PORT=3000
 OUTPOST_PUBLIC_ORIGINS=
 # true behind a tunnel or proxy on this machine, so each browser's own address counts for the login limit.
 OUTPOST_TRUST_PROXY=false
+# Where passkey signatures for approvals may come from: the same https address as above.
+# Add a passkey: outpost-admin passkey-code <username>, then Account -> Passkeys for approvals.
+OUTPOST_APPROVAL_ORIGINS=
 ENV
 fi
 chown root:outpost "$ENV_FILE"
@@ -125,12 +128,25 @@ install -o root -g root -m 0755 /dev/stdin /usr/local/sbin/outpost-admin <<HELPE
 #!/bin/sh
 # outpost-admin hash-password
 # outpost-admin set-password <username> [--admin | --reset-2fa]
+# outpost-admin passkey-code <username>      a one-time code to add a passkey for approvals
+# outpost-admin passkeys [remove <id>]        the passkeys the agent trusts
+# outpost-admin enrol <code> [--replace]      enrol the agent with a code from the admin page
 # Runs Outpost's own scripts as the outpost user, with the server's settings.
-case "\$1" in hash-password | set-password) ;; *) echo "usage: outpost-admin hash-password | set-password <username> [--admin | --reset-2fa]" >&2; exit 1 ;; esac
-cmd=\$1; shift
-exec runuser -u outpost -- env OUTPOST_ENV_FILE=$ENV_FILE OUTPOST_DB=$DATA/outpost.db \\
-  OUTPOST_AUDIT_LOG=$LOGS/audit.jsonl \\
-  $NODE $APP/apps/gateway/scripts/\$cmd.mjs "\$@"
+usage="usage: outpost-admin hash-password | set-password <username> [--admin | --reset-2fa] | passkey-code <username> | passkeys [remove <id>] | enrol <code> [--replace]"
+cmd=\$1
+[ -n "\$cmd" ] && shift
+case "\$cmd" in
+  hash-password | set-password)
+    exec runuser -u outpost -- env OUTPOST_ENV_FILE=$ENV_FILE OUTPOST_DB=$DATA/outpost.db \\
+      OUTPOST_AUDIT_LOG=$LOGS/audit.jsonl \\
+      $NODE $APP/apps/gateway/scripts/\$cmd.mjs "\$@" ;;
+  passkey-code | passkeys | enrol)
+    exec runuser -u outpost -- env OUTPOST_ENV_FILE=$ENV_FILE OUTPOST_AGENT_DB=$DATA/agent.db \\
+      OUTPOST_SNAPSHOTS_DIR=$DATA/snapshots OUTPOST_AGENT_AUDIT_LOG=$LOGS/agent-audit.jsonl \\
+      OUTPOST_AGENT_IDENTITY_DIR=$DATA/identity OUTPOST_AGENT_ENROL_FILE=$DATA/agent-enrol \\
+      $NODE $APP/apps/agent/dist/main.js \$cmd "\$@" ;;
+  *) echo "\$usage" >&2; exit 1 ;;
+esac
 HELPER
 
 # ---------- swap in the new version ----------

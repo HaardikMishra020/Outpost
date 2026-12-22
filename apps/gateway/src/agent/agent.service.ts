@@ -11,7 +11,7 @@ import type { ApprovalRequest, Message } from "@outpost/agent";
 import type { ModeState, TaskEvent, TokenUsage } from "@outpost/shared";
 import { AuditService } from "../audit/audit.service.js";
 import { WorkspacesService } from "../workspaces/workspaces.service.js";
-import { AgentLinkService, NOT_CONNECTED } from "./agent-link.service.js";
+import { AgentError, AgentLinkService, NOT_CONNECTED } from "./agent-link.service.js";
 import type { Conversation } from "./conversation.js";
 import { ConversationsService } from "./conversations.service.js";
 
@@ -82,10 +82,21 @@ export class AgentService implements OnModuleInit {
               break;
             case "approval":
               this.audit.record("approval_requested", { ...base, tool: e.request.tool, args: e.request.args, preview: e.request.preview });
-              void conv.requestApproval(e.request as ApprovalRequest, e.undo).then((outcome) => {
-                this.audit.record("approval_answered", { ...base, tool: e.request.tool, args: e.request.args, outcome });
-                this.link.taskApproval(taskId, e.requestId, outcome);
-              });
+              // Approving goes to the agent first, with the passkey's signature; it has the final say.
+              void conv
+                .requestApproval(e.request as ApprovalRequest, e.undo, e.signing, async (assertion) => {
+                  try {
+                    await this.link.request("approve", { taskId, requestId: e.requestId, assertion }, { waitForResume: true });
+                    return null;
+                  } catch (err) {
+                    this.audit.record("approval_refused_by_agent", { ...base, tool: e.request.tool, reason: (err as Error).message });
+                    return err instanceof AgentError ? err.message : "The server's agent did not accept the approval.";
+                  }
+                })
+                .then((outcome) => {
+                  this.audit.record("approval_answered", { ...base, tool: e.request.tool, args: e.request.args, outcome, signed: !!e.signing && outcome === "approved" });
+                  if (outcome !== "approved") this.link.taskApproval(taskId, e.requestId, outcome);
+                });
               break;
             case "done":
               // An approval still open (the link dropped while it waited) can no longer be used.

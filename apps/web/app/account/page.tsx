@@ -4,12 +4,146 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ConfirmDialog, type Confirmation } from "../ConfirmDialog";
 import { ShieldIcon } from "../icons";
 import { PageShell } from "../Nav";
+import { createPasskey, passkeysSupported } from "../passkey";
 import { api } from "../useOutpost";
 
 type Me = { user: string; role: string; twoFactor: boolean; recoveryCodesLeft: number };
 type Pending = { label: string; withCode: boolean; run: (c: Confirmation) => Promise<void> };
 
-/** Your own account: two-factor sign-in with an authenticator app. */
+type PasskeyItem = { id: string; name: string; createdAt: string; lastUsed: string | null };
+type Passkeys = { required: boolean; origins: string[]; items: PasskeyItem[] };
+
+const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "never");
+
+/**
+ * Passkeys that approve changes. They live on the server's agent, which checks
+ * every approval's signature: the gateway in between can pass them on, not make them.
+ */
+function PasskeysCard({ user }: { user: string }) {
+  const [data, setData] = useState<Passkeys | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setData((await api("GET", "/api/passkeys")) as Passkeys);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const add = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const f = new FormData(form);
+    setBusy(true);
+    setNote(null);
+    try {
+      const reg = await createPasskey(user, String(f.get("name") ?? "").trim(), String(f.get("code") ?? ""));
+      await api("POST", "/api/passkeys", reg);
+      form.reset();
+      setNote({ ok: true, text: "Passkey added. The server now accepts your approvals signed with it." });
+      await load();
+    } catch (err) {
+      setNote({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (k: PasskeyItem) => {
+    if (!window.confirm(`Remove the passkey "${k.name}"? It will no longer approve changes on this server.`)) return;
+    try {
+      await api("DELETE", `/api/passkeys/${encodeURIComponent(k.id)}`);
+      await load();
+    } catch (err) {
+      setNote({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const here = typeof window !== "undefined" ? window.location.origin : "";
+  return (
+    <section className="card">
+      <h2>Passkeys for approvals</h2>
+      <p className="muted small">
+        {data?.required === false
+          ? "The server doesn't ask for passkeys yet (OUTPOST_SIGNED_APPROVALS is off), so approvals work without one."
+          : "The server only makes a change you approve, or runs Auto, when your passkey signed it (fingerprint, face or device PIN). The server's agent keeps these passkeys and checks each signature itself, so not even the gateway in between can approve for you."}
+      </p>
+      {error && <div className="banner bad">{error}</div>}
+      {data && here && !data.origins.includes(here) && (
+        <div className="banner bad">
+          The server accepts passkey signatures only from {data.origins.join(", ")}, not from this page ({here}). Open Outpost at that address, or add this one to
+          OUTPOST_APPROVAL_ORIGINS on the server.
+        </div>
+      )}
+      {data && data.items.length > 0 && (
+        <div className="table-box">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Added</th>
+                <th>Last used</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {data.items.map((k) => (
+                <tr key={k.id}>
+                  <td>{k.name}</td>
+                  <td className="small">{day(k.createdAt)}</td>
+                  <td className="small">{day(k.lastUsed)}</td>
+                  <td className="row-actions">
+                    <button className="danger" onClick={() => void remove(k)}>
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data && data.items.length === 0 && data.required && <p className="small">You have no passkey on this server yet, so you can't approve changes.</p>}
+
+      {passkeysSupported() ? (
+        <form className="add-workspace" onSubmit={add}>
+          <h3>Add a passkey</h3>
+          <p className="muted small wide-row">
+            Someone with access to the server makes a one-time code for you there: <code>pnpm passkey-code {user}</code>. It works once, for 15 minutes,
+            and never leaves this browser: only proof of it is sent.
+          </p>
+          <label>
+            Name
+            <input name="name" required maxLength={60} placeholder="e.g. This laptop" autoComplete="off" />
+          </label>
+          <label>
+            Code from the server
+            <input name="code" required maxLength={20} placeholder="XXXX-XXXX-XXXX" autoComplete="one-time-code" spellCheck={false} />
+          </label>
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? "Waiting for your passkey…" : "Add a passkey"}
+          </button>
+        </form>
+      ) : (
+        <p className="small">This browser can&rsquo;t use passkeys on this page (they need https, or localhost).</p>
+      )}
+      {note && (
+        <div className={`banner ${note.ok ? "ok" : "bad"}`} role="status">
+          {note.text}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** Your own account: two-factor sign-in with an authenticator app, and passkeys for approvals. */
 export default function AccountPage() {
   const [me, setMe] = useState<Me | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -204,6 +338,8 @@ export default function AccountPage() {
           )}
         </p>
       </section>
+
+      <PasskeysCard user={me.user} />
 
       {pending && (
         <ConfirmDialog

@@ -3,6 +3,7 @@
  * Both sides validate with these schemas; the server never trusts the browser's shape.
  */
 import { z } from "zod";
+import { PasskeyAssertion, type PasskeyChallenge } from "./link.js";
 import { MAX_MODES, PERMISSION_MODES, type MaxMode, type PermissionMode } from "./modes.js";
 
 export * from "./modes.js";
@@ -32,7 +33,8 @@ export const ClientMessage = z.discriminatedUnion("type", [
     mode: ModeField.optional(),
     minutes: AutoMinutes.optional(),
   }),
-  z.object({ type: z.literal("approval"), id: z.string().min(1).max(64), approved: z.boolean() }),
+  /** Approving needs `assertion` (the person's passkey signed the request's challenge) when the server asks for one. */
+  z.object({ type: z.literal("approval"), id: z.string().min(1).max(64), approved: z.boolean(), assertion: PasskeyAssertion.optional() }),
   z.object({ type: z.literal("stop") }),
   /** Put back the files one approved change touched. */
   z.object({ type: z.literal("undo"), id: z.string().uuid() }),
@@ -149,6 +151,8 @@ export type ServerMessage =
       expiresAt: string;
       /** Whether this change can be undone afterwards; the reason when it can't. */
       undo?: { available: boolean; reason?: string };
+      /** Approving needs a passkey: what to sign and which passkeys the server trusts for this person. */
+      signing?: PasskeyChallenge;
     }
   | { type: "approval_closed"; id: string; outcome: "approved" | "rejected" | "expired" | "stopped" }
   | { type: "reply"; status: "finished" | "stopped"; text: string; at: string; usage?: TokenUsage }

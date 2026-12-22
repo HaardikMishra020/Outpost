@@ -8,7 +8,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { ApprovalRequest, Message } from "@outpost/agent";
-import type { ConversationSummary, ServerMessage } from "@outpost/shared";
+import type { ConversationSummary, PasskeyAssertion, PasskeyChallenge, ServerMessage } from "@outpost/shared";
 import type { StoredConversation } from "../db/conversations.js";
 
 export type Sink = {
@@ -18,7 +18,9 @@ export type Sink = {
 };
 export type ApprovalOutcome = "approved" | "rejected" | "expired" | "stopped";
 
-type Pending = { resolve: (outcome: ApprovalOutcome) => void; timer: NodeJS.Timeout };
+/** Approving with a signature: the agent checks it first; an error message keeps the approval open. */
+export type ApproveCheck = (assertion: PasskeyAssertion | undefined) => Promise<string | null>;
+type Pending = { resolve: (outcome: ApprovalOutcome) => void; timer: NodeJS.Timeout; expiresAt: number; check?: ApproveCheck; checking?: boolean };
 
 /** Keep the conversation from growing without bound: oldest turns go first. */
 const MAX_HISTORY_MESSAGES = 60;
@@ -140,12 +142,17 @@ export class Conversation {
   }
 
   /** Ask the browser(s) to approve one write. Resolves once: approved, rejected, expired or stopped. */
-  requestApproval(req: ApprovalRequest, undo?: { available: boolean; reason?: string }): Promise<ApprovalOutcome> {
+  requestApproval(
+    req: ApprovalRequest,
+    undo?: { available: boolean; reason?: string },
+    signing?: PasskeyChallenge,
+    check?: ApproveCheck,
+  ): Promise<ApprovalOutcome> {
     const id = randomUUID();
     const expiresAt = new Date(Date.now() + this.approvalMs);
     return new Promise<ApprovalOutcome>((resolve) => {
       const timer = setTimeout(() => this.settle(id, "expired"), this.approvalMs);
-      this.pending.set(id, { resolve, timer });
+      this.pending.set(id, { resolve, timer, expiresAt: expiresAt.getTime(), check });
       this.broadcast({
         type: "approval_request",
         id,
@@ -155,13 +162,32 @@ export class Conversation {
         preview: req.preview,
         expiresAt: expiresAt.toISOString(),
         undo,
+        signing,
       });
     });
   }
 
-  /** Answer from the browser. Unknown or already-used ids are ignored (single use). */
-  answer(id: string, approved: boolean): boolean {
-    return this.settle(id, approved ? "approved" : "rejected");
+  /**
+   * Answer from the browser. Unknown or already-used ids are ignored (single use).
+   * Approving is checked by the agent first (the passkey's signature); until it
+   * answers the approval can't expire, and if it refuses, the approval stays open.
+   * Returns null when done, or why not.
+   */
+  async answer(id: string, approved: boolean, assertion?: PasskeyAssertion): Promise<string | null> {
+    const p = this.pending.get(id);
+    if (!p || p.checking) return "That approval is no longer open.";
+    if (!approved || !p.check) return this.settle(id, approved ? "approved" : "rejected") ? null : "That approval is no longer open.";
+    p.checking = true;
+    clearTimeout(p.timer);
+    const problem = await p.check(assertion).catch((err: unknown) => (err instanceof Error ? err.message : String(err)));
+    p.checking = false;
+    if (this.pending.get(id) !== p) return "That approval is no longer open."; // stopped meanwhile
+    if (problem) {
+      p.timer = setTimeout(() => this.settle(id, "expired"), Math.max(1_000, p.expiresAt - Date.now()));
+      return problem;
+    }
+    this.settle(id, "approved");
+    return null;
   }
 
   /** Stop: reject everything waiting and abort the running instruction. */
