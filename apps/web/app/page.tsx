@@ -333,7 +333,7 @@ export default function Home() {
                     "Outpost starts in its workspace."
                   )}
                 </p>
-                <h2>What should change on the server?</h2>
+                <h2>What do you need done on the server?</h2>
                 <div className="examples">
                   {EXAMPLES.map((ex) => (
                     <button
@@ -427,7 +427,7 @@ export default function Home() {
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={onKey}
-                placeholder={o.currentId ? "Next instruction…" : "Describe a change, e.g. create notes/todo.md with a short checklist"}
+                placeholder={o.currentId ? "Next instruction…" : "Ask a question or describe a task, e.g. install nginx and serve a page"}
                 rows={2}
                 maxLength={4000}
                 aria-label="Instruction"
