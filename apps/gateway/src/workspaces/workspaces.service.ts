@@ -11,7 +11,7 @@ import { Injectable, Logger, type OnModuleInit } from "@nestjs/common";
 import type { MaxMode, WorkspaceInfo } from "@outpost/shared";
 import { AgentError, AgentLinkService, NOT_CONNECTED } from "../agent/agent-link.service.js";
 import { Store } from "../db/store.js";
-import { WORKSPACE_NAME_RE, type Workspace, type WorkspaceChanges, type WorkspaceMode } from "../db/workspaces.js";
+import { WORKSPACE_NAME_RE, type TaskLimits, type Workspace, type WorkspaceChanges, type WorkspaceMode } from "../db/workspaces.js";
 
 /** A refusal with a message for the person (admin page or chat). */
 export class WorkspaceError extends Error {
@@ -38,6 +38,8 @@ type AgentInfo = {
   suggestions: string[];
   /** Commands on the agent: its sandbox ("off" with a reason when there is none), and the sites workspaces may allow. */
   commands: { sandbox: "bwrap" | "none" | "off"; reason: string | null; hosts: string[]; maxSeconds: number };
+  /** Task limits: the defaults, and the most a workspace may set. */
+  taskLimits: { defaults: TaskLimits; caps: TaskLimits };
 };
 
 const OFFLINE: AgentInfo = {
@@ -47,6 +49,7 @@ const OFFLINE: AgentInfo = {
   problems: {},
   suggestions: [],
   commands: { sandbox: "off", reason: "the server's agent is not connected", hosts: [], maxSeconds: 0 },
+  taskLimits: { defaults: { steps: 0, tokens: 0, minutes: 0 }, caps: { steps: 0, tokens: 0, minutes: 0 } },
 };
 
 @Injectable()
@@ -140,6 +143,7 @@ export class WorkspacesService implements OnModuleInit {
       serverWriteExtensions: info.serverWriteExtensions,
       mcpServers: info.mcpServers,
       commands: info.commands ?? OFFLINE.commands,
+      taskLimits: info.taskLimits ?? OFFLINE.taskLimits,
       items: await this.adminList(info),
       suggestions: info.suggestions,
     };
@@ -164,6 +168,7 @@ export class WorkspacesService implements OnModuleInit {
     maxMode?: MaxMode;
     commands?: boolean;
     commandHosts?: string[];
+    taskLimits?: TaskLimits | null;
   }): Promise<Workspace> {
     const name = this.checkName(input.name);
     const checked = await this.check({
@@ -172,6 +177,7 @@ export class WorkspacesService implements OnModuleInit {
       mcpServers: input.mcpServers ?? [],
       commands: input.commands ?? false,
       commandHosts: input.commandHosts ?? [],
+      taskLimits: input.taskLimits ?? null,
     });
     if (this.store.workspaces.byPath(checked.path)) throw new WorkspaceError("That folder is already a workspace.", 409);
     const w = this.store.workspaces.create({
@@ -183,6 +189,7 @@ export class WorkspacesService implements OnModuleInit {
       maxMode: input.maxMode,
       commands: checked.commands,
       commandHosts: checked.commandHosts,
+      taskLimits: checked.taskLimits,
     });
     this.push();
     this.changed();
@@ -198,12 +205,13 @@ export class WorkspacesService implements OnModuleInit {
     const name = changes.name !== undefined ? this.checkName(changes.name, id) : undefined;
     // File types, MCP servers and commands are the agent's to allow.
     const checked =
-      changes.writeExtensions !== undefined || changes.mcpServers !== undefined || changes.commands !== undefined || changes.commandHosts !== undefined
+      changes.writeExtensions !== undefined || changes.mcpServers !== undefined || changes.commands !== undefined || changes.commandHosts !== undefined || changes.taskLimits !== undefined
         ? await this.check({
             writeExtensions: changes.writeExtensions ?? before.writeExtensions,
             mcpServers: changes.mcpServers ?? before.mcpServers,
             commands: changes.commands ?? before.commands,
             commandHosts: changes.commandHosts ?? before.commandHosts,
+            taskLimits: changes.taskLimits !== undefined ? changes.taskLimits : before.taskLimits,
           })
         : null;
     const after = this.store.workspaces.update(id, {
@@ -213,6 +221,7 @@ export class WorkspacesService implements OnModuleInit {
       ...(checked && changes.mcpServers !== undefined ? { mcpServers: checked.mcpServers } : {}),
       ...(checked && changes.commands !== undefined ? { commands: checked.commands } : {}),
       ...(checked && changes.commandHosts !== undefined ? { commandHosts: checked.commandHosts } : {}),
+      ...(checked && changes.taskLimits !== undefined ? { taskLimits: checked.taskLimits } : {}),
     })!;
     this.push();
     this.changed();
@@ -220,9 +229,23 @@ export class WorkspacesService implements OnModuleInit {
   }
 
   /** The agent's verdict on a folder, file types, MCP servers and commands. */
-  private async check(input: { path?: string; writeExtensions: string[] | null; mcpServers: string[]; commands: boolean; commandHosts: string[] }) {
+  private async check(input: {
+    path?: string;
+    writeExtensions: string[] | null;
+    mcpServers: string[];
+    commands: boolean;
+    commandHosts: string[];
+    taskLimits: TaskLimits | null;
+  }) {
     try {
-      return await this.link.request<{ path: string; writeExtensions: string[] | null; mcpServers: string[]; commands: boolean; commandHosts: string[] }>(
+      return await this.link.request<{
+        path: string;
+        writeExtensions: string[] | null;
+        mcpServers: string[];
+        commands: boolean;
+        commandHosts: string[];
+        taskLimits: TaskLimits | null;
+      }>(
         "check_workspace",
         input,
       );
@@ -259,6 +282,7 @@ export class WorkspacesService implements OnModuleInit {
         maxMode: w.maxMode,
         commands: w.commands,
         commandHosts: w.commandHosts,
+        taskLimits: w.taskLimits,
         archived: w.archived,
       })),
     );

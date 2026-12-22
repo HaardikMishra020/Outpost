@@ -52,7 +52,33 @@ export type ClientMessage = z.infer<typeof ClientMessage>;
 // ---------- server -> browser ----------
 
 /** One line in the live step log. */
-export type StepKind = "thinking" | "tool_call" | "tool_ok" | "tool_error" | "blocked" | "invalid_reply" | "retry" | "auto" | "mode";
+export type StepKind =
+  | "thinking"
+  | "tool_call"
+  | "tool_ok"
+  | "tool_error"
+  | "blocked"
+  | "invalid_reply"
+  | "retry"
+  | "auto"
+  | "mode"
+  /** The AI wanted to finish without proof and was sent back. */
+  | "check"
+  /** Older steps were shortened to keep the conversation small. */
+  | "note";
+
+/** The agent's own record of the last command a task ran, attached to its reply. */
+export type ReplyProof = {
+  command: string;
+  exitCode: number | null;
+  tail: string;
+  /** The last run worked and nothing changed after it. */
+  verified: boolean;
+  note?: string;
+};
+
+/** How much of its limits a running task has used. */
+export type TaskProgress = { step: number; maxSteps: number; tokens: number; maxTokens: number; elapsedMs: number; maxMinutes: number };
 
 export type Step = {
   kind: StepKind;
@@ -157,7 +183,9 @@ export type ServerMessage =
       signing?: PasskeyChallenge;
     }
   | { type: "approval_closed"; id: string; outcome: "approved" | "rejected" | "expired" | "stopped" }
-  | { type: "reply"; status: "finished" | "stopped"; text: string; at: string; usage?: TokenUsage }
+  | { type: "reply"; status: "finished" | "stopped"; text: string; at: string; usage?: TokenUsage; proof?: ReplyProof }
+  /** A running task's use of its limits. Shown live only. */
+  | { type: "progress"; progress: TaskProgress }
   /** An approved change was made and saved in a snapshot, so it can be undone. */
   | { type: "change"; change: ChangeInfo }
   | { type: "change_undone"; id: string; at: string }

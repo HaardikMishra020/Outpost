@@ -79,7 +79,7 @@ export class AgentService implements OnModuleInit {
           switch (e.kind) {
             case "message":
               // Only what a task may add to a conversation.
-              if (e.message.type === "step" || e.message.type === "change" || e.message.type === "output") conv.broadcast(e.message);
+              if (e.message.type === "step" || e.message.type === "change" || e.message.type === "output" || e.message.type === "progress") conv.broadcast(e.message);
               break;
             case "approval":
               this.audit.record("approval_requested", { ...base, tool: e.request.tool, args: e.request.args, preview: e.request.preview });
@@ -104,8 +104,8 @@ export class AgentService implements OnModuleInit {
               conv.stop();
               usage = e.usage;
               if (e.history) conv.setHistory(e.history as Message[]);
-              conv.broadcast({ type: "reply", status: e.status, text: e.text, at: now(), usage });
-              this.audit.record("reply", { ...base, status: e.status, text: e.text });
+              conv.broadcast({ type: "reply", status: e.status, text: e.text, at: now(), usage, proof: e.proof });
+              this.audit.record("reply", { ...base, status: e.status, text: e.text, proof: e.proof });
               resolve();
               break;
           }

@@ -60,6 +60,7 @@ const CheckParams = z.object({
   mcpServers: z.array(z.string().max(40)).max(20),
   commands: z.boolean().optional(),
   commandHosts: z.array(z.string().max(253)).max(20).optional(),
+  taskLimits: z.object({ steps: z.number(), tokens: z.number(), minutes: z.number() }).nullable().optional(),
 });
 const UserParams = z.object({ user: z.string().min(1).max(100) });
 const AutoParams = UserParams.extend({ workspaceId: z.number().int().positive(), minutes: z.union([z.literal(15), z.literal(30), z.literal(60)]) });
@@ -385,6 +386,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
           serverWriteExtensions: this.workspaces.serverWriteExtensions,
           mcpServers: this.workspaces.mcpServers,
           commands: this.workspaces.commands,
+          taskLimits: this.workspaces.taskLimits,
           problems: await this.workspaces.problems(),
           suggestions: await this.workspaces.suggestions(),
         };

@@ -9,3 +9,4 @@ export * from "./delete.js";
 export * from "./mcp/policy.js";
 export * from "./permissions.js";
 export * from "./commands.js";
+export * from "./long-tasks.js";

@@ -33,6 +33,7 @@ describe("workspaces on the agent", () => {
       commandSandbox: opts.commandSandbox ?? "off",
       commandHosts: ["pypi.org", ".pythonhosted.org"],
       commandMaxSeconds: 60,
+      taskLimitCaps: { steps: 50, tokens: 1_000_000, minutes: 30 },
     } as any);
     await svc.onModuleInit();
     return { base, root, svc };
@@ -45,6 +46,7 @@ describe("workspaces on the agent", () => {
     maxMode: "risky",
     commands: false,
     commandHosts: [],
+    taskLimits: null,
     archived: false,
     ...over,
   });
@@ -71,11 +73,30 @@ describe("workspaces on the agent", () => {
       mcpServers: [],
       commands: false,
       commandHosts: [],
+      taskLimits: null,
     });
-    expect(await svc.check({ writeExtensions: null, mcpServers: [] })).toEqual({ path: null, writeExtensions: null, mcpServers: [], commands: false, commandHosts: [] });
+    expect(await svc.check({ writeExtensions: null, mcpServers: [] })).toEqual({
+      path: null,
+      writeExtensions: null,
+      mcpServers: [],
+      commands: false,
+      commandHosts: [],
+      taskLimits: null,
+    });
     expect(await refusal(svc.check({ writeExtensions: ["md", "exe"], mcpServers: [] }))).toMatch(/exe/);
     expect(await refusal(svc.check({ writeExtensions: [], mcpServers: [] }))).toMatch(/at least one/);
     expect(await refusal(svc.check({ writeExtensions: null, mcpServers: ["shell"] }))).toMatch(/mcp\.json/);
+  });
+
+  it("keeps task limits within the agent's caps", async () => {
+    const { svc } = await setup();
+    const check = (taskLimits: unknown) => svc.check({ writeExtensions: null, mcpServers: [], taskLimits: taskLimits as any });
+    expect((await check({ steps: 40, tokens: 800_000, minutes: 30 })).taskLimits).toEqual({ steps: 40, tokens: 800_000, minutes: 30 });
+    expect(await refusal(check({ steps: 60, tokens: 1, minutes: 1 }))).toMatch(/at most 50 steps per task \(OUTPOST_TASK_MAX_STEPS\)/);
+    expect(await refusal(check({ steps: 1, tokens: 1, minutes: 0 }))).toMatch(/whole number above 0 for minutes/);
+    expect(await refusal(check({ steps: 1.5, tokens: 1, minutes: 1 }))).toMatch(/whole number/);
+    expect(svc.taskLimits).toEqual({ defaults: { steps: 25, tokens: 400_000, minutes: 20 }, caps: { steps: 50, tokens: 1_000_000, minutes: 30 } });
+    expect(svc.limitsFor({ taskLimits: null } as Workspace)).toEqual({ steps: 25, tokens: 400_000, minutes: 20 });
   });
 
   it("allows commands only with a sandbox, and sites only from the server's own list", async () => {

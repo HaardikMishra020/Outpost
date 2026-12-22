@@ -24,9 +24,13 @@ export type Workspace = {
   commands: boolean;
   /** Sites those commands may reach over HTTPS; empty: no network. */
   commandHosts: string[];
+  /** Steps, tokens and minutes per task; null: the defaults. */
+  taskLimits: TaskLimits | null;
   archived: boolean;
   createdAt: string;
 };
+
+export type TaskLimits = { steps: number; tokens: number; minutes: number };
 
 type Row = {
   id: number;
@@ -38,6 +42,7 @@ type Row = {
   max_mode: MaxMode;
   commands: number;
   command_hosts: string;
+  task_limits: string | null;
   archived: number;
   created_at: string;
 };
@@ -52,6 +57,7 @@ const toWorkspace = (r: Row): Workspace => ({
   maxMode: r.max_mode,
   commands: r.commands === 1,
   commandHosts: JSON.parse(r.command_hosts || "[]") as string[],
+  taskLimits: r.task_limits ? (JSON.parse(r.task_limits) as TaskLimits) : null,
   archived: r.archived === 1,
   createdAt: r.created_at,
 });
@@ -64,6 +70,7 @@ export type WorkspaceChanges = {
   maxMode?: MaxMode;
   commands?: boolean;
   commandHosts?: string[];
+  taskLimits?: TaskLimits | null;
   archived?: boolean;
 };
 
@@ -104,11 +111,12 @@ export class WorkspacesRepo {
     maxMode?: MaxMode;
     commands?: boolean;
     commandHosts?: string[];
+    taskLimits?: TaskLimits | null;
   }): Workspace {
     const t = nowIso();
     const res = this.d.db
       .prepare(
-        "INSERT INTO workspaces (name, path, mode, write_extensions, mcp_servers, max_mode, commands, command_hosts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO workspaces (name, path, mode, write_extensions, mcp_servers, max_mode, commands, command_hosts, task_limits, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         w.name,
@@ -119,6 +127,7 @@ export class WorkspacesRepo {
         w.maxMode ?? "risky",
         w.commands ? 1 : 0,
         JSON.stringify(w.commandHosts ?? []),
+        w.taskLimits ? JSON.stringify(w.taskLimits) : null,
         t,
         t,
       );
@@ -138,6 +147,7 @@ export class WorkspacesRepo {
     if (c.maxMode !== undefined) sets.push("max_mode = ?"), vals.push(c.maxMode);
     if (c.commands !== undefined) sets.push("commands = ?"), vals.push(c.commands ? 1 : 0);
     if (c.commandHosts !== undefined) sets.push("command_hosts = ?"), vals.push(JSON.stringify(c.commandHosts));
+    if (c.taskLimits !== undefined) sets.push("task_limits = ?"), vals.push(c.taskLimits ? JSON.stringify(c.taskLimits) : null);
     if (c.archived !== undefined) sets.push("archived = ?"), vals.push(c.archived ? 1 : 0);
     if (sets.length) {
       sets.push("updated_at = ?");

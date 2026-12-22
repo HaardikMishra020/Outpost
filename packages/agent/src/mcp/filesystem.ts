@@ -48,6 +48,8 @@ type Policy = {
   output: Output;
   /** Text describing the action, for the approval card. */
   action?: string;
+  /** What the AI is told: Outpost's own short words, not the server's long description. */
+  brief: string;
 };
 
 /**
@@ -58,19 +60,38 @@ type Policy = {
  * - delete_file, delete_directory: delete is not in the MVP
  */
 const POLICIES: Record<string, Policy> = {
-  read_text_file: { kind: "read", paths: ["path"], output: "content" },
-  read_multiple_files: { kind: "read", paths: [], pathLists: ["paths"], output: "content" },
-  list_directory: { kind: "read", paths: ["path"], output: "listing" },
-  list_directory_with_sizes: { kind: "read", paths: ["path"], output: "listing" },
-  directory_tree: { kind: "read", paths: ["path"], globs: ["excludePatterns"], output: "tree" },
-  search_files: { kind: "read", paths: ["path"], globs: ["pattern", "excludePatterns"], output: "listing" },
-  get_file_info: { kind: "read", paths: ["path"], output: "text" },
-  create_directory: { kind: "write", paths: ["path"], output: "text", action: "Create folder" },
-  write_file: { kind: "write", paths: ["path"], output: "text", action: "Write file" },
-  append_file: { kind: "write", paths: ["path"], output: "text", action: "Append to file" },
-  edit_file: { kind: "write", paths: ["path"], hide: ["dryRun"], output: "text", action: "Edit file" },
-  move_file: { kind: "write", paths: ["source", "destination"], output: "text", action: "Move or rename" },
-  copy_file: { kind: "write", paths: ["source", "destination"], output: "text", action: "Copy file" },
+  read_text_file: { kind: "read", paths: ["path"], output: "content", brief: "Read a text file; head/tail = only the first/last N lines." },
+  read_multiple_files: { kind: "read", paths: [], pathLists: ["paths"], output: "content", brief: "Read several text files at once." },
+  list_directory: { kind: "read", paths: ["path"], output: "listing", brief: "List a folder's entries, marked [FILE] or [DIR]." },
+  list_directory_with_sizes: { kind: "read", paths: ["path"], output: "listing", brief: "List a folder with file sizes; sortBy name or size." },
+  directory_tree: {
+    kind: "read",
+    paths: ["path"],
+    globs: ["excludePatterns"],
+    output: "tree",
+    brief: "A folder and everything below it as a JSON tree; depth limits it.",
+  },
+  search_files: {
+    kind: "read",
+    paths: ["path"],
+    globs: ["pattern", "excludePatterns"],
+    output: "listing",
+    brief: "Find files and folders by NAME (not content): glob pattern relative to path, e.g. *.py or **/*.md.",
+  },
+  get_file_info: { kind: "read", paths: ["path"], output: "text", brief: "Size, dates and type of a file or folder." },
+  create_directory: { kind: "write", paths: ["path"], output: "text", action: "Create folder", brief: "Create a folder (and missing parents)." },
+  write_file: { kind: "write", paths: ["path"], output: "text", action: "Write file", brief: "Create a file, or replace all of its content." },
+  append_file: { kind: "write", paths: ["path"], output: "text", action: "Append to file", brief: "Add text to the end of a file (no newline added)." },
+  edit_file: {
+    kind: "write",
+    paths: ["path"],
+    hide: ["dryRun"],
+    output: "text",
+    action: "Edit file",
+    brief: "Change parts of a file: each edit replaces the first exact match of oldText with newText, in order.",
+  },
+  move_file: { kind: "write", paths: ["source", "destination"], output: "text", action: "Move or rename", brief: "Move or rename a file or folder; fails if the destination exists." },
+  copy_file: { kind: "write", paths: ["source", "destination"], output: "text", action: "Copy file", brief: "Copy one file; fails if the destination exists." },
 };
 
 export const OFFERED_TOOLS = Object.keys(POLICIES);
@@ -132,7 +153,7 @@ export class FilesystemBridge {
 
     return {
       name: info.name,
-      description: (info.description ?? info.name).slice(0, 600),
+      description: policy.brief,
       input,
       writes: policy.kind === "write",
       preview: policy.kind === "write" ? (args) => this.preview(info.name, policy, args as Record<string, unknown>) : undefined,

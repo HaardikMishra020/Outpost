@@ -58,6 +58,9 @@ const Extensions = z.array(z.string().max(16)).max(50).nullable();
 const McpServers = z.array(z.string().max(40)).max(20);
 const MaxModeField = z.enum(MAX_MODES);
 const CommandHosts = z.array(z.string().max(253)).max(20);
+const TaskLimitsField = z
+  .object({ steps: z.number().int().positive(), tokens: z.number().int().positive(), minutes: z.number().int().positive() })
+  .nullable();
 const CreateWorkspace = z.object({
   ...Confirm,
   name: z.string().max(100),
@@ -68,6 +71,7 @@ const CreateWorkspace = z.object({
   maxMode: MaxModeField.optional(),
   commands: z.boolean().optional(),
   commandHosts: CommandHosts.optional(),
+  taskLimits: TaskLimitsField.optional(),
 });
 const UpdateWorkspace = z.object({
   ...Confirm,
@@ -78,6 +82,7 @@ const UpdateWorkspace = z.object({
   maxMode: MaxModeField.optional(),
   commands: z.boolean().optional(),
   commandHosts: CommandHosts.optional(),
+  taskLimits: TaskLimitsField.optional(),
   archived: z.boolean().optional(),
 });
 
@@ -90,6 +95,7 @@ const workspaceAudit = (w: Workspace) => ({
   maxMode: w.maxMode,
   commands: w.commands,
   commandHosts: w.commandHosts,
+  taskLimits: w.taskLimits,
   archived: w.archived,
 });
 
@@ -208,7 +214,7 @@ export class AdminController {
   async createWorkspace(@Req() req: FastifyRequest, @Body() body: unknown) {
     const { session, data } = await this.authorize(req, CreateWorkspace, body);
     const w = await this.workspaceChange(() =>
-      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions, mcpServers: data.mcpServers, maxMode: data.maxMode, commands: data.commands, commandHosts: data.commandHosts }),
+      this.workspaces.create({ name: data.name, path: data.path, mode: data.mode, writeExtensions: data.writeExtensions, mcpServers: data.mcpServers, maxMode: data.maxMode, commands: data.commands, commandHosts: data.commandHosts, taskLimits: data.taskLimits }),
     );
     this.audit.record("admin_workspace_created", { user: session.user, workspace: workspaceAudit(w) });
     return this.workspacesView();

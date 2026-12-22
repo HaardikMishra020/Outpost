@@ -1,7 +1,7 @@
 import { GatewayClient } from "../src/gateway.js";
 
 export type FakeAnswer =
-  | { json: unknown; text?: string }
+  | { json: unknown; text?: string; usage?: { input_tokens: number; output_tokens: number } }
   | { text: string }
   | { status: number; error: { code: string; message: string } };
 
@@ -20,7 +20,7 @@ export function fakeGateway(answers: FakeAnswer[]) {
     const json = "json" in a ? a.json : null;
     const text = "text" in a && a.text !== undefined ? a.text : JSON.stringify(json);
     return new Response(
-      JSON.stringify({ id: `r${i}`, model: "small", output_text: text, output_json: json }),
+      JSON.stringify({ id: `r${i}`, model: "small", output_text: text, output_json: json, ...("usage" in a && a.usage ? { usage: a.usage } : {}) }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
   }) as typeof fetch;

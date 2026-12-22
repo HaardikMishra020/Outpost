@@ -146,7 +146,12 @@ function startFakeGateway(port: number) {
         const del = /^Delete (\S+)/.exec(instruction)?.[1];
         const gitRepo = /^Git status of (\S+)/.exec(instruction)?.[1];
         const command = /^Run (.+)$/.exec(instruction)?.[1]?.split(" ");
-        const reply = last.startsWith("TOOL RESULT")
+        // "Keep listing": never finishes, each step a little different (so it is not a repeat).
+        const looping = instruction === "Keep listing";
+        const listed = parsed.input.filter((m: any) => m.content.startsWith("TOOL RESULT")).length;
+        const reply = looping
+          ? { action: "call_tool", tool: "list_directory", arguments: JSON.stringify({ path: listed % 2 ? "." : "./" }), message: `Listing ${listed}.` }
+          : last.startsWith("TOOL RESULT")
           ? { action: "finish", tool: "", arguments: "{}", message: "Done." }
           : command
             ? { action: "call_tool", tool: "run_command", arguments: JSON.stringify({ program: command[0], args: command.slice(1) }), message: "Running it." }
@@ -539,7 +544,7 @@ describe("Outpost server end to end", () => {
     const callsBefore = gatewayCalls.length;
     await s.send({ type: "instruction", text: "Delete old", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", 0);
-    expect(gatewayCalls[callsBefore].instructions).toContain("- delete_path:");
+    expect(gatewayCalls[callsBefore].instructions).toContain("- delete_path{");
     expect(approval.preview).toMatchObject({ action: "Delete folder", target: "old", warning: "Deletes 1 file and 1 folder inside it." });
     expect(approval.undo).toEqual({ available: true });
     expect(fs.existsSync(path.join(root, "old", "notes.md"))).toBe(true); // nothing before approval
@@ -650,7 +655,7 @@ describe("Outpost server end to end", () => {
     await s.send({ type: "instruction", text: "Write a file named Planned" });
     await s.next((m) => m.type === "reply", mark);
     expect(gatewayCalls[calls].instructions).toContain("Plan only:");
-    expect(gatewayCalls[calls].instructions).not.toContain("- write_file:");
+    expect(gatewayCalls[calls].instructions).not.toContain("- write_file{");
     expect(fs.existsSync(path.join(root, "Planned.md"))).toBe(false);
 
     // A lower limit lowers the conversation, and modes above it are refused.
@@ -1057,7 +1062,7 @@ describe("Outpost server end to end", () => {
       expect(fs.existsSync(path.join(root, "docs", "ReadOnly.md"))).toBe(false);
       const sent = gatewayCalls[callsBefore];
       expect(sent.instructions).toContain("list_directory");
-      expect(sent.instructions).not.toMatch(/- (write_file|edit_file|create_directory|move_file|delete_path):/);
+      expect(sent.instructions).not.toMatch(/- (write_file|edit_file|create_directory|move_file|delete_path)\{/);
       s.ws.close();
     });
 
@@ -1087,7 +1092,7 @@ describe("Outpost server end to end", () => {
       const git = view.mcpServers.find((m: any) => m.id === "git");
       expect(git).toMatchObject({ label: "Git (read only)" });
       expect(git.tools).toContain("git_status");
-      expect(JSON.stringify(view.mcpServers)).not.toMatch(/python|venv|GIT_CONFIG/); // never the command or environment
+      expect(JSON.stringify(view.mcpServers)).not.toMatch(/mcp\/git|mcp_server_git|GIT_CONFIG|PYTHONUTF8/); // never the command or environment
 
       const patch = (body: object, c = cookie) => api("PATCH", "/api/admin/workspaces/1", c, { confirmPassword: PASSWORD, ...body });
       expect((await patch({ mcpServers: ["git"] }, meena)).status).toBe(403);
@@ -1111,8 +1116,8 @@ describe("Outpost server end to end", () => {
         await s.send({ type: "instruction", text: "Git status of proj", workspace: 1, mode: "ask" });
         await s.next((m) => m.type === "reply", 0);
         expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false); // read tools need no approval
-        expect(gatewayCalls[callsBefore].instructions).toMatch(/- git_status:/);
-        expect(gatewayCalls[callsBefore].instructions).not.toMatch(/- git_(commit|add|reset|checkout|merge|create_branch):/);
+        expect(gatewayCalls[callsBefore].instructions).toMatch(/- git_status\{/);
+        expect(gatewayCalls[callsBefore].instructions).not.toMatch(/- git_(commit|add|reset|checkout|merge|create_branch)\{/);
         const result = gatewayCalls[callsBefore + 1].input.at(-1).content as string;
         expect(result).toContain("plan.md");
         expect(result).not.toContain(".env");
@@ -1148,8 +1153,8 @@ describe("Outpost server end to end", () => {
       await s.send({ type: "instruction", text: `Run ${py} count.py`, workspace: 1, mode: "risky" });
       const reply = await s.next((m) => m.type === "reply", 0);
       expect(reply.status).toBe("finished");
-      expect(gatewayCalls[callsBefore].instructions).toMatch(/- run_command:/);
-      expect(gatewayCalls[callsBefore].instructions).toMatch(/- check_environment:/);
+      expect(gatewayCalls[callsBefore].instructions).toMatch(/- run_command\{/);
+      expect(gatewayCalls[callsBefore].instructions).toMatch(/- check_environment\{/);
       expect(s.inbox.some((m) => m.type === "approval_request")).toBe(false);
       expect(s.inbox.filter((m) => m.type === "output").map((m) => m.text).join("")).toContain("line 2");
       const ok = s.inbox.find((m) => m.type === "step" && m.step.kind === "tool_ok" && m.step.tool === "run_command");
@@ -1157,6 +1162,10 @@ describe("Outpost server end to end", () => {
       const change = s.inbox.find((m) => m.type === "change");
       expect(change.change.files.map((f: any) => f.path)).toEqual(["counted.txt"]);
       expect(fs.readFileSync(path.join(root, "counted.txt"), "utf8")).toBe("3");
+      // The reply carries the agent's own record of the run, and progress was shown while it ran.
+      expect(reply.proof).toMatchObject({ command: `${py} count.py`, exitCode: 0, verified: true });
+      expect(reply.proof.tail).toContain("line 2");
+      expect(s.inbox.find((m) => m.type === "progress").progress).toMatchObject({ step: 1, maxSteps: 25, tokens: 110, maxMinutes: 20 });
 
       // Inline code is risky: it asks. A blocked command never gets that far.
       const s2 = openSocket(meena);
@@ -1189,8 +1198,36 @@ describe("Outpost server end to end", () => {
       const before3 = gatewayCalls.length;
       await s3.send({ type: "instruction", text: "Write a file named NoCommands", workspace: 1, mode: "risky" });
       await s3.next((m) => m.type === "reply", 0);
-      expect(gatewayCalls[before3].instructions).not.toMatch(/- run_command:/);
+      expect(gatewayCalls[before3].instructions).not.toMatch(/- run_command\{/);
       s3.ws.close();
+    });
+
+    it("admins set task limits per workspace, within the agent's caps; a task stops at them", async () => {
+      const patch = (body: object, c = cookie) => api("PATCH", "/api/admin/workspaces/1", c, { confirmPassword: PASSWORD, ...body });
+      const view = await (await api("GET", "/api/admin/workspaces", cookie)).json();
+      expect(view.taskLimits).toEqual({ defaults: { steps: 25, tokens: 400_000, minutes: 20 }, caps: { steps: 100, tokens: 2_000_000, minutes: 120 } });
+      expect(view.items.find((w: any) => w.id === 1).taskLimits).toBeNull();
+      expect((await patch({ taskLimits: { steps: 3, tokens: 100_000, minutes: 5 } }, meena)).status).toBe(403);
+      const tooMany = await patch({ taskLimits: { steps: 500, tokens: 100_000, minutes: 5 } });
+      expect(tooMany.status).toBe(400);
+      expect((await tooMany.json()).message).toMatch(/at most 100 steps/);
+      expect((await patch({ taskLimits: { steps: 3, tokens: 100_000, minutes: 5 } })).status).toBe(200);
+
+      const s = openSocket(meena);
+      await s.next((m) => m.type === "hello", 0);
+      await s.send({ type: "instruction", text: "Keep listing", workspace: 1, mode: "ask" });
+      const reply = await s.next((m) => m.type === "reply", 0);
+      expect(reply).toMatchObject({ status: "stopped" });
+      expect(reply.text).toMatch(/Stopped after 3 steps/);
+      expect(reply.proof).toBeUndefined();
+      const progress = s.inbox.filter((m) => m.type === "progress").map((m) => m.progress);
+      expect(progress.map((p) => p.step)).toEqual([1, 2, 3]);
+      expect(progress.at(-1)).toMatchObject({ maxSteps: 3, maxTokens: 100_000, maxMinutes: 5, tokens: 330 });
+      s.ws.close();
+
+      expect((await patch({ taskLimits: null })).status).toBe(200);
+      const after = await (await api("GET", "/api/admin/workspaces", cookie)).json();
+      expect(after.items.find((w: any) => w.id === 1).taskLimits).toBeNull();
     });
 
     it("admins see every tool, in plain words, and which workspaces offer it", async () => {
@@ -1218,7 +1255,7 @@ describe("Outpost server end to end", () => {
       expect(git.offeredIn).toEqual(gitInstalled ? [1] : []);
       // Never a server path or a program's command.
       expect(JSON.stringify(cat)).not.toContain(root);
-      expect(JSON.stringify(cat)).not.toMatch(/python|venv|GIT_CONFIG/);
+      expect(JSON.stringify(cat)).not.toMatch(/mcp\/git|mcp_server_git|GIT_CONFIG|PYTHONUTF8/);
 
       expect((await patch({ mcpServers: [] })).status).toBe(200);
       const after = await (await api("GET", "/api/admin/tools", cookie)).json();

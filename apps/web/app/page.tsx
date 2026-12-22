@@ -1,6 +1,6 @@
 "use client";
 
-import type { ChangedFile, PermissionMode, Step } from "@outpost/shared";
+import type { ChangedFile, PermissionMode, ReplyProof, Step, TaskProgress } from "@outpost/shared";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { FilesPanel } from "./FilesPanel";
 import { Beacon, FileIcon, FolderIcon, MenuIcon, SearchIcon, SendIcon, UndoIcon, WandIcon } from "./icons";
@@ -25,6 +25,8 @@ const STEP_ICON: Record<Step["kind"], string> = {
   retry: "↻",
   auto: "»",
   mode: "◆",
+  check: "↺",
+  note: "≡",
 };
 
 const MODE_INFO: Record<PermissionMode, { label: string; hint: string }> = {
@@ -378,6 +380,7 @@ export default function Home() {
                       </span>
                       <div>
                         <div className="text">{it.text.replace(/\\n/g, "\n")}</div>
+                        {it.proof && <ProofBox proof={it.proof} />}
                         <span className="who">
                           Outpost{it.status === "stopped" ? " · stopped" : ""}
                           {it.usage && it.usage.input + it.usage.output > 0 && (
@@ -409,6 +412,7 @@ export default function Home() {
           {o.busy && (
             <div className="working">
               <span className="pulse" /> Working…
+              {o.progress && <ProgressLine p={o.progress} />}
               <button className="danger" onClick={o.stop}>
                 Stop
               </button>
@@ -502,6 +506,38 @@ function timeAgo(iso: string) {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   return new Date(iso).toLocaleDateString();
+}
+
+/** The agent's own record of the last command run: what backs up the reply, or why it doesn't. */
+function ProofBox({ proof }: { proof: ReplyProof }) {
+  return (
+    <div className={`proof ${proof.verified ? "ok" : "warn"}`}>
+      <div className="proof-head">
+        <span className={`badge ${proof.verified ? "ok" : "warn"}`}>{proof.verified ? "Checked by Outpost" : "Not verified"}</span>
+        <code>$ {proof.command}</code>
+        <span className="muted">exit code {proof.exitCode ?? "none"}</span>
+      </div>
+      {!proof.verified && proof.note && <div className="proof-note">{proof.note[0]!.toUpperCase() + proof.note.slice(1)}.</div>}
+      {proof.tail.trim() && <pre>{proof.tail.trimEnd().split("\n").slice(-12).join("\n")}</pre>}
+    </div>
+  );
+}
+
+/** "Step 4 of 25 · 38k of 400k tokens · 1:12 of 20 min", with a ticking clock. */
+function ProgressLine({ p }: { p: TaskProgress & { at: number } }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const secs = Math.floor((p.elapsedMs + Math.max(0, now - p.at)) / 1000);
+  const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+  const near = p.step / p.maxSteps > 0.8 || p.tokens / p.maxTokens > 0.8 || secs / 60 / p.maxMinutes > 0.8;
+  return (
+    <span className={`progress ${near ? "near" : ""}`} title="This task's use of the workspace's limits">
+      Step {p.step} of {p.maxSteps} · {formatTokens(p.tokens)} of {formatTokens(p.maxTokens)} tokens · {clock} of {p.maxMinutes} min
+    </span>
+  );
 }
 
 /** A running command's output, kept scrolled to the newest line. */

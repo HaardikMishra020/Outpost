@@ -123,6 +123,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE workspaces ADD COLUMN commands INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE workspaces ADD COLUMN command_hosts TEXT NOT NULL DEFAULT '[]';
   `,
+  // 10: task limits per workspace (steps, tokens, minutes; null: the defaults)
+  `
+  ALTER TABLE workspaces ADD COLUMN task_limits TEXT;
+  `,
 ];
 
 export class Database {

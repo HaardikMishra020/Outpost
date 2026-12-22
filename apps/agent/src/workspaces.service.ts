@@ -25,7 +25,9 @@ import {
   outpostTools,
   PathGuard,
   PolicyBridge,
+  capLimits,
   type AgentTool,
+  type TaskLimits,
 } from "@outpost/agent";
 import type { WorkspaceDef } from "@outpost/shared";
 import { checkEnvironmentTool, runCommandTool } from "./commands/command-tools.js";
@@ -87,6 +89,9 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
       else this.logger.warn(`Workspace root ${root} does not exist; workspaces inside it are unavailable.`);
     }
     this.logger.log(`Workspace roots: ${this.realRoots.join(", ") || "(none)"}`);
+    if (this.cfg.oldMaxSteps) {
+      this.logger.warn("OUTPOST_MAX_STEPS is no longer used: task limits are set per workspace on the admin page, within OUTPOST_TASK_MAX_STEPS.");
+    }
 
     this.sandbox = await Sandbox.detect(this.cfg.commandSandbox);
     if (this.sandbox.kind === "bwrap") this.logger.log(`Commands: in a bubblewrap sandbox; sites workspaces may allow: ${this.cfg.commandHosts.join(", ") || "none"}`);
@@ -163,7 +168,14 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
    * A workspace the admin page wants to add or change, checked against this
    * agent's limits. Returns the cleaned values to store; throws a WorkspaceError.
    */
-  async check(input: { path?: string; writeExtensions: string[] | null; mcpServers: string[]; commands?: boolean; commandHosts?: string[] }) {
+  async check(input: {
+    path?: string;
+    writeExtensions: string[] | null;
+    mcpServers: string[];
+    commands?: boolean;
+    commandHosts?: string[];
+    taskLimits?: TaskLimits | null;
+  }) {
     const commands = input.commands ?? false;
     if (commands && !this.sandbox?.available) throw new WorkspaceError(`Commands can't be turned on: ${this.sandbox?.reason ?? "not ready"}.`);
     return {
@@ -172,7 +184,31 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
       mcpServers: this.checkMcpServers(input.mcpServers),
       commands,
       commandHosts: this.checkHosts(input.commandHosts ?? []),
+      taskLimits: this.checkLimits(input.taskLimits ?? null),
     };
+  }
+
+  /** Task limits: whole numbers within this agent's caps (OUTPOST_TASK_MAX_*). Null: the defaults. */
+  checkLimits(l: TaskLimits | null): TaskLimits | null {
+    if (l === null) return null;
+    const caps = this.cfg.taskLimitCaps;
+    const words: Record<keyof TaskLimits, string> = { steps: "steps", tokens: "tokens", minutes: "minutes" };
+    for (const k of ["steps", "tokens", "minutes"] as const) {
+      const v = l[k];
+      if (!Number.isInteger(v) || v < 1) throw new WorkspaceError(`Give a whole number above 0 for ${words[k]}.`);
+      if (v > caps[k]) throw new WorkspaceError(`This server allows at most ${caps[k]} ${words[k]} per task (OUTPOST_TASK_MAX_${k.toUpperCase()}).`);
+    }
+    return { steps: l.steps, tokens: l.tokens, minutes: l.minutes };
+  }
+
+  /** The limits a task in this workspace runs with. */
+  limitsFor(w: Workspace): TaskLimits {
+    return capLimits(w.taskLimits, this.cfg.taskLimitCaps);
+  }
+
+  /** What the admin page shows about task limits. */
+  get taskLimits() {
+    return { defaults: capLimits(null, this.cfg.taskLimitCaps), caps: this.cfg.taskLimitCaps };
   }
 
   /** Sites for commands: only within the server's own list (OUTPOST_COMMAND_HOSTS). */

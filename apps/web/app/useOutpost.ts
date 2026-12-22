@@ -10,7 +10,9 @@ import {
   type PermissionMode,
   type ModelChoice,
   type PasskeyChallenge,
+  type ReplyProof,
   type ServerMessage,
+  type TaskProgress,
   type Step,
   type TokenUsage,
   type WorkspaceInfo,
@@ -35,7 +37,7 @@ export type Approval = {
 
 export type Item =
   | { key: string; type: "user"; text: string }
-  | { key: string; type: "reply"; status: "finished" | "stopped"; text: string; usage?: TokenUsage }
+  | { key: string; type: "reply"; status: "finished" | "stopped"; text: string; usage?: TokenUsage; proof?: ReplyProof }
   | { key: string; type: "step"; step: Step }
   /** A command's output while it runs; replaced by its result line when it ends. */
   | { key: string; type: "output"; step: number; tool: string; text: string }
@@ -70,6 +72,8 @@ export function useOutpost() {
   const [list, setList] = useState<ConversationSummary[]>([]);
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** The running task's use of its limits, and when that was sent (for the clock). */
+  const [progress, setProgress] = useState<(TaskProgress & { at: number }) | null>(null);
   const [items, setItems] = useState<Item[]>([]);
   /** The model for the next new conversation. */
   const [draftModel, setDraftModel] = useState<string | null>(null);
@@ -142,6 +146,10 @@ export function useOutpost() {
             break;
           case "busy":
             setBusy(msg.busy);
+            if (!msg.busy) setProgress(null);
+            break;
+          case "progress":
+            setProgress({ ...msg.progress, at: Date.now() });
             break;
           case "user_message":
             push({ key: key(), type: "user", text: msg.text });
@@ -177,7 +185,8 @@ export function useOutpost() {
             );
             break;
           case "reply":
-            push({ key: key(), type: "reply", status: msg.status, text: msg.text, usage: msg.usage });
+            push({ key: key(), type: "reply", status: msg.status, text: msg.text, usage: msg.usage, proof: msg.proof });
+            setProgress(null);
             break;
           case "error":
             push({ key: key(), type: "notice", text: msg.message });
@@ -241,6 +250,7 @@ export function useOutpost() {
     current,
     currentId,
     busy,
+    progress,
     items,
     /** The model the next instruction uses: the open conversation's, or the one picked for a new one. */
     model: current?.model ?? draftModel,
@@ -331,7 +341,8 @@ export async function api(method: string, url: string, body?: unknown) {
 }
 
 export function formatTokens(n: number) {
-  return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
+  const short = (v: number) => v.toFixed(1).replace(/\.0$/, "");
+  return n >= 1_000_000 ? `${short(n / 1_000_000)}M` : n >= 1_000 ? `${short(n / 1_000)}k` : String(n);
 }
 
 const MODE_ORDER: PermissionMode[] = ["plan", "ask", "risky", "auto"];

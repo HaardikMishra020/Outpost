@@ -20,7 +20,7 @@ const LIMIT_OPTIONS = [
   { value: "auto", label: "Auto allowed", hint: "Users may let it run without asking, for up to an hour" },
 ];
 const LIMIT_LABEL: Record<string, string> = { ask: "Ask every time", risky: "Ask for risky only", auto: "Auto allowed" };
-import { api } from "../useOutpost";
+import { api, formatTokens } from "../useOutpost";
 
 type User = { id: number; username: string; role: "admin" | "user"; disabled: boolean; twoFactor: boolean; createdAt: string };
 type Settings = {
@@ -38,10 +38,12 @@ type AdminWorkspace = {
   maxMode: "ask" | "risky" | "auto";
   commands: boolean;
   commandHosts: string[];
+  taskLimits: TaskLimits | null;
   archived: boolean;
   available: boolean;
   problem: string | null;
 };
+type TaskLimits = { steps: number; tokens: number; minutes: number };
 type McpServerView = { id: string; label: string; description: string; installed: boolean; install?: string; tools: string[] };
 type Workspaces = {
   /** The agent on the server: the folders, tools and undo live there. */
@@ -51,6 +53,8 @@ type Workspaces = {
   mcpServers: McpServerView[];
   /** Commands on the agent: its sandbox, and the sites a workspace may let commands reach. */
   commands: { sandbox: "bwrap" | "none" | "off"; reason: string | null; hosts: string[]; maxSeconds: number };
+  /** Task limits: the defaults, and the most a workspace may set (the agent's settings). */
+  taskLimits: { defaults: TaskLimits; caps: TaskLimits };
   items: AdminWorkspace[];
   suggestions: string[];
 };
@@ -390,12 +394,23 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
   const [newCommands, setNewCommands] = useState(false);
   const cmd = data.commands;
   const parseHosts = (raw: string) => raw.split(/[\s,]+/).filter(Boolean);
+  const limitsText = (l: TaskLimits) => `${l.steps} steps · ${formatTokens(l.tokens)} tokens · ${l.minutes} min`;
+  /** "40, 800k, 30" -> limits; empty -> the defaults; null when it can't be read. */
+  const parseLimits = (raw: string): TaskLimits | null | undefined => {
+    if (!raw.trim()) return null;
+    const n = raw.split(/[\s,;]+/).filter(Boolean).map((x) => {
+      const m = /^(\d+(?:\.\d+)?)(k|m)?$/i.exec(x);
+      return m ? Math.round(Number(m[1]) * (m[2]?.toLowerCase() === "m" ? 1e6 : m[2] ? 1e3 : 1)) : NaN;
+    });
+    if (n.length !== 3 || n.some((v) => !Number.isInteger(v) || v < 1)) return undefined;
+    return { steps: n[0]!, tokens: n[1]!, minutes: n[2]! };
+  };
   const types = (w: { writeExtensions: string[] | null }) => (w.writeExtensions ? w.writeExtensions.join(", ") : "all the server allows");
   const parseTypes = (raw: string) => {
     const list = raw.split(/[\s,]+/).filter(Boolean);
     return list.length ? list : null;
   };
-  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "maxMode" | "commands" | "commandHosts" | "archived">>) =>
+  const update = (w: AdminWorkspace, label: string, changes: Partial<Pick<AdminWorkspace, "name" | "mode" | "writeExtensions" | "mcpServers" | "maxMode" | "commands" | "commandHosts" | "taskLimits" | "archived">>) =>
     confirm(`${label} (${w.name})`, (c) => api("PATCH", `/api/admin/workspaces/${w.id}`, { ...changes, ...c }));
 
   const add = (e: FormEvent<HTMLFormElement>) => {
@@ -449,6 +464,7 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
             <th>File types it may write</th>
             {data.mcpServers.length > 0 && <th>Extra tools</th>}
             <th title="Run programs (python, pip, pytest...) in the server's sandbox">Commands</th>
+            <th title="A task stops when it reaches any of these">Task limits</th>
             <th>Status</th>
             <th />
           </tr>
@@ -529,6 +545,16 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                   </>
                 )}
               </td>
+              <td className="small nowrap">
+                {(({ steps, tokens, minutes }) => (
+                  <>
+                    <div>{steps} steps</div>
+                    <div>{formatTokens(tokens)} tokens</div>
+                    <div>{minutes} min</div>
+                  </>
+                ))(w.taskLimits ?? data.taskLimits.defaults)}
+                {!w.taskLimits && <div className="muted">default</div>}
+              </td>
               <td className="small">{w.archived ? "Archived" : w.available ? "Active" : <span className="bad">{w.problem}</span>}</td>
               <td className="row-actions">
                 <button
@@ -563,6 +589,22 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
                     Network
                   </button>
                 )}
+                <button
+                  onClick={() => {
+                    const c = data.taskLimits.caps;
+                    const now = w.taskLimits ?? data.taskLimits.defaults;
+                    const raw = window.prompt(
+                      `Task limits: steps, tokens, minutes (e.g. 40, 800k, 30). Leave empty for the defaults (${limitsText(data.taskLimits.defaults)}). This server allows at most ${limitsText(c)}.`,
+                      `${now.steps}, ${formatTokens(now.tokens)}, ${now.minutes}`,
+                    );
+                    if (raw === null) return;
+                    const l = parseLimits(raw);
+                    if (l === undefined) return window.alert("Give three whole numbers: steps, tokens, minutes. Tokens may end in k or m.");
+                    update(w, "Change task limits", { taskLimits: l });
+                  }}
+                >
+                  Limits
+                </button>
                 <button onClick={() => update(w, w.archived ? "Restore" : "Archive", { archived: !w.archived })}>{w.archived ? "Restore" : "Archive"}</button>
               </td>
             </tr>

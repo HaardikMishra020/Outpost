@@ -7,7 +7,12 @@ import { z } from "zod";
 import { isProtectedName, type PathGuard } from "./guard.js";
 import type { Risk } from "./permissions.js";
 
-export type ToolResult = { ok: boolean; text: string };
+export type ToolResult = {
+  ok: boolean;
+  text: string;
+  /** From command tools: the agent's own record of the run, for proof when the task finishes. */
+  command?: import("./long-tasks.js").CommandRecord;
+};
 
 /**
  * What a write would actually do, worked out by our code (not the AI's words),

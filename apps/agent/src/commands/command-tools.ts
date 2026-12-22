@@ -61,11 +61,10 @@ export function runCommandTool(ctx: CommandContext) {
   return defineTool({
     name: "run_command",
     description:
-      "Run one program with its arguments in the workspace (no shell: no pipes, &&, ; or redirection; run steps one by one). " +
-      "program: a command name (python3, pip, pytest, node, npm, git, ls...) or a path inside the workspace (.venv/bin/python). " +
-      `cwd: folder inside the workspace (default "."). timeout_seconds: default ${DEFAULT_SECONDS}. ` +
-      `Returns the exit code and the start and end of the output. Network: ${networkText(ctx)}.` +
-      " Use a virtual environment for Python packages (python3 -m venv .venv, then .venv/bin/pip install ...).",
+      "Run one program in the workspace, no shell (no pipes, &&, ;, redirection: one step per call). " +
+      "program: a name (python3, pip, pytest, node, npm, git, ls) or a workspace path (.venv/bin/python). " +
+      `Default limit ${DEFAULT_SECONDS} s. Returns exit code and output. Network: ${networkText(ctx)}. ` +
+      "For Python packages make a venv first (python3 -m venv .venv, then .venv/bin/pip install ...).",
     input: RunInput,
     writes: true,
     risk(a) {
@@ -110,7 +109,12 @@ export function runCommandTool(ctx: CommandContext) {
       } finally {
         stream.flush();
       }
-      return { ok: out.code === 0 && !out.ended, text: describe(a, out, ctx.guard.root, seconds(a)) };
+      return {
+        ok: out.code === 0 && !out.ended,
+        text: describe(a, out, ctx.guard.root, seconds(a)),
+        // The agent's own record, for the proof attached when the task finishes.
+        command: { command: commandLine(a) + (a.cwd && a.cwd !== "." ? ` (in ${a.cwd})` : ""), exitCode: out.code, ended: out.ended, tail: redactSecrets(out.tail.split(ctx.guard.root).join(".")).text.slice(-1_500) },
+      };
     },
   }) as AgentTool;
 }
@@ -162,7 +166,7 @@ export function describe(a: { program: string; args: string[] }, out: RunOutcome
 export function checkEnvironmentTool(ctx: CommandContext) {
   return defineTool({
     name: "check_environment",
-    description: "Check what this server offers for running code: OS, Python, venv and pip, Node, git, free disk, network rules. Cheap; use it first.",
+    description: "What this server offers for running code: OS, Python, venv, pip, Node, git, disk, network. Use it first.",
     input: z.object({}),
     writes: false,
     async run(_a, tc?: ToolContext) {

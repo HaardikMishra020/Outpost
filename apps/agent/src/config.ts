@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Model } from "@outpost/agent";
+import { MAX_TASK_LIMITS, type Model } from "@outpost/agent";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -87,7 +87,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     apiKey: required("AI_GATEWAY_KEY"),
     workspaceRoots,
     firstWorkspace,
-    maxSteps: Number(env.OUTPOST_MAX_STEPS ?? 8),
+    /** The most a workspace's task limits may be (set per workspace on the admin page). */
+    taskLimitCaps: {
+      steps: positive(env, "OUTPOST_TASK_MAX_STEPS", MAX_TASK_LIMITS.steps),
+      tokens: positive(env, "OUTPOST_TASK_MAX_TOKENS", MAX_TASK_LIMITS.tokens),
+      minutes: positive(env, "OUTPOST_TASK_MAX_MINUTES", MAX_TASK_LIMITS.minutes),
+    },
+    /** Set by an older .env: no longer used (limits are per workspace). */
+    oldMaxSteps: env.OUTPOST_MAX_STEPS !== undefined,
     dbFile,
     snapshotsDir,
     auditLog,
@@ -140,6 +147,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     /** Waits between reconnect attempts: 1 s, doubling up to this. */
     maxReconnectMs: Number(env.OUTPOST_RECONNECT_MAX_MS ?? 30_000),
   };
+}
+
+function positive(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be a whole number above 0 (got "${raw}").`);
+  return n;
 }
 
 function commandSandbox(raw: string | undefined): "auto" | "bwrap" | "none" | "off" {

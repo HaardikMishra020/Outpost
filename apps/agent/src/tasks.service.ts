@@ -257,7 +257,7 @@ export class TasksService {
         instruction: task.instruction,
         history: task.history as Message[],
         model: task.model as Model,
-        maxSteps: this.cfg.maxSteps,
+        limits: this.workspaces.limitsFor(rt.workspace),
         signal: running.abort.signal,
         rules: planOnly ? [PLAN_RULE] : [],
         approve,
@@ -271,6 +271,11 @@ export class TasksService {
             send({ kind: "message", message: { type: "output", step: e.step, tool: e.tool, text: e.text } });
             return;
           }
+          if (e.type === "progress") {
+            const p = { step: e.step, maxSteps: e.limits.steps, tokens: e.tokens, maxTokens: e.limits.tokens, elapsedMs: e.elapsedMs, maxMinutes: e.limits.minutes };
+            send({ kind: "message", message: { type: "progress", progress: p } });
+            return;
+          }
           this.audit.record("agent_event", { ...audited, event: e });
           const s = toStep(e);
           if (s) step(s);
@@ -281,7 +286,15 @@ export class TasksService {
         },
       });
       this.audit.record("reply", { ...audited, status: result.status, text: result.message, steps: result.steps });
-      done({ status: result.status, text: result.message, usage, history: result.history });
+      done({
+        status: result.status,
+        text: result.message,
+        usage,
+        history: result.history,
+        proof: result.proof
+          ? { command: result.proof.command, exitCode: result.proof.exitCode, tail: result.proof.tail, verified: result.proof.verified, note: result.proof.note }
+          : undefined,
+      });
     } catch (err) {
       const stopped = running.abort.signal.aborted;
       const text = stopped
@@ -317,6 +330,14 @@ function toStep(e: AgentEvent): Omit<Step, "at"> | null {
       return { kind: "blocked", step: e.step, tool: e.tool, text: e.reason };
     case "invalid_reply":
       return { kind: "invalid_reply", step: e.step, text: `The AI's answer could not be used (${e.problem}); asking again.` };
+    case "sent_back":
+      return { kind: "check", step: e.step, text: `Not finished yet: ${e.reason.replace(/^Before finishing: /, "").split(". Fix it")[0]}. Sent back to fix it.` };
+    case "compacted":
+      return {
+        kind: "note",
+        step: e.step,
+        text: `Shortened ${e.shortened} older step result${e.shortened === 1 ? "" : "s"}${e.dropped ? ` and left out ${e.dropped} earlier messages` : ""} to keep the conversation small.`,
+      };
     default:
       return null; // finish and stopped arrive as the reply
   }

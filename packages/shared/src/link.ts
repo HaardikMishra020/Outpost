@@ -16,7 +16,7 @@
  * instructions go on (see LinkPeer).
  */
 import { z } from "zod";
-import type { ApprovalPreview, GatewayStatus, ModelName, ServerMessage } from "./index.js";
+import type { ApprovalPreview, GatewayStatus, ModelName, ReplyProof, ServerMessage } from "./index.js";
 import { MAX_MODES, PERMISSION_MODES } from "./modes.js";
 
 export const AGENT_LINK_PATH = "/agent";
@@ -39,6 +39,8 @@ export const WorkspaceDef = z.object({
   /** Commands allowed here, and the sites they may reach (HTTPS only). */
   commands: z.boolean().default(false),
   commandHosts: z.array(z.string()).default([]),
+  /** Steps, tokens and minutes per task; null: the defaults. */
+  taskLimits: z.object({ steps: z.number(), tokens: z.number(), minutes: z.number() }).nullable().default(null),
   archived: z.boolean(),
 });
 export type WorkspaceDef = z.infer<typeof WorkspaceDef>;
@@ -139,7 +141,7 @@ export type GatewayToAgent = z.infer<typeof GatewayToAgent>;
 
 /** What a running task reports. Steps and changes go to the conversation as they are. */
 export type TaskEvent =
-  | { kind: "message"; message: Extract<ServerMessage, { type: "step" } | { type: "change" } | { type: "output" }> }
+  | { kind: "message"; message: Extract<ServerMessage, { type: "step" } | { type: "change" } | { type: "output" } | { type: "progress" }> }
   | {
       kind: "approval";
       requestId: string;
@@ -153,6 +155,8 @@ export type TaskEvent =
       status: "finished" | "stopped";
       text: string;
       usage: { input: number; output: number; cached: number };
+      /** When the task ran commands: the agent's record of the last one. */
+      proof?: ReplyProof;
       /** The conversation so far, to store and send with the next instruction. Absent when nothing ran. */
       history?: { role: "user" | "assistant"; content: string }[];
     };
