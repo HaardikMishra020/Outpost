@@ -8,7 +8,7 @@
  * keeps no conversation). The AI never acts; it only returns JSON.
  */
 import { z } from "zod";
-import type { GatewayClient, Message, Model, RespondResponse } from "./gateway.js";
+import type { AiClient, Message, Model, RespondResponse } from "./gateway.js";
 import type { Risk } from "./permissions.js";
 import type { Subjects } from "./rules.js";
 import type { AgentTool } from "./tools.js";
@@ -85,7 +85,7 @@ export type ApprovalRequest = {
 };
 
 export type RunOptions = {
-  gateway: GatewayClient;
+  gateway: AiClient;
   tools: AgentTool[];
   instruction: string;
   /** Earlier messages of this conversation; the gateway keeps none. */

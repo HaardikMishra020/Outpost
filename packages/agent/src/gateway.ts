@@ -49,11 +49,17 @@ export class GatewayError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
-    message: string,
+    /** The message as the AI gateway gave it, without the hint. */
+    readonly detail: string,
   ) {
-    super(`gateway ${status} ${code}: ${message}${HINTS[code] ? ` ${HINTS[code]}` : ""}`);
+    super(`gateway ${status} ${code}: ${detail}${HINTS[code] ? ` ${HINTS[code]}` : ""}`);
     this.name = "GatewayError";
   }
+}
+
+/** What the agent loop needs from the AI: the gateway client itself, or a relay to it. */
+export interface AiClient {
+  respond(body: RespondRequest, signal?: AbortSignal): Promise<RespondResponse>;
 }
 
 const RETRY_STATUSES = new Set([429, 502, 503]);
@@ -68,7 +74,7 @@ export type GatewayOptions = {
   onRetry?: (attempt: number, waitMs: number, err: GatewayError) => void;
 };
 
-export class GatewayClient {
+export class GatewayClient implements AiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly sleep: (ms: number) => Promise<void>;

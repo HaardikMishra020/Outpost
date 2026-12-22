@@ -37,6 +37,10 @@ mkdir -p "$STAGE/apps" "$STAGE/mcp/git"
 mv "$WORK/app" "$STAGE/apps/agent"
 # Only what runs: no sources, tests or TypeScript settings.
 rm -rf "$STAGE/apps/agent/src" "$STAGE/apps/agent/test" "$STAGE/apps/agent"/tsconfig*.json "$STAGE/apps/agent"/vitest.config.* 2>/dev/null || true
+# The workspace packages it uses come along whole: keep only what runs (dist, package.json).
+for pkg in "$STAGE"/apps/agent/node_modules/.pnpm/@outpost+*/node_modules/@outpost/*; do
+  rm -rf "$pkg/src" "$pkg/test" "$pkg"/tsconfig*.json "$pkg"/vitest.config.* 2>/dev/null || true
+done
 cp "$SRC/mcp.json" "$STAGE/mcp.json"
 cp "$SRC/mcp/git/requirements.lock" "$STAGE/mcp/git/requirements.lock"
 cp "$SRC/deploy/outpost-agent.service" "$STAGE/outpost-agent.service"

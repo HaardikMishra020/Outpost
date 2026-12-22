@@ -22,6 +22,8 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 async function bootstrap() {
   const cfg = loadConfig();
+  // The AI key stays in the settings object only, not in the environment of anything this process starts.
+  delete process.env.AI_GATEWAY_KEY;
   const logger = new Logger("Outpost");
 
   const app = await NestFactory.create<NestFastifyApplication>(

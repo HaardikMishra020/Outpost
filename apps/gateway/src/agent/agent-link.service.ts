@@ -46,6 +46,7 @@ import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
 import type { AgentRecord } from "../db/agents.js";
 import { Store } from "../db/store.js";
+import { AiService } from "./ai.service.js";
 import { CaService, writePrivate } from "../link/ca.service.js";
 import { p256PublicKey } from "../link/x509.js";
 
@@ -101,16 +102,23 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
   private readonly enrolTries = new Map<string, number[]>();
   private readonly helloListeners = new Set<(h: AgentHello) => void | Promise<void>>();
   private readonly changeListeners = new Set<() => void>();
-  /** The AI gateway as the agent sees it (it holds the key). */
-  aiStatus: GatewayStatus | null = null;
-  keyModels: ModelName[] | null = null;
+  /** Running tasks as they were started: an AI call is made only for one of these, with its model. */
+  private readonly taskInfo = new Map<string, TaskStart>();
 
   constructor(
     @Inject(CONFIG) private readonly cfg: ServerConfig,
     private readonly audit: AuditService,
     private readonly store: Store,
     private readonly ca: CaService,
-  ) {}
+    private readonly ai: AiService,
+  ) {
+    ai.onChange(() => this.changed());
+  }
+
+  /** Models the AI key may use (from this gateway's own check of the AI gateway). */
+  get keyModels(): ModelName[] | null {
+    return this.ai.keyModels;
+  }
 
   /** Connected and greeted: instructions and requests can go out. */
   get connected() {
@@ -121,10 +129,10 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     return this.session?.hello ?? null;
   }
 
-  /** What the browser shows about the AI: the agent's view, or "not connected". */
+  /** What the browser shows: work needs both the server's agent and the AI (called from here, with this gateway's key). */
   get status(): GatewayStatus {
-    if (this.connected && this.aiStatus) return this.aiStatus;
-    return { ok: false, usable: false, reason: this.connected ? "Checking the AI gateway..." : NOT_CONNECTED, checkedAt: new Date().toISOString() };
+    if (!this.connected) return { ok: false, usable: false, reason: NOT_CONNECTED, checkedAt: new Date().toISOString() };
+    return this.ai.status ?? { ok: false, usable: false, reason: "Checking the AI gateway...", checkedAt: new Date().toISOString() };
   }
 
   /** Each time an agent starts a new session (not when it resumes one). */
@@ -362,7 +370,6 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
       const s = this.session;
       if (!s || s.ws !== ws) return;
       s.ws = null;
-      this.aiStatus = null;
       if (this.stopping) return;
       this.logger.warn(`The agent disconnected; waiting ${this.cfg.linkGraceMs / 1000}s for it to come back.`);
       this.audit.record("agent_disconnected", { from, agent: agent.id });
@@ -411,7 +418,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     if (!s) return;
     clearTimeout(s.grace);
     this.session = null;
-    this.aiStatus = null;
+    this.ai.cancelAll(s.agent.id);
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new AgentError(503, NOT_CONNECTED));
@@ -419,6 +426,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     }
     const running = this.stopping ? [] : [...this.tasks.values()];
     this.tasks.clear();
+    this.taskInfo.clear();
     for (const report of running) report({ kind: "done", status: "stopped", text: lost, usage: NO_USAGE });
     this.changed();
   }
@@ -443,9 +451,24 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
   private handle(msg: AgentToGateway, s: Session) {
     switch (msg.type) {
       case "ai_status":
-        this.aiStatus = msg.status;
-        this.keyModels = msg.keyModels;
-        this.changed();
+        // An agent from before 0.6.0, which calls the AI with its own key. This gateway checks the AI itself.
+        break;
+      case "ai_call": {
+        const task = this.taskInfo.get(msg.taskId);
+        if (!task) {
+          this.send({ type: "ai_result", id: msg.id, ok: false, error: { status: 409, code: "no_such_task", message: "No running task with that id on this server." } });
+          this.audit.record("ai_call_refused", { agent: s.agent.id, task: msg.taskId, reason: "no such task" });
+          break;
+        }
+        const agent = s.agent.id;
+        void this.ai.call(msg.id, msg.body, { agent, taskId: task.taskId, user: task.user, conversationId: task.conversationId, workspaceId: task.workspaceId, model: task.model }, (reply) => {
+          // Only into the session that asked: after a new session, nobody there is waiting for it.
+          if (this.session === s) this.send(reply);
+        });
+        break;
+      }
+      case "ai_cancel":
+        this.ai.cancel(msg.id, s.agent.id);
         break;
       case "response": {
         const p = this.pending.get(msg.id);
@@ -459,7 +482,10 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
       case "task_event": {
         const report = this.tasks.get(msg.taskId);
         if (!report) return;
-        if (msg.event.kind === "done") this.tasks.delete(msg.taskId);
+        if (msg.event.kind === "done") {
+          this.tasks.delete(msg.taskId);
+          this.taskInfo.delete(msg.taskId);
+        }
         report(msg.event);
         break;
       }
@@ -535,8 +561,10 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
   startTask(task: TaskStart, report: (e: TaskEvent) => void): boolean {
     if (!this.connected) return false;
     this.tasks.set(task.taskId, report);
+    this.taskInfo.set(task.taskId, task);
     if (!this.send({ type: "task_start", ...task })) {
       this.tasks.delete(task.taskId);
+      this.taskInfo.delete(task.taskId);
       return false;
     }
     return true;

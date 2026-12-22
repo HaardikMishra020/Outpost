@@ -17,7 +17,6 @@
 #   --passkey-user <name>  print a one-time code for that Outpost user to add a passkey
 #   --scope <paths>        what the agent may reach (comma-separated; default: the whole system, /)
 #   --workspace <folder>   the first working folder (default: /srv/outpost)
-#   --key-file <file>      read the AI gateway key (air_...) from this file instead of asking
 #   --replace              enrol again with --code, replacing this server's identity
 #   --no-packages          don't install git, python3-venv and bubblewrap
 #   --uninstall            stop and remove the agent (keeps its data; add --purge to delete it)
@@ -85,31 +84,16 @@ uninstall() {
   note "Revoke this server on the admin page too, if it isn't coming back."
 }
 
-ask_key() {
-  local file=$1 key=""
-  if [ -n "$file" ]; then
-    [ -r "$file" ] || die "can't read the key file $file"
-    key=$(head -n1 "$file" | tr -d '[:space:]')
-  elif (exec </dev/tty) 2>/dev/null; then
-    printf 'The AI gateway key for this server (air_..., not shown as you type): ' >/dev/tty
-    IFS= read -rs key </dev/tty || true
-    printf '\n' >/dev/tty
-  else
-    die "no AI gateway key yet and no terminal to ask for it: put it in a file and add --key-file <file>"
-  fi
-  case "$key" in air_?*) ;; *) die "that doesn't look like an AI gateway key (they start with air_)" ;; esac
-  printf '%s' "$key"
-}
-
 main() {
-  local code="" passkey_user="" scope="" workspace="" key_file="" replace=0 packages=1 remove=0 purge=0
+  local code="" passkey_user="" scope="" workspace="" replace=0 packages=1 remove=0 purge=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --code) code=${2:-}; shift 2 ;;
       --passkey-user) passkey_user=${2:-}; shift 2 ;;
       --scope) scope=${2:-}; shift 2 ;;
       --workspace) workspace=${2:-}; shift 2 ;;
-      --key-file) key_file=${2:-}; shift 2 ;;
+      # Older commands: the AI key now lives on the Outpost gateway, so there is nothing to read.
+      --key-file) shift 2; note "--key-file is no longer needed: the Outpost gateway holds the AI key." ;;
       --replace) replace=1; shift ;;
       --no-packages) packages=0; shift ;;
       --uninstall) remove=1; shift ;;
@@ -186,14 +170,12 @@ main() {
   # ---------- settings (first time), folders ----------
   install -d -m 0755 "$ETC"
   install -d -m 0700 "$DATA" "$LOGS"
-  if [ ! -f "$ENV_FILE" ] || ! grep -Eq '^AI_GATEWAY_KEY=air_.+' "$ENV_FILE"; then
+  if [ ! -f "$ENV_FILE" ]; then
     say "Settings: $ENV_FILE"
-    local key
-    key=$(ask_key "$key_file")
-    [ -f "$ENV_FILE" ] || cat >"$ENV_FILE" <<ENV
-# Outpost agent settings (root only: it holds the AI gateway key). Restart after changing:
+    cat >"$ENV_FILE" <<ENV
+# Outpost agent settings (root only). Restart after changing:
 #   systemctl restart outpost-agent
-# The key is read by the agent itself and removed from its environment; nothing it runs sees it.
+# No AI key here: the Outpost gateway at $GATEWAY holds it and calls the AI for this agent.
 
 # What the agent may reach (comma-separated). Default: the whole system, narrowed by permissions.
 OUTPOST_SCOPE=${scope:-/}
@@ -204,10 +186,13 @@ OUTPOST_APPROVAL_ORIGINS=$GATEWAY
 # Secrets the agent may read after all (full paths, comma-separated). It never reads them by default.
 OUTPOST_SECRETS_ALLOW=
 ENV
-    sed -i '/^AI_GATEWAY_KEY=/d' "$ENV_FILE"
-    printf '\n# Your air_ key for the AI gateway.\nAI_GATEWAY_KEY=%s\n' "$key" >>"$ENV_FILE"
   elif [ -n "$scope" ]; then
     sed -i "s#^OUTPOST_SCOPE=.*#OUTPOST_SCOPE=$scope#" "$ENV_FILE"
+  fi
+  # An older install kept the AI key here. The gateway holds it now: take it off this server.
+  if grep -q '^AI_GATEWAY_KEY=' "$ENV_FILE"; then
+    sed -i -e '/^# Your air_ key for the AI gateway\./d' -e '/^AI_GATEWAY_KEY=/d' "$ENV_FILE"
+    note "Removed the AI key from $ENV_FILE: the Outpost gateway holds it now."
   fi
   chown root:root "$ENV_FILE"
   chmod 0600 "$ENV_FILE"

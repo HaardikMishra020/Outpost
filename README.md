@@ -8,8 +8,8 @@ An agent that lives on a server, takes plain-language instructions from a browse
 | --- | --- |
 | `packages/agent` | The agent loop on `/v1/respond`, the gateway client, the path guard, the MCP bridge, the tools and the permission rules. Used by the agent app and the spike |
 | `packages/shared` | Browser messages and the gateway–agent link messages (zod) |
-| `apps/gateway` | The central gateway, NestJS (Fastify): sign-in, 2FA, users and roles, the admin API, saved conversations, approvals in the browser, its audit log; serves the page. Never calls the AI, holds no AI key, never touches workspace files |
-| `apps/agent` | The agent, on the server whose files change: the loop and the AI key, the tools and path guard, MCP servers, the permission mode on every change, git snapshots for undo, the file browser's reads and its own audit log. It dials the gateway and listens on no port |
+| `apps/gateway` | The central gateway, NestJS (Fastify): sign-in, 2FA, users and roles, the admin API, saved conversations, approvals in the browser, its audit log; serves the page. Holds the AI key and calls the AI for the agents' running tasks; never touches workspace files |
+| `apps/agent` | The agent, on the server whose files change: the loop (asking the gateway to call the AI; it holds no key), the tools and path guard, MCP servers, the permission mode on every change, git snapshots for undo, the file browser's reads and its own audit log. It dials the gateway and listens on no port |
 | `apps/web` | Next.js chat page, built as static files that the gateway serves |
 | `spikes/01-gateway-tool` | Command-line version of the loop, for quick checks against the gateway |
 | `deploy` | Linux server install (`install.sh`), the hardened systemd unit, and Docker files for the Linux check and an install rehearsal |
@@ -34,7 +34,7 @@ Requires Node.js 22+ and pnpm. On a laptop the gateway and the agent run togethe
 1. Run `pnpm install`.
 2. Create the folder the agent may work in, e.g. `C:\OutpostSandbox`. Use a test folder, not real documents.
 3. Copy `.env.example` to `.env` at the repo root and fill it in:
-   - `AI_GATEWAY_KEY`: your `air_` key. Only the agent uses it.
+   - `AI_GATEWAY_KEY`: your `air_` key. Only the gateway uses it; it calls the AI for the agent.
    - `OUTPOST_ALLOWED_ROOT`: the folder from step 2. It becomes the first workspace when the agent first connects.
    - `OUTPOST_SCOPE` (optional): what the agent may reach, comma-separated. On a Linux server it defaults to the whole system, `/`; on a laptop it defaults to `OUTPOST_WORKSPACE_ROOTS`, then `OUTPOST_ALLOWED_ROOT`, so it stays in the test folder.
    - `OUTPOST_USERNAME`: the first admin's username.
@@ -106,7 +106,7 @@ Like a developer's own agent, Outpost starts with broad access and is narrowed b
 
 - **Kept on the agent.** The rules live in `agent.db` and every change is in the agent's audit log. A gateway taken over could tighten them, never loosen them.
 - **Undo outside workspaces.** Changes in `/etc` (`OUTPOST_SYSTEM_SNAPSHOTS`) are snapshotted and can be undone like work in a workspace; `/etc`'s secrets and Outpost's own settings are never copied. Other changes outside workspaces (packages, services, data) can't be undone, and approval cards say so.
-- **The AI key** is read from the env file and removed from the agent's environment at start, so no command it runs can see it.
+- **No AI key on servers.** The agent asks the gateway to call the AI (`ai_call` over the link, for a task the gateway started, with that task's model); the gateway adds its key. So nothing the AI runs on a server can reach the key. A key left in a server's settings by an older install is never used, and the installer removes it.
 - **Honestly:** the "never" layer is Outpost's checks plus a few guards the kernel keeps (read-only code and settings, no metadata service). Against a root shell they are not a wall. What keeps the AI from getting one is that every command line is checked part by part, and that anything it can't check asks, with an approval signed by your passkey.
 - Not yet: rules per workspace (they are per server), and a list of everything touched outside workspaces.
 
@@ -328,7 +328,7 @@ It builds as the `outpost` user, also builds the agent bundles servers will down
 | Path | What | Owner |
 | --- | --- | --- |
 | `/opt/outpost` | The code and `dist-bundles/`, read-only | root |
-| `/etc/outpost/gateway.env` | Settings (mode 0640): the domain, 2FA required, the agents' port. No AI key: the gateway never has one | root, readable by outpost |
+| `/etc/outpost/gateway.env` | Settings (mode 0640): the AI key (the only place it lives), the domain, 2FA required, the agents' port | root, readable by outpost |
 | `/var/lib/outpost` | The database and the private CA (`ca/`) | outpost |
 | `/var/log/outpost` | The audit log | outpost |
 | `/etc/caddy/Caddyfile` | HTTPS for the website (Let's Encrypt), forwarding to `127.0.0.1:3000` | root |
@@ -338,7 +338,7 @@ Agents don't go through Caddy: they dial `wss://<domain>:3001/agent` straight to
 **The first time:**
 
 1. `sudo outpost-admin hash-password`, and copy the line it prints.
-2. `sudo editor /etc/outpost/gateway.env`: set `OUTPOST_USERNAME` and `OUTPOST_PASSWORD_HASH`.
+2. `sudo editor /etc/outpost/gateway.env`: set `AI_GATEWAY_KEY` (your `air_` key; its IP allow-list needs only this machine), `OUTPOST_USERNAME` and `OUTPOST_PASSWORD_HASH`.
 3. `sudo systemctl start outpost`.
 4. Open `https://<domain>`, sign in, and set up two-factor sign-in: **every account must** (`OUTPOST_REQUIRE_2FA=true`); until it does, it can only reach its Account page.
 
@@ -354,18 +354,18 @@ The script comes from the gateway with its address and each bundle's SHA-256 wri
 
 1. installs git, python3-venv and bubblewrap (apt or dnf);
 2. downloads the agent bundle for the server's CPU and checks its SHA-256 (nothing changes if it doesn't match);
-3. asks for the server's AI gateway key (`air_...`, not shown as typed; or `--key-file <file>`), and writes `/etc/outpost/agent.env` (root only, 0600) with the whole system as its scope and the gateway as the only place passkey signatures may come from;
+3. writes `/etc/outpost/agent.env` (root only, 0600) with the whole system as its scope and the gateway as the only place passkey signatures may come from. Nothing is asked: the server gets no AI key, because the gateway calls the AI for it;
 4. installs to `/opt/outpost/agent` with the `outpost-agent` service and helper, enrols with the one-time code (it checks the gateway's CA fingerprint first), starts it and waits until it is connected, putting the previous version back if the new one doesn't start;
 5. prints a one-time code for `--passkey-user` to add a passkey for approvals on this server (Account → Passkeys for approvals).
 
 The whole script is downloaded before `bash` starts (not piped into it, which on Ubuntu 26.04 freezes the key prompt under `sudo`), and everything is inside one function called on the last line, so a download cut off halfway runs nothing. To read it first: `curl -fsSL https://<domain>/install-agent.sh -o install-agent.sh`, read it, then `sudo bash install-agent.sh --code …`.
 
-Options: `--scope /srv,/var/www` (what the agent may reach; default `/`), `--workspace <folder>` (the first working folder; default `/srv/outpost`), `--key-file`, `--no-packages`, `--replace` (enrol again after a revoke). **Update:** run the same command again (settings, data and enrolment stay; the used code is ignored). **Remove:** the same command with `--uninstall` in place of `--code …` (add `--purge` to delete its data too), then revoke it on the admin page.
+Options: `--scope /srv,/var/www` (what the agent may reach; default `/`), `--workspace <folder>` (the first working folder; default `/srv/outpost`), `--no-packages`, `--replace` (enrol again after a revoke). **Update:** run the same command again (settings, data and enrolment stay; the used code is ignored). **Remove:** the same command with `--uninstall` in place of `--code …` (add `--purge` to delete its data too), then revoke it on the admin page.
 
 | Path | What |
 | --- | --- |
 | `/opt/outpost/agent` | The agent and its own Node.js, read-only to it |
-| `/etc/outpost/agent.env` | Its settings and AI key (root, 0600) |
+| `/etc/outpost/agent.env` | Its settings, no secrets (root, 0600) |
 | `/var/lib/outpost/agent` | Its database, undo snapshots, and key and certificate (`identity/`) (root, 0700) |
 | `/var/log/outpost/agent` | Its audit log (root, 0700) |
 
@@ -421,7 +421,7 @@ docker run --rm outpost-linux-check
   - the role and disabled state are read again on every request, so changes take effect at once. Disabling a user or resetting their password closes their open tabs.
 - **Every state-changing `/api` request** must come from the app's own address (`Origin` check), on top of `SameSite=Strict`.
 - **Roles are checked on the server** for every admin route, never only in the page. A user asking for someone else's conversation gets "not found".
-- **Gateway and agent:** the gateway holds no AI key and never touches workspace files. The agent connects out to it over mutual TLS 1.3 with certificates from the gateway's own CA (enrolled with a one-time code it checks against the CA's fingerprint, renewed automatically, revocable from the admin page), accepts only the fixed numbered link messages, validated with zod, and checks every workspace, mode and change itself. While both run on one machine as one user, the agent could read the CA key; step 8 puts them on separate machines.
+- **Gateway and agent:** the gateway holds the AI key and makes every AI call (only for a task it started on that agent, with that task's model, at most `OUTPOST_AI_CALLS_PER_AGENT` at once, each audited with tokens but not content), and never touches workspace files. A gateway taken over could spend the key or change the AI's replies; the agent treats replies as untrusted anyway, checks every tool call itself, and risky steps still need a passkey signature. The agent connects out to it over mutual TLS 1.3 with certificates from the gateway's own CA (enrolled with a one-time code it checks against the CA's fingerprint, renewed automatically, revocable from the admin page), accepts only the fixed numbered link messages, validated with zod, and checks every workspace, mode and change itself. While both run on one machine as one user, the agent could read the CA key; step 8 puts them on separate machines.
 - **Database:** `data/outpost.db` (gateway) and `data/agent.db` (agent) are among Outpost's own files, which the AI never reads or changes, wherever they are. Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
@@ -435,7 +435,7 @@ docker run --rm outpost-linux-check
 
 - **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
 
-- **The one-line install:** the script and bundles hold no secret and are public; what makes a server trusted is the one-time code, made only by an admin. The script carries each bundle's SHA-256 and checks it before using anything; it all runs from one function called on its last line. The AI key is asked for on the server, never sent to the gateway.
+- **The one-line install:** the script and bundles hold no secret and are public; what makes a server trusted is the one-time code, made only by an admin. The script carries each bundle's SHA-256 and checks it before using anything; it all runs from one function called on its last line. Nothing secret is typed on the server: it gets no AI key.
 - **2FA required** for every account on a deployed gateway (`OUTPOST_REQUIRE_2FA`): an account without it can only set it up, and can't turn it off.
 
 Not yet in place: limiting the admin pages to a VPN or to some addresses, signing the bundles (today their SHA-256 comes from the same gateway that serves them, so it guards against a broken or cut-off download, not a gateway taken over), and a security sign-off before the site is opened to anyone.
@@ -449,8 +449,8 @@ pnpm test
 This runs:
 
 - 164 tests of the agent library (`packages/agent`): 17 check shell lines part by part (wrappers, `bash -c`, packages, services, the firewall, hosts and uploads, what can't be checked) and 12 check the scope, Outpost's own files, secrets, the critical list and rules; 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed; 6 cover the command rules; 13 cover long tasks (each limit, sending back a finish without proof, repeats, trimming and shortening the conversation, the short tool descriptions).
-- 70 agent app tests (`apps/agent`): the scope and Outpost's own files in the settings, rules (tightening freely, loosening only with a passkey signature for exactly that change), `/etc`-style snapshots that leave secrets and Outpost's settings out and undo, the shell tool running a checked line (refusing Outpost's files, asking for what it can't check, no AI key in its environment), workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, 20 for commands, and 10 for programs that keep running (a web app started, checked through its own network, read and stopped; one that ends at once; the limit of 3, stopping all at the end; the output buffer; the rules). Thirteen of those need Linux with bubblewrap; besides the five program ones, under bubblewrap the app's port must not be open on the server itself, only through the check socket: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
-- 97 gateway tests (`apps/gateway`): the admin rules routes (the password again, the passkey for loosening, checked on the agent); 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off; the reply's proof of the last run and progress while it runs; task limits set per workspace within the agent's caps, with a task stopping at them; and a web app started (asking, as risky), checked over HTTP as proof, its file changes recorded and undone, and stopped when the task ends. No key is needed.
+- 72 agent app tests (`apps/agent`): AI calls through the gateway (sent for the task, answered, refused, cancelled when stopped, failed when the link ends), the scope and Outpost's own files in the settings, rules (tightening freely, loosening only with a passkey signature for exactly that change), `/etc`-style snapshots that leave secrets and Outpost's settings out and undo, the shell tool running a checked line (refusing Outpost's files, asking for what it can't check, no AI key in its environment), workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, 20 for commands, and 10 for programs that keep running (a web app started, checked through its own network, read and stopped; one that ends at once; the limit of 3, stopping all at the end; the output buffer; the rules). Thirteen of those need Linux with bubblewrap; besides the five program ones, under bubblewrap the app's port must not be open on the server itself, only through the check socket: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
+- 103 gateway tests (`apps/gateway`): the AI called from the gateway (none without a key, only the task's model, a cap per server, tokens audited, cancelled with the session), the install script and its manifest checks, 2FA required, the admin rules routes (the password again, the passkey for loosening, checked on the agent); 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off; the reply's proof of the last run and progress while it runs; task limits set per workspace within the agent's caps, with a task stopping at them; and a web app started (asking, as risky), checked over HTTP as proof, its file changes recorded and undone, and stopped when the task ends; and every AI call made by the gateway with its key, the agent never having one. No real key is needed.
 
 On Linux, with the sandbox (Docker's default profiles block the namespaces bubblewrap needs; a real server doesn't need these flags):
 

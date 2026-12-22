@@ -89,8 +89,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const systemSnapshots = env.OUTPOST_SYSTEM_SNAPSHOTS !== undefined ? listed("OUTPOST_SYSTEM_SNAPSHOTS") : process.platform === "win32" ? [] : ["/etc"];
 
   return {
-    gatewayUrl: env.AI_GATEWAY_URL?.trim() || "https://ai-router.vitragsearch.online",
-    apiKey: required("AI_GATEWAY_KEY"),
+    /**
+     * A key left in a server's own settings by an older install: never used (the Outpost gateway calls the AI
+     * with its own key). On the laptop the repo's .env is shared with the gateway, so a key there is expected.
+     */
+    staleAiKey: !!env.AI_GATEWAY_KEY?.trim() && !!env.OUTPOST_ENV_FILE,
     /** The scope: folders the agent may reach ("/" on a server). Working folders are inside. */
     workspaceRoots,
     firstWorkspace,

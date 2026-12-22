@@ -18,6 +18,8 @@ import tls from "node:tls";
 import { LinkPeer, decodeEnrolment, encodeEnrolment } from "@outpost/shared";
 import { CaService } from "../src/link/ca.service.js";
 import { BundlesService } from "../src/install/bundles.service.js";
+import { AiService, NO_AI_KEY } from "../src/agent/ai.service.js";
+import http from "node:http";
 import { issue } from "../src/link/x509.js";
 import { checkUpgrade } from "../src/ws/ws.server.js";
 import { Database } from "../src/db/database.js";
@@ -860,5 +862,66 @@ describe("the one-line agent install", () => {
     const odd = make('https://x.example.com"; rm -rf / #');
     fs.writeFileSync(path.join(odd.dir, "manifest.json"), JSON.stringify({ version: "0.5.0", node: "x", bundles: {} }));
     expect(() => odd.bundles.script()).toThrow(/can't use/);
+  });
+});
+
+describe("the AI, called by the gateway for the agents", () => {
+  const task = { agent: "a1", taskId: "t1", user: "ana", conversationId: "c1", workspaceId: 1, model: "small" };
+  const body = { model: "small", input: [{ role: "user" as const, content: "hi" }] };
+  const make = (cfg: Partial<ServerConfig>) => {
+    const audit = { record: vi.fn() } as unknown as AuditService & { record: ReturnType<typeof vi.fn> };
+    return { ai: new AiService({ aiUrl: "http://127.0.0.1:1", aiKey: "", aiCallsPerAgent: 2, ...cfg } as ServerConfig, audit), audit };
+  };
+  /** A fake AI gateway: answers after `delay` ms, and remembers each call's key. */
+  const fakeAi = async (delay = 0) => {
+    const keys: string[] = [];
+    const srv = http.createServer((req, res) => {
+      keys.push(String(req.headers.authorization));
+      req.resume().on("end", () =>
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "r", model: "small", output_text: "{}", output_json: {}, usage: { input_tokens: 7, output_tokens: 3 } }));
+        }, delay),
+      );
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    return { url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, keys, close: () => srv.close() };
+  };
+
+  it("without a key it says so, to the browser and to each call", async () => {
+    const { ai } = make({});
+    await ai.check();
+    expect(ai.status).toMatchObject({ usable: false, reason: NO_AI_KEY });
+    const replies: unknown[] = [];
+    await ai.call("1", body, task, (m) => replies.push(m));
+    expect(replies).toEqual([{ type: "ai_result", id: "1", ok: false, error: { status: 503, code: "no_ai_key", message: NO_AI_KEY } }]);
+  });
+
+  it("calls the AI with its own key for the task's model only, audits tokens, and caps calls per server", async () => {
+    const fake = await fakeAi(150);
+    try {
+      const { ai, audit } = make({ aiUrl: fake.url, aiKey: "air_gateway_only" });
+      const replies: any[] = [];
+      const reply = (m: any) => replies.push(m);
+      // Another model than the task's: refused before any call.
+      await ai.call("m", { ...body, model: "high" }, task, reply);
+      expect(replies.pop()).toMatchObject({ ok: false, error: { code: "refused_argument" } });
+      const first = [ai.call("1", body, task, reply), ai.call("2", body, task, reply)];
+      await ai.call("3", body, task, reply); // a third at once: refused
+      expect(replies.pop()).toMatchObject({ id: "3", ok: false, error: { status: 429 } });
+      await Promise.all(first);
+      expect(replies.map((r) => [r.id, r.ok])).toEqual([["1", true], ["2", true]]);
+      expect(fake.keys).toEqual(["Bearer air_gateway_only", "Bearer air_gateway_only"]);
+      expect(audit.record).toHaveBeenCalledWith("ai_call", expect.objectContaining({ agent: "a1", task: "t1", user: "ana", model: "small", input: 7, output: 3 }));
+      // A cancelled call sends nothing back; the end of a session cancels that server's calls.
+      const late: any[] = [];
+      const p = ai.call("4", body, task, (m) => late.push(m));
+      ai.cancelAll("a1");
+      await p;
+      expect(late).toEqual([]);
+      expect(ai.inFlight("a1")).toBe(0);
+    } finally {
+      fake.close();
+    }
   });
 });

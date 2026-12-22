@@ -7,6 +7,7 @@ import { loadConfig } from "../src/config.js";
 import { certExpiry, enrol, loadIdentity, saveIdentity } from "../src/identity.js";
 import { listFiles, readFile } from "../src/files.js";
 import { effectiveMode } from "../src/tasks.service.js";
+import { AiRelayService } from "../src/ai-relay.service.js";
 import { WorkspaceError, WorkspacesService, type Workspace } from "../src/workspaces.service.js";
 
 const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-agent-")));
@@ -226,7 +227,11 @@ describe("agent config", () => {
     if (process.platform === "win32") expect(() => loadConfig(noRoot)).toThrow(/OUTPOST_SCOPE/);
     else expect(loadConfig(noRoot).workspaceRoots).toEqual(["/"]);
     expect(loadConfig({ ...noRoot, OUTPOST_WORKSPACE_ROOTS: roots[0] }).firstWorkspace).toBeNull();
-    expect(() => loadConfig({ OUTPOST_ALLOWED_ROOT: base.OUTPOST_ALLOWED_ROOT })).toThrow(/AI_GATEWAY_KEY/);
+    // No AI key on servers: the Outpost gateway holds it. One left in a server's settings is only flagged.
+    const bare = loadConfig({ OUTPOST_ALLOWED_ROOT: base.OUTPOST_ALLOWED_ROOT });
+    expect(bare).not.toHaveProperty("apiKey");
+    expect(bare.staleAiKey).toBe(false);
+    expect(loadConfig({ ...base, OUTPOST_ENV_FILE: path.join(os.tmpdir(), "no-such-agent.env") }).staleAiKey).toBe(true);
   });
   it("takes the gateway's address from enrolment unless overridden, and only over wss://", () => {
     expect(loadConfig(base).gatewayLink).toBeNull();
@@ -264,3 +269,44 @@ describe("agent identity", () => {
     await expect(enrol("hello")).rejects.toThrow(/not an Outpost enrolment code/);
   });
 });
+
+describe("the AI through the Outpost gateway", () => {
+  const body = { model: "small" as const, input: "hi" };
+  const answer = { id: "r", model: "small", output_text: "{}", output_json: {} };
+
+  it("sends ai_call for the task, resolves on ai_result, tells the gateway when stopped", async () => {
+    const relay = new AiRelayService();
+    const sent: any[] = [];
+    relay.attach((m) => (sent.push(m), true));
+    const retries: number[] = [];
+    const ai = relay.forTask("t1", (n) => retries.push(n));
+    const p = ai.respond(body);
+    expect(sent[0]).toMatchObject({ type: "ai_call", taskId: "t1", body });
+    relay.handle({ type: "ai_retry", id: sent[0].id, attempt: 1, waitMs: 2000, code: "too_many_processes" });
+    relay.handle({ type: "ai_result", id: sent[0].id, ok: true, response: answer });
+    await expect(p).resolves.toEqual(answer);
+    expect(retries).toEqual([1]);
+
+    const refused = ai.respond(body);
+    relay.handle({ type: "ai_result", id: sent[1].id, ok: false, error: { status: 401, code: "unauthorized", message: "bad key" } });
+    await expect(refused).rejects.toMatchObject({ name: "GatewayError", status: 401, code: "unauthorized", detail: "bad key" });
+
+    const stop = new AbortController();
+    const stopped = ai.respond(body, stop.signal);
+    stop.abort(new Error("stopped"));
+    await expect(stopped).rejects.toThrow("stopped");
+    expect(sent.at(-1)).toEqual({ type: "ai_cancel", id: sent[2].id });
+    expect(relay.count).toBe(0);
+  });
+
+  it("fails at once without a session, and every waiting call when the session ends", async () => {
+    const relay = new AiRelayService();
+    relay.attach(() => false);
+    await expect(relay.forTask("t1").respond(body)).rejects.toMatchObject({ code: "link_lost" });
+    relay.attach(() => true);
+    const waiting = [relay.forTask("t1").respond(body), relay.forTask("t2").respond(body)];
+    relay.failAll();
+    for (const w of waiting) await expect(w).rejects.toMatchObject({ code: "link_lost" });
+  });
+});
+

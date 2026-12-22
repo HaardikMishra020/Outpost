@@ -4,6 +4,7 @@ import { AgentService } from "./agent/agent.service.js";
 import { ConversationsController } from "./agent/conversations.controller.js";
 import { ConversationsService } from "./agent/conversations.service.js";
 import { AgentLinkService } from "./agent/agent-link.service.js";
+import { AiService } from "./agent/ai.service.js";
 import { CaService } from "./link/ca.service.js";
 import { PasskeysController } from "./passkeys/passkeys.controller.js";
 import { AuditService } from "./audit/audit.service.js";
@@ -37,6 +38,7 @@ export class AppModule {
         WorkspacesService,
         AgentService,
         CaService,
+        AiService,
         AgentLinkService,
         WsServer,
       ],

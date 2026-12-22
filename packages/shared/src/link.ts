@@ -9,6 +9,10 @@
  * message. The agent decides what its tools may do; the gateway only starts
  * tasks, passes answers along and asks for information.
  *
+ * The AI key stays on the gateway: the agent asks it to call the AI for a
+ * running task (`ai_call`), and the gateway answers with the AI's reply
+ * (`ai_result`). The agent treats that reply as untrusted, as it always did.
+ *
  * Frames: the agent opens with `hello`, the gateway answers `welcome`. After
  * that every message travels in a numbered `msg` frame that also acknowledges
  * what was received; `ack` frames acknowledge without a message. After a short
@@ -114,6 +118,23 @@ export const passkeyProofText = (user: string, id: string, publicKey: string, al
 /** Normalises a pairing code as typed (case, dashes, spaces). */
 export const normalPairCode = (code: string) => code.toUpperCase().replace(/[^0-9A-Z]/g, "");
 
+// ---------- the AI, called by the gateway for the agent ----------
+
+/** One call to the AI gateway's POST /v1/respond, as the agent's loop makes it. */
+export const AiCallBody = z.object({
+  model: z.string().max(20),
+  instructions: z.string().max(400_000).optional(),
+  input: z.union([z.string().max(4_000_000), z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(4_000_000) })).max(2_000)]),
+  output_schema: z.record(z.string(), z.unknown()).optional(),
+  think: z.boolean().optional(),
+  job: z.string().max(120).optional(),
+});
+export type AiCallBody = z.infer<typeof AiCallBody>;
+
+/** Why an AI call failed, as the AI gateway said it (or the Outpost gateway, for its own refusals). */
+export const AiCallError = z.object({ status: z.number().int(), code: z.string().max(100), message: z.string().max(2_000) });
+export type AiCallError = z.infer<typeof AiCallError>;
+
 // ---------- gateway -> agent ----------
 
 export const GatewayToAgent = z.discriminatedUnion("type", [
@@ -136,6 +157,10 @@ export const GatewayToAgent = z.discriminatedUnion("type", [
   /** Not approved. Approving goes through the "approve" request, which carries the passkey's signature. */
   z.object({ type: z.literal("task_approval"), taskId: z.string().max(64), requestId: z.string().max(64), outcome: z.enum(["rejected", "expired", "stopped"]) }),
   z.object({ type: z.literal("task_stop"), taskId: z.string().max(64) }),
+  /** The AI's reply to an ai_call, or why there is none. `response` is /v1/respond's body. */
+  z.object({ type: z.literal("ai_result"), id: z.string().max(64), ok: z.boolean(), response: z.unknown().optional(), error: AiCallError.optional() }),
+  /** The AI gateway is busy: the Outpost gateway waits and tries again (the agent tells the person). */
+  z.object({ type: z.literal("ai_retry"), id: z.string().max(64), attempt: z.number().int(), waitMs: z.number().int(), code: z.string().max(100) }),
   /** The answer to the agent's renew: a new certificate for its new key. */
   z.object({ type: z.literal("renewed"), id: z.string().max(64), ok: z.boolean(), cert: z.string().max(8_000).optional(), message: z.string().max(500).optional() }),
 ]);
@@ -171,7 +196,12 @@ export const AgentToGateway = z.discriminatedUnion("type", [
    * new key's signature over renewProofText(agentId, publicKey), so the key is really held.
    */
   z.object({ type: z.literal("renew"), id: z.string().max(64), publicKey: z.string().max(1_000), proof: z.string().max(400) }),
+  /** From agents before 0.6.0, which held the AI key themselves. Ignored: the gateway checks the AI itself. */
   z.object({ type: z.literal("ai_status"), status: z.custom<GatewayStatus>(), keyModels: z.custom<ModelName[] | null>() }),
+  /** Call the AI for this running task. The gateway adds the key; the answer is an ai_result with the same id. */
+  z.object({ type: z.literal("ai_call"), id: z.string().max(64), taskId: z.string().max(64), body: AiCallBody }),
+  /** The task no longer wants that answer (stopped): the gateway cancels the call. */
+  z.object({ type: z.literal("ai_cancel"), id: z.string().max(64) }),
   /** ok: result; not ok: an HTTP-like status and a message for the person. */
   z.object({
     type: z.literal("response"),

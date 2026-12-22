@@ -72,11 +72,14 @@ function passkeysCommand(args: string[]) {
 
 async function bootstrap() {
   const cfg = loadConfig();
-  // The AI key stays in this process's settings only: no program it starts (MCP servers, commands) inherits it.
+  // Servers hold no AI key: the Outpost gateway calls the AI. One left over from an older install is never used,
+  // and no program the agent starts (MCP servers, commands) inherits it.
   delete process.env.AI_GATEWAY_KEY;
   const app = await NestFactory.createApplicationContext(AgentModule.forConfig(cfg), { logger: ["log", "warn", "error"] });
   app.enableShutdownHooks();
-  new Logger("Outpost agent").log("Started.");
+  const logger = new Logger("Outpost agent");
+  if (cfg.staleAiKey) logger.warn("AI_GATEWAY_KEY is set here but not used: the Outpost gateway calls the AI with its own key. Remove it from this server's settings.");
+  logger.log("Started.");
 }
 
 const [cmd, ...rest] = process.argv.slice(2);

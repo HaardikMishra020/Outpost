@@ -17,7 +17,6 @@ import {
   capMode,
   DEFAULT_DELETE_MAX_FILES,
   deleteTool,
-  GatewayClient,
   GatewayError,
   MODE_LABELS,
   needsApproval,
@@ -32,6 +31,7 @@ import {
   type Model,
   type PermissionMode,
 } from "@outpost/agent";
+import { AiRelayService } from "./ai-relay.service.js";
 import type { ApprovalOutcome, GatewayToAgent, ModeState, PasskeyAssertion, Step, TaskEvent } from "@outpost/shared";
 import { AuditService } from "./audit.service.js";
 import { CONFIG, type AgentConfig } from "./config.js";
@@ -84,6 +84,7 @@ export class TasksService {
     private readonly store: AgentStore,
     private readonly passkeys: PasskeysService,
     private readonly rules: RulesService,
+    private readonly ai: AiRelayService,
   ) {}
 
   get count() {
@@ -300,13 +301,10 @@ export class TasksService {
             },
       );
 
-      const gateway = new GatewayClient({
-        baseUrl: this.cfg.gatewayUrl,
-        apiKey: this.cfg.apiKey,
-        onRetry: (n, ms, err) => {
-          this.audit.record("gateway_retry", { ...audited, attempt: n, code: err.code });
-          step({ kind: "retry", step: 0, text: `The AI is busy (${err.code}); trying again in ${ms / 1000}s (${n}/3).` });
-        },
+      // The AI, through the Outpost gateway (which holds the key and makes the call).
+      const gateway = this.ai.forTask(task.taskId, (n, ms, err) => {
+        this.audit.record("gateway_retry", { ...audited, attempt: n, code: err.code });
+        step({ kind: "retry", step: 0, text: `The AI is busy (${err.code}); trying again in ${ms / 1000}s (${n}/3).` });
       });
 
       const approve = async (incoming: ApprovalRequest): Promise<boolean | { refused: string }> => {

@@ -114,6 +114,8 @@ let serverEnv: NodeJS.ProcessEnv;
 let agentEnv: NodeJS.ProcessEnv;
 const agentDir = path.join(serverDir, "..", "agent");
 const gatewayCalls: any[] = [];
+/** The Authorization header of every AI call: only the Outpost gateway has the key. */
+const gatewayAuth: string[] = [];
 
 const freePort = () =>
   new Promise<number>((resolve) => {
@@ -140,6 +142,7 @@ function startFakeGateway(port: number) {
       req.on("end", () => {
         const parsed = JSON.parse(body);
         gatewayCalls.push(parsed);
+        gatewayAuth.push(String(req.headers.authorization));
         const last = parsed.input.at(-1).content as string;
         const instruction = parsed.input.filter((m: any) => m.role === "user" && !m.content.startsWith("TOOL")).at(-1).content as string;
         const name = /named (\w+)/.exec(instruction)?.[1] ?? "E2E";
@@ -244,14 +247,15 @@ beforeAll(async () => {
     OUTPOST_LINK_HEARTBEAT_MS: "1000",
     OUTPOST_WEB_DIR: path.join(base, "no-web"),
     OUTPOST_WS_HEARTBEAT_MS: "300",
+    // The AI key lives here, on the gateway, which calls the AI for the agent.
+    AI_GATEWAY_URL: `http://127.0.0.1:${gwPort}`,
+    AI_GATEWAY_KEY: "air_test",
   };
-  // The agent: the AI key, the folders, the tools and undo. It dials the gateway.
+  // The agent: the folders, the tools and undo; no AI key. It dials the gateway.
   agentEnv = {
     PATH: process.env.PATH,
     SYSTEMROOT: process.env.SYSTEMROOT,
     OUTPOST_ENV_FILE: path.join(base, "no.env"),
-    AI_GATEWAY_URL: `http://127.0.0.1:${gwPort}`,
-    AI_GATEWAY_KEY: "air_test",
     OUTPOST_ALLOWED_ROOT: root,
     OUTPOST_AGENT_AUDIT_LOG: agentAudit,
     OUTPOST_AGENT_DB: path.join(base, "agent-data", "agent.db"),
@@ -1525,5 +1529,18 @@ describe("Outpost server end to end", () => {
     expect(text).not.toContain(RAVI_PASSWORD);
     expect(text).not.toContain("scrypt$");
     expect(text).not.toContain((globalThis as any).ashaRecovery[2]); // recovery codes never logged
+  });
+
+  it("the AI key stays on the gateway: it made every AI call, the agent never had the key", () => {
+    expect(agentEnv.AI_GATEWAY_KEY).toBeUndefined();
+    expect(gatewayCalls.length).toBeGreaterThan(5);
+    expect(new Set(gatewayAuth)).toEqual(new Set(["Bearer air_test"]));
+    const read = (f: string) => fs.readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    // Each call audited on the gateway, for a task and a user, with tokens and never the content.
+    const calls = read(audit).filter((l) => l.type === "ai_call");
+    expect(calls.length).toBe(gatewayCalls.length);
+    expect(calls[0]).toMatchObject({ task: expect.any(String), user: expect.any(String), model: expect.any(String), input: expect.any(Number), output: expect.any(Number) });
+    expect(JSON.stringify(calls)).not.toContain("TOOL RESULT");
+    expect(fs.readFileSync(agentAudit, "utf8")).not.toContain("air_test");
   });
 });

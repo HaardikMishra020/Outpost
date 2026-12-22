@@ -112,7 +112,11 @@ if [ ! -f "$ENV_FILE" ]; then
   fi
   cat >"$ENV_FILE" <<ENV
 # Outpost gateway settings. Paths for the database, CA and audit log are set in
-# the systemd unit. The gateway holds no AI key: each server's agent has its own.
+# the systemd unit. This file is the only place the AI key lives: agents on the
+# servers have none, and ask this gateway to call the AI for them.
+
+# Your air_ key for the AI gateway. Its IP allow-list needs only this machine's address.
+AI_GATEWAY_KEY=
 
 # The first admin, created on the very first start only. Make the hash with: outpost-admin hash-password
 OUTPOST_USERNAME=
@@ -137,6 +141,10 @@ OUTPOST_AGENT_PORT=$AGENT_PORT
 # The address agents use (written into enrolment codes and this gateway's certificate).
 OUTPOST_AGENT_PUBLIC_URL=$agent_url
 ENV
+fi
+# Gateways from before the key moved here: add the line to fill in.
+if ! grep -q '^AI_GATEWAY_KEY=' "$ENV_FILE"; then
+  printf '\n# Your air_ key for the AI gateway (agents on the servers have none; they ask this gateway).\nAI_GATEWAY_KEY=\n' >>"$ENV_FILE"
 fi
 chown root:outpost "$ENV_FILE"
 chmod 0640 "$ENV_FILE"
@@ -218,10 +226,14 @@ if ! configured; then
 
 Next:
   1. sudo outpost-admin hash-password        (copy the line it prints)
-  2. sudo editor $ENV_FILE                    (OUTPOST_USERNAME, OUTPOST_PASSWORD_HASH${DOMAIN:+; the domain is filled in})
+  2. sudo editor $ENV_FILE                    (AI_GATEWAY_KEY, OUTPOST_USERNAME, OUTPOST_PASSWORD_HASH${DOMAIN:+; the domain is filled in})
   3. sudo systemctl start outpost && systemctl status outpost
   4. Open ${DOMAIN:+https://$DOMAIN}${DOMAIN:-the site}, sign in, set up two-factor sign-in, then Admin -> Server -> Add a server.
 NEXT
+fi
+if configured && ! grep -Eq '^AI_GATEWAY_KEY=.+' "$ENV_FILE"; then
+  echo
+  echo "Set AI_GATEWAY_KEY in $ENV_FILE, then: sudo systemctl restart outpost   (until then, no AI for any server)"
 fi
 if [ -n "$DOMAIN" ]; then
   echo

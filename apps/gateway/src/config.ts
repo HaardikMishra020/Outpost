@@ -78,6 +78,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     host,
     port,
     model,
+    /** The AI gateway. Its key stays here: agents ask this gateway to call the AI for them. */
+    aiUrl: env.AI_GATEWAY_URL?.trim() || "https://ai-router.vitragsearch.online",
+    /** Empty: no AI until it is set (the admin page and the chat say so). */
+    aiKey: env.AI_GATEWAY_KEY?.trim() || "",
+    /** AI calls one server may have going at once. */
+    aiCallsPerAgent: Number(env.OUTPOST_AI_CALLS_PER_AGENT ?? 4),
     agentHost,
     agentPort,
     agentUrl: agentUrl.toString().replace(/\/$/, ""),

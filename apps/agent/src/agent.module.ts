@@ -1,5 +1,5 @@
 import { Module, type DynamicModule } from "@nestjs/common";
-import { AiStatusService } from "./ai-status.service.js";
+import { AiRelayService } from "./ai-relay.service.js";
 import { AuditService } from "./audit.service.js";
 import { CONFIG, type AgentConfig } from "./config.js";
 import { AgentStore } from "./db/store.js";
@@ -21,7 +21,7 @@ export class AgentModule {
         AuditService,
         WorkspacesService,
         SnapshotsService,
-        AiStatusService,
+        AiRelayService,
         PasskeysService,
         RulesService,
         TasksService,

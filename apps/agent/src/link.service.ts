@@ -25,7 +25,7 @@ import {
 import type { KeyObject } from "node:crypto";
 import WebSocket from "ws";
 import { z } from "zod";
-import { AiStatusService } from "./ai-status.service.js";
+import { AiRelayService } from "./ai-relay.service.js";
 import { AuditService } from "./audit.service.js";
 import { CONFIG, type AgentConfig } from "./config.js";
 import { AgentStore } from "./db/store.js";
@@ -40,7 +40,7 @@ import { ProcessSet, processTools } from "./commands/process-tools.js";
 import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WorkspaceError, WorkspacesService } from "./workspaces.service.js";
 
-export const AGENT_VERSION = "0.5.0";
+export const AGENT_VERSION = "0.6.0";
 
 const PARTWAY = "The undo failed partway, so some files may already be back. Check the files before trying again.";
 
@@ -103,13 +103,13 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly tasks: TasksService,
     private readonly snapshots: SnapshotsService,
     private readonly store: AgentStore,
-    private readonly aiStatus: AiStatusService,
+    private readonly ai: AiRelayService,
     private readonly passkeys: PasskeysService,
     private readonly rules: RulesService,
   ) {}
 
   onApplicationBootstrap() {
-    this.aiStatus.onChange(() => this.sendStatus());
+    this.ai.attach((msg) => this.send(msg));
     void this.connect();
   }
 
@@ -260,7 +260,6 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     }
     this.welcomed = true;
     this.wait = 1_000;
-    this.sendStatus();
     this.maybeRenew();
   }
 
@@ -269,6 +268,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     clearTimeout(this.grace);
     if (this.tasks.count) this.logger.warn("The gateway did not come back in time; stopping running instructions.");
     this.tasks.stopAll();
+    this.ai.failAll();
     this.sessionId = null;
     this.peer = new LinkPeer();
   }
@@ -324,21 +324,18 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     }, 200);
   }
 
-  /** Into the session: sent now if connected, else when it resumes. */
-  private send(msg: AgentToGateway) {
-    if (!this.sessionId) return;
+  /** Into the session: sent now if connected, else when it resumes. False if there is no session. */
+  private send(msg: AgentToGateway): boolean {
+    if (!this.sessionId) return false;
     const f = this.peer.send(msg);
     if (this.peer.overflowed) {
       this.logger.warn("Too much waiting for the gateway; ending the session.");
       this.ws?.close(4413, "too much to resume");
       this.endSession();
-      return;
+      return false;
     }
     if (this.ws && this.welcomed) this.frame(this.ws, { t: "msg", ...f });
-  }
-
-  private sendStatus() {
-    if (this.aiStatus.status) this.send({ type: "ai_status", status: this.aiStatus.status, keyModels: this.aiStatus.keyModels });
+    return true;
   }
 
   private async handle(msg: GatewayToAgent) {
@@ -378,6 +375,10 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         break;
       case "task_stop":
         this.tasks.stop(msg.taskId);
+        break;
+      case "ai_result":
+      case "ai_retry":
+        this.ai.handle(msg);
         break;
       case "renewed":
         this.renewed(msg);
