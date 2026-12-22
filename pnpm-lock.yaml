@@ -8,7 +8,50 @@ importers:
 
   .: {}
 
-  apps/server:
+  apps/agent:
+    dependencies:
+      '@nestjs/common':
+        specifier: ^12.7.3
+        version: 12.7.3(reflect-metadata@0.2.2)(rxjs@7.8.2)
+      '@nestjs/core':
+        specifier: ^12.7.3
+        version: 12.7.3(@nestjs/common@12.7.3(reflect-metadata@0.2.2)(rxjs@7.8.2))(reflect-metadata@0.2.2)(rxjs@7.8.2)
+      '@outpost/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@outpost/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      pino:
+        specifier: ^10.4.0
+        version: 10.4.0
+      reflect-metadata:
+        specifier: ^0.2.2
+        version: 0.2.2
+      rxjs:
+        specifier: ^7.8.2
+        version: 7.8.2
+      ws:
+        specifier: ^8.23.4
+        version: 8.23.4
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.12
+        version: 26.6.12
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+      typescript:
+        specifier: 7.1.2
+        version: 7.1.2
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@opentelemetry/api@1.9.1)(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16))
+
+  apps/gateway:
     dependencies:
       '@fastify/cookie':
         specifier: ^11.1.6

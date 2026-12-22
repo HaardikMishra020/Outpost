@@ -3,6 +3,9 @@
  * Both sides validate with these schemas; the server never trusts the browser's shape.
  */
 import { z } from "zod";
+import { MAX_MODES, PERMISSION_MODES, type MaxMode, type PermissionMode } from "./modes.js";
+
+export * from "./modes.js";
 
 export const WS_PATH = "/ws";
 export const MAX_INSTRUCTION_LENGTH = 4_000;
@@ -14,14 +17,6 @@ export type ModelName = (typeof MODEL_NAMES)[number];
 const ModelField = z.enum(MODEL_NAMES);
 const ConversationId = z.string().uuid();
 
-/** Permission modes, from least to most automatic (the same list as @outpost/agent's). */
-export const PERMISSION_MODES = ["plan", "ask", "risky", "auto"] as const;
-export type PermissionMode = (typeof PERMISSION_MODES)[number];
-/** The most automatic mode a workspace may allow. */
-export const MAX_MODES = ["ask", "risky", "auto"] as const;
-export type MaxMode = (typeof MAX_MODES)[number];
-/** How long Auto lasts before it switches back. */
-export const AUTO_MINUTES = [15, 30, 60] as const;
 const ModeField = z.enum(PERMISSION_MODES);
 const AutoMinutes = z.union([z.literal(15), z.literal(30), z.literal(60)]);
 
@@ -162,3 +157,4 @@ export type ServerMessage =
   | { type: "change_undone"; id: string; at: string }
   | { type: "gateway"; status: GatewayStatus }
   | { type: "error"; message: string };
+export * from "./link.js";

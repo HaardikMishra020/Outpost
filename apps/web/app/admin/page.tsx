@@ -42,6 +42,8 @@ type AdminWorkspace = {
 };
 type McpServerView = { id: string; label: string; description: string; installed: boolean; install?: string; tools: string[] };
 type Workspaces = {
+  /** The agent on the server: the folders, tools and undo live there. */
+  agent: { connected: boolean; version: string | null };
   roots: string[];
   serverWriteExtensions: string[];
   mcpServers: McpServerView[];
@@ -275,9 +277,16 @@ function WorkspacesCard({ data, confirm }: { data: Workspaces; confirm: (l: stri
   return (
     <section className="card">
       <h2>Workspaces</h2>
+      <p className="small">
+        {data.agent.connected ? (
+          <span className="badge ok">Server agent connected{data.agent.version ? ` · v${data.agent.version}` : ""}</span>
+        ) : (
+          <span className="badge warn">Server agent not connected: workspaces can't be used or added until it is back</span>
+        )}
+      </p>
       <p className="muted small">
         The folders conversations work in. Each conversation stays in the workspace it started in. A workspace must be a folder that already
-        exists inside {data.roots.length === 1 ? "the workspace root" : "one of the workspace roots"}:{" "}
+        exists on the server, inside {data.roots.length === 1 ? "the workspace root" : "one of the workspace roots"} set in the agent's configuration:{" "}
         {data.roots.map((r) => (
           <code key={r}>{r} </code>
         ))}

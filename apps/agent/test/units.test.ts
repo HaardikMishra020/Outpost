@@ -1,0 +1,167 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PathGuard } from "@outpost/agent";
+import { describe, expect, it } from "vitest";
+import { loadConfig } from "../src/config.js";
+import { listFiles, readFile } from "../src/files.js";
+import { effectiveMode } from "../src/tasks.service.js";
+import { WorkspaceError, WorkspacesService, type Workspace } from "../src/workspaces.service.js";
+
+const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-agent-")));
+const refusal = async (p: Promise<unknown>) => {
+  const err = await p.catch((e) => e);
+  expect(err).toBeInstanceOf(WorkspaceError);
+  return (err as WorkspaceError).message;
+};
+
+describe("workspaces on the agent", () => {
+  const setup = async (opts: { roots?: string[]; writeExtensions?: string[] } = {}) => {
+    const base = tmp();
+    const root = path.join(base, "root");
+    fs.mkdirSync(path.join(root, "a", "b"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.mkdirSync(path.join(base, "outside"));
+    fs.writeFileSync(path.join(root, "file.txt"), "x");
+    fs.symlinkSync(path.join(base, "outside"), path.join(root, "link-out"), "junction");
+    const svc = new WorkspacesService({
+      workspaceRoots: opts.roots ?? [root],
+      mcpFilesystem: false,
+      mcpConfig: path.join(base, "no-mcp.json"),
+      writeExtensions: opts.writeExtensions ?? ["md", "txt"],
+    } as any);
+    await svc.onModuleInit();
+    return { base, root, svc };
+  };
+  const def = (over: Partial<Workspace> & { id: number; path: string }): Workspace => ({
+    name: `w${over.id}`,
+    mode: "write",
+    writeExtensions: null,
+    mcpServers: [],
+    maxMode: "risky",
+    archived: false,
+    ...over,
+  });
+
+  it("accepts only existing folders inside a root, refusing links out and protected names", async () => {
+    const { base, root, svc } = await setup();
+    expect(await svc.checkPath(path.join(root, "a", "b"))).toBe(path.join(root, "a", "b"));
+    expect(await svc.checkPath(root)).toBe(root);
+    expect(await refusal(svc.checkPath(path.join(base, "outside")))).toMatch(/not inside a workspace root/);
+    expect(await refusal(svc.checkPath(path.join(root, "link-out")))).toMatch(/not inside a workspace root/);
+    expect(await refusal(svc.checkPath(path.join(root, "a", "..", "..", "outside")))).toMatch(/not inside/);
+    expect(await refusal(svc.checkPath(path.join(root, ".git")))).toMatch(/protected/);
+    expect(await refusal(svc.checkPath(path.join(root, "missing")))).toMatch(/does not exist/);
+    expect(await refusal(svc.checkPath(path.join(root, "file.txt")))).toMatch(/not a folder/);
+    expect(await refusal(svc.checkPath("a/b"))).toMatch(/full path/);
+    expect(await refusal(svc.checkPath(path.parse(root).root))).toMatch(/root/);
+  });
+
+  it("checks what the gateway wants to save: file types within its list, MCP servers from its mcp.json", async () => {
+    const { root, svc } = await setup();
+    expect(await svc.check({ path: path.join(root, "a"), writeExtensions: [".MD"], mcpServers: [] })).toEqual({
+      path: path.join(root, "a"),
+      writeExtensions: ["md"],
+      mcpServers: [],
+    });
+    expect(await svc.check({ writeExtensions: null, mcpServers: [] })).toEqual({ path: null, writeExtensions: null, mcpServers: [] });
+    expect(await refusal(svc.check({ writeExtensions: ["md", "exe"], mcpServers: [] }))).toMatch(/exe/);
+    expect(await refusal(svc.check({ writeExtensions: [], mcpServers: [] }))).toMatch(/at least one/);
+    expect(await refusal(svc.check({ writeExtensions: null, mcpServers: ["shell"] }))).toMatch(/mcp\.json/);
+  });
+
+  it("works only in workspaces the gateway sent, and checks each again", async () => {
+    const { base, root, svc } = await setup();
+    expect(await refusal(svc.acquire(1))).toMatch(/No such workspace/);
+    svc.setDefinitions([def({ id: 1, path: path.join(root, "a"), mode: "read" }), def({ id: 2, path: path.join(base, "outside") })]);
+
+    const rt = await svc.acquire(1);
+    expect(rt.tools.length).toBeGreaterThan(0);
+    expect(rt.tools.some((t) => t.writes)).toBe(false);
+    expect(rt.guard.root).toBe(path.join(root, "a"));
+    svc.release(rt);
+
+    // A folder the gateway stored but outside this agent's roots: refused here.
+    expect(await refusal(svc.acquire(2))).toMatch(/not inside a workspace root/);
+    expect(await svc.problems()).toMatchObject({ 1: null, 2: expect.stringMatching(/not inside/) });
+
+    // A changed definition applies to the next instruction.
+    svc.setDefinitions([def({ id: 1, path: path.join(root, "a"), mode: "write" })]);
+    const rt2 = await svc.acquire(1);
+    expect(rt2.tools.some((t) => t.writes)).toBe(true);
+    svc.release(rt2);
+
+    svc.setDefinitions([def({ id: 1, path: path.join(root, "a"), archived: true })]);
+    expect(await refusal(svc.acquire(1))).toMatch(/archived/);
+    expect(await refusal(svc.acquire(2))).toMatch(/No such workspace/);
+  });
+
+  it("suggests folders in the roots that are not workspaces yet, never protected ones", async () => {
+    const { root, svc } = await setup();
+    svc.setDefinitions([def({ id: 1, path: path.join(root, "a") })]);
+    const s = await svc.suggestions();
+    expect(s).toContain(root);
+    expect(s).not.toContain(path.join(root, "a"));
+    expect(s).not.toContain(path.join(root, ".git"));
+  });
+});
+
+describe("file browser reads", () => {
+  it("lists without protected names or links out, and redacts secrets in text", async () => {
+    const base = tmp();
+    const root = path.join(base, "w");
+    fs.mkdirSync(path.join(root, "docs"), { recursive: true });
+    fs.mkdirSync(path.join(base, "outside"));
+    fs.writeFileSync(path.join(root, ".env"), "KEY=1");
+    fs.writeFileSync(path.join(root, "notes.md"), "token: air_live_abcdefghijklmnopqrstuvwxyz123456\nhello");
+    fs.writeFileSync(path.join(root, "bin.dat"), Buffer.from([1, 0, 2]));
+    fs.symlinkSync(path.join(base, "outside"), path.join(root, "out"), "junction");
+    const guard = await PathGuard.create(root);
+
+    const list = await listFiles(guard, "");
+    expect(list.entries.map((e) => e.name)).toEqual(["docs", "bin.dat", "notes.md"]);
+    expect(list.hidden).toBe(2);
+    expect(await readFile(guard, "bin.dat")).toMatchObject({ kind: "binary" });
+    const notes = await readFile(guard, "notes.md");
+    expect(notes).toMatchObject({ kind: "text", path: "notes.md" });
+    expect(await readFile(guard, ".env").catch((e) => e.status)).toBe(403);
+    expect(await listFiles(guard, "../").catch((e) => e.status)).toBe(403);
+    expect(await readFile(guard, "missing.md").catch((e) => e.status)).toBe(404);
+  });
+});
+
+describe("permission mode on the agent", () => {
+  it("ends an expired Auto and never goes above the workspace's limit", () => {
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    const past = new Date(Date.now() - 1_000).toISOString();
+    expect(effectiveMode({ mode: "auto", autoUntil: soon, autoReturn: "ask", max: "auto" })).toBe("auto");
+    expect(effectiveMode({ mode: "auto", autoUntil: past, autoReturn: "ask", max: "auto" })).toBe("ask");
+    expect(effectiveMode({ mode: "auto", autoUntil: null, autoReturn: null, max: "auto" })).toBe("risky");
+    expect(effectiveMode({ mode: "auto", autoUntil: soon, autoReturn: "ask", max: "risky" })).toBe("risky");
+    expect(effectiveMode({ mode: "risky", autoUntil: null, autoReturn: null, max: "ask" })).toBe("ask");
+    expect(effectiveMode({ mode: "plan", autoUntil: null, autoReturn: null, max: "ask" })).toBe("plan");
+  });
+});
+
+describe("agent config", () => {
+  const base = { AI_GATEWAY_KEY: "air_x", OUTPOST_ALLOWED_ROOT: path.join(os.tmpdir(), "sandbox") };
+  it("uses the workspace roots, falling back to the allowed folder, and keeps its own files out of them", () => {
+    const roots = [path.join(os.tmpdir(), "r1"), path.join(os.tmpdir(), "r2")];
+    expect(loadConfig(base).workspaceRoots).toEqual([path.join(os.tmpdir(), "sandbox")]);
+    const cfg = loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(",") });
+    expect(cfg.workspaceRoots).toEqual(roots);
+    expect(cfg.firstWorkspace).toBe(path.join(os.tmpdir(), "sandbox"));
+    expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(","), OUTPOST_AGENT_DB: path.join(roots[1]!, "x.db") })).toThrow(/outside/);
+    expect(() => loadConfig({ ...base, OUTPOST_AGENT_AUDIT_LOG: path.join(os.tmpdir(), "sandbox", "a.jsonl") })).toThrow(/outside/);
+    expect(() => loadConfig({ ...base, OUTPOST_SNAPSHOTS_DIR: path.join(os.tmpdir(), "sandbox", "snaps") })).toThrow(/outside/);
+    expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: "relative/path" })).toThrow(/absolute/);
+    const { OUTPOST_ALLOWED_ROOT: _r, ...noRoot } = base;
+    expect(() => loadConfig(noRoot)).toThrow(/OUTPOST_WORKSPACE_ROOTS/);
+    expect(loadConfig({ ...noRoot, OUTPOST_WORKSPACE_ROOTS: roots[0] }).firstWorkspace).toBeNull();
+    expect(() => loadConfig({ OUTPOST_ALLOWED_ROOT: base.OUTPOST_ALLOWED_ROOT })).toThrow(/AI_GATEWAY_KEY/);
+  });
+  it("dials the local gateway by default", () => {
+    expect(loadConfig(base).gatewayLink).toBe("ws://127.0.0.1:3001/agent");
+    expect(loadConfig({ ...base, OUTPOST_GATEWAY_LINK: "wss://gw.example/agent" }).gatewayLink).toBe("wss://gw.example/agent");
+  });
+});

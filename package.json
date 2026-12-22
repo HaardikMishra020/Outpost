@@ -7,13 +7,15 @@
   },
   "scripts": {
     "build": "pnpm -r build",
-    "start": "pnpm --filter @outpost/server start",
-    "hash-password": "pnpm --filter @outpost/server hash-password",
+    "start": "node scripts/start.mjs",
+    "start:gateway": "pnpm --filter @outpost/gateway start",
+    "start:agent": "pnpm --filter @outpost/agent-app start",
+    "hash-password": "pnpm --filter @outpost/gateway hash-password",
     "test": "pnpm -r build && pnpm -r test",
     "typecheck": "pnpm -r typecheck",
     "spike": "pnpm --filter @outpost/spike-01 start",
     "spike:health": "pnpm --filter @outpost/spike-01 health",
     "spike:check": "pnpm --filter @outpost/spike-01 check",
-    "set-password": "pnpm --filter @outpost/server set-password"
+    "set-password": "pnpm --filter @outpost/gateway set-password"
   }
 }

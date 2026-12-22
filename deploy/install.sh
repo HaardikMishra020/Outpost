@@ -103,7 +103,7 @@ OUTPOST_USERNAME=
 OUTPOST_PASSWORD_HASH=
 
 # Workspaces must be inside these folders (comma-separated). Folders outside /srv/outpost
-# must also be added to ReadWritePaths with: systemctl edit outpost
+# must also be added to ReadWritePaths with: systemctl edit outpost-agent
 OUTPOST_WORKSPACE_ROOTS=/srv/outpost
 # Becomes the first workspace.
 OUTPOST_ALLOWED_ROOT=/srv/outpost/main
@@ -129,8 +129,8 @@ install -o root -g root -m 0755 /dev/stdin /usr/local/sbin/outpost-admin <<HELPE
 case "\$1" in hash-password | set-password) ;; *) echo "usage: outpost-admin hash-password | set-password <username> [--admin | --reset-2fa]" >&2; exit 1 ;; esac
 cmd=\$1; shift
 exec runuser -u outpost -- env OUTPOST_ENV_FILE=$ENV_FILE OUTPOST_DB=$DATA/outpost.db \\
-  OUTPOST_SNAPSHOTS_DIR=$DATA/snapshots OUTPOST_AUDIT_LOG=$LOGS/audit.jsonl \\
-  $NODE $APP/apps/server/scripts/\$cmd.mjs "\$@"
+  OUTPOST_AUDIT_LOG=$LOGS/audit.jsonl \\
+  $NODE $APP/apps/gateway/scripts/\$cmd.mjs "\$@"
 HELPER
 
 # ---------- swap in the new version ----------
@@ -138,10 +138,13 @@ configured() { grep -Eq '^AI_GATEWAY_KEY=.+' "$ENV_FILE" && { [ -f "$DATA/outpos
 has_systemd() { [ -z "${OUTPOST_NO_SYSTEMD:-}" ] && [ -d /run/systemd/system ]; }
 
 if has_systemd; then
-  sed "s#@NODE@#$NODE#" "$SRC/deploy/outpost.service" >/etc/systemd/system/outpost.service
+  # The gateway and the agent, both on this server until the gateway moves (plan step 8).
+  for unit in outpost outpost-agent; do
+    sed "s#@NODE@#$NODE#" "$SRC/deploy/$unit.service" >/etc/systemd/system/$unit.service
+  done
   systemctl daemon-reload
-  systemctl enable outpost >/dev/null 2>&1
-  systemctl stop outpost 2>/dev/null || true
+  systemctl enable outpost outpost-agent >/dev/null 2>&1
+  systemctl stop outpost-agent outpost 2>/dev/null || true
 fi
 rm -rf "$APP.old"
 [ -d "$APP" ] && mv "$APP" "$APP.old"
@@ -149,14 +152,14 @@ mv "$APP.new" "$APP"
 
 if has_systemd && configured; then
   say "Starting outpost"
-  systemctl start outpost
+  systemctl start outpost outpost-agent
   sleep 3
-  if ! systemctl is-active --quiet outpost; then
-    journalctl -u outpost -n 30 --no-pager || true
+  if ! systemctl is-active --quiet outpost || ! systemctl is-active --quiet outpost-agent; then
+    journalctl -u outpost -u outpost-agent -n 30 --no-pager || true
     if [ -d "$APP.old" ]; then
       echo "The new version did not start; putting the previous one back." >&2
       rm -rf "$APP.failed" && mv "$APP" "$APP.failed" && mv "$APP.old" "$APP"
-      systemctl start outpost || true
+      systemctl start outpost outpost-agent || true
     fi
     die "outpost did not start (see the log above)"
   fi
@@ -171,6 +174,6 @@ if ! configured; then
 Next:
   1. sudo outpost-admin hash-password        (copy the line it prints)
   2. sudo editor $ENV_FILE                    (AI_GATEWAY_KEY, OUTPOST_USERNAME, OUTPOST_PASSWORD_HASH)
-  3. sudo systemctl start outpost && systemctl status outpost
+  3. sudo systemctl start outpost outpost-agent && systemctl status outpost outpost-agent
 NEXT
 fi

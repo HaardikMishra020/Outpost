@@ -1,0 +1,269 @@
+/**
+ * Runs instructions the gateway sends: the shared agent loop, the tools of the
+ * conversation's workspace, the permission mode applied to every change,
+ * approvals through the gateway, and a full audit trail here on the server.
+ *
+ * The gateway stores the conversation and passes approvals on; this agent
+ * decides what may run. The mode comes from the gateway (signed by the
+ * browser from step 4 on), and every change is checked again here: risk
+ * rules, the workspace's limit, the guard inside each tool.
+ */
+import { randomUUID } from "node:crypto";
+import { Inject, Injectable, Logger } from "@nestjs/common";
+import {
+  capMode,
+  DEFAULT_DELETE_MAX_FILES,
+  deleteTool,
+  GatewayClient,
+  GatewayError,
+  MODE_LABELS,
+  needsApproval,
+  PLAN_RULE,
+  riskOf,
+  runAgent,
+  type AgentEvent,
+  type AgentTool,
+  type ApprovalRequest,
+  type Message,
+  type Model,
+  type PermissionMode,
+} from "@outpost/agent";
+import type { ApprovalOutcome, GatewayToAgent, ModeState, Step, TaskEvent } from "@outpost/shared";
+import { AuditService } from "./audit.service.js";
+import { CONFIG, type AgentConfig } from "./config.js";
+import { changeInfo } from "./db/changes.js";
+import { AgentStore } from "./db/store.js";
+import { SnapshotsService } from "./snapshots.service.js";
+import { WorkspaceError, WorkspacesService, type Runtime } from "./workspaces.service.js";
+
+type Start = Extract<GatewayToAgent, { type: "task_start" }>;
+type Running = {
+  abort: AbortController;
+  mode: ModeState;
+  approvals: Map<string, (outcome: ApprovalOutcome) => void>;
+};
+
+/** The mode for the next step: Auto ends once its time is up; nothing goes above the workspace's limit. */
+export function effectiveMode(m: ModeState, now = Date.now()): PermissionMode {
+  let mode: PermissionMode = m.mode;
+  if (mode === "auto" && (!m.autoUntil || Date.parse(m.autoUntil) <= now)) {
+    mode = m.autoReturn && m.autoReturn !== "auto" ? m.autoReturn : "risky";
+  }
+  return capMode(mode, m.max);
+}
+
+@Injectable()
+export class TasksService {
+  private readonly logger = new Logger("Tasks");
+  private readonly running = new Map<string, Running>();
+
+  constructor(
+    @Inject(CONFIG) private readonly cfg: AgentConfig,
+    private readonly audit: AuditService,
+    private readonly workspaces: WorkspacesService,
+    private readonly snapshots: SnapshotsService,
+    private readonly store: AgentStore,
+  ) {}
+
+  get count() {
+    return this.running.size;
+  }
+
+  setMode(taskId: string, mode: ModeState) {
+    const t = this.running.get(taskId);
+    if (t) t.mode = mode;
+  }
+
+  answer(taskId: string, requestId: string, outcome: ApprovalOutcome) {
+    const resolve = this.running.get(taskId)?.approvals.get(requestId);
+    resolve?.(outcome);
+  }
+
+  stop(taskId: string) {
+    const t = this.running.get(taskId);
+    if (!t) return;
+    for (const resolve of t.approvals.values()) resolve("stopped");
+    t.abort.abort();
+  }
+
+  /** The link to the gateway dropped: nothing can be approved or reported, so stop everything. */
+  stopAll() {
+    for (const id of this.running.keys()) this.stop(id);
+  }
+
+  async run(task: Start, send: (e: TaskEvent) => void) {
+    const base = { user: task.user, conversation: task.conversationId, task: task.taskId };
+    const done = (e: Omit<Extract<TaskEvent, { kind: "done" }>, "kind">) => send({ kind: "done", ...e });
+    const usage = { input: 0, output: 0, cached: 0 };
+    if (this.running.has(task.taskId)) return;
+
+    let rt: Runtime;
+    try {
+      rt = await this.workspaces.acquire(task.workspaceId);
+    } catch (err) {
+      const why = err instanceof WorkspaceError ? err.message : "Its tools did not start.";
+      if (!(err instanceof WorkspaceError)) this.logger.warn(`workspace ${task.workspaceId} failed: ${String(err)}`);
+      this.audit.record("task_refused", { ...base, workspace: task.workspaceId, reason: why });
+      done({ status: "stopped", text: `This conversation's workspace can't be used now. ${why}`, usage });
+      return;
+    }
+
+    const running: Running = { abort: new AbortController(), mode: task.mode, approvals: new Map() };
+    this.running.set(task.taskId, running);
+    const workspace = rt.workspace.name;
+    const audited = { ...base, workspace };
+    this.audit.record("instruction", { ...audited, instruction: task.instruction, model: task.model });
+    const step = (s: Omit<Step, "at">) => send({ kind: "message", message: { type: "step", step: { ...s, at: now() } } });
+
+    try {
+      const undo = await this.snapshots.status(rt.workspace);
+      // The mode is read again before every change, so a switch mid-run applies from the next step.
+      const modeNow = () => effectiveMode(running.mode);
+      const planOnly = modeNow() === "plan";
+
+      // Every write runs between two snapshots and is recorded, so it can be undone.
+      // The change is reported right after the tool's result line.
+      let recorded: TaskEvent | null = null;
+      // Deleting is offered only where it can be undone, and only in workspaces that allow changes.
+      const offered: AgentTool[] = planOnly
+        ? rt.tools.filter((t) => !t.writes)
+        : rt.workspace.mode === "write" && undo.available
+          ? [
+              ...rt.tools,
+              deleteTool(rt.guard, {
+                writeExtensions: rt.workspace.writeExtensions ?? this.workspaces.serverWriteExtensions,
+                maxFiles: DEFAULT_DELETE_MAX_FILES,
+              }) as AgentTool,
+            ]
+          : rt.tools;
+      const tools: AgentTool[] = offered.map((t) =>
+        !t.writes
+          ? t
+          : {
+              ...t,
+              preview: t.preview?.bind(t),
+              run: async (args) => {
+                const { result, recorded: r } = await this.snapshots.around(rt.workspace, rt.guard, t.name, args as Record<string, unknown>, () =>
+                  t.run(args),
+                );
+                if (r) {
+                  const change = this.store.changes.create({
+                    id: randomUUID(),
+                    conversationId: task.conversationId,
+                    workspaceId: rt.workspace.id,
+                    tool: t.name,
+                    ...r,
+                  });
+                  this.audit.record("change_recorded", { ...audited, change: change.id, tool: t.name, files: r.files, createdDirs: r.createdDirs });
+                  recorded = { kind: "message", message: { type: "change", change: changeInfo(change) } };
+                }
+                return result;
+              },
+            },
+      );
+
+      const gateway = new GatewayClient({
+        baseUrl: this.cfg.gatewayUrl,
+        apiKey: this.cfg.apiKey,
+        onRetry: (n, ms, err) => {
+          this.audit.record("gateway_retry", { ...audited, attempt: n, code: err.code });
+          step({ kind: "retry", step: 0, text: `The AI is busy (${err.code}); trying again in ${ms / 1000}s (${n}/3).` });
+        },
+      });
+
+      const approve = async (req: ApprovalRequest): Promise<boolean | { refused: string }> => {
+        const mode = modeNow();
+        if (mode === "plan") {
+          this.audit.record("mode_refused", { ...audited, tool: req.tool, args: req.args, mode });
+          return { refused: "the conversation was switched to Plan only, so nothing may be changed" };
+        }
+        const risk = riskOf({ name: req.tool, writes: true }, { undo: undo.available });
+        if (!needsApproval(mode, risk)) {
+          this.audit.record("auto_approved", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
+          const what = req.preview ? `${req.preview.action} ${req.preview.target}` : req.tool;
+          step({ kind: "auto", step: req.step, tool: req.tool, text: `${what}: ran without asking (${MODE_LABELS[mode]}).` });
+          return true;
+        }
+        const requestId = randomUUID();
+        this.audit.record("approval_requested", { ...audited, tool: req.tool, args: req.args, preview: req.preview, mode, risk });
+        const outcome = await new Promise<ApprovalOutcome>((resolve) => {
+          running.approvals.set(requestId, resolve);
+          if (running.abort.signal.aborted) return resolve("stopped");
+          send({
+            kind: "approval",
+            requestId,
+            request: { step: req.step, tool: req.tool, args: req.args, why: req.why, preview: req.preview },
+            undo: undo.available ? { available: true } : { available: false, reason: undo.reason },
+          });
+        });
+        running.approvals.delete(requestId);
+        this.audit.record("approval_answered", { ...audited, tool: req.tool, args: req.args, outcome });
+        return outcome === "approved";
+      };
+
+      const result = await runAgent({
+        gateway,
+        tools,
+        instruction: task.instruction,
+        history: task.history as Message[],
+        model: task.model as Model,
+        maxSteps: this.cfg.maxSteps,
+        signal: running.abort.signal,
+        rules: planOnly ? [PLAN_RULE] : [],
+        approve,
+        onEvent: (e) => {
+          if (e.type === "model_reply" && e.usage) {
+            usage.input += e.usage.input_tokens ?? 0;
+            usage.output += e.usage.output_tokens ?? 0;
+            usage.cached += e.usage.cached_tokens ?? 0;
+          }
+          this.audit.record("agent_event", { ...audited, event: e });
+          const s = toStep(e);
+          if (s) step(s);
+          if (e.type === "tool_result" && recorded) {
+            send(recorded);
+            recorded = null;
+          }
+        },
+      });
+      this.audit.record("reply", { ...audited, status: result.status, text: result.message, steps: result.steps });
+      done({ status: result.status, text: result.message, usage, history: result.history });
+    } catch (err) {
+      const stopped = running.abort.signal.aborted;
+      const text = stopped
+        ? "Stopped."
+        : err instanceof GatewayError
+          ? `The AI gateway refused the request: ${err.message}`
+          : "Something went wrong while talking to the AI. Nothing more was done.";
+      if (!stopped) this.logger.warn(`instruction failed: ${String(err)}`);
+      this.audit.record("instruction_failed", { ...audited, stopped, error: String(err) });
+      done({ status: "stopped", text, usage });
+    } finally {
+      this.running.delete(task.taskId);
+      this.workspaces.release(rt);
+    }
+  }
+}
+
+function now() {
+  return new Date().toISOString();
+}
+
+function toStep(e: AgentEvent): Omit<Step, "at"> | null {
+  switch (e.type) {
+    case "model_reply":
+      return e.reply.action === "call_tool"
+        ? { kind: "thinking", step: e.step, tool: e.reply.tool, text: e.reply.message || `Wants to use ${e.reply.tool}` }
+        : null;
+    case "tool_call":
+      return { kind: "tool_call", step: e.step, tool: e.tool, text: JSON.stringify(e.args) };
+    case "tool_result":
+      return { kind: e.ok ? "tool_ok" : "tool_error", step: e.step, tool: e.tool, text: e.text.slice(0, 2_000) };
+    case "blocked":
+      return { kind: "blocked", step: e.step, tool: e.tool, text: e.reason };
+    case "invalid_reply":
+      return { kind: "invalid_reply", step: e.step, text: `The AI's answer could not be used (${e.problem}); asking again.` };
+    default:
+      return null; // finish and stopped arrive as the reply
+  }
+}

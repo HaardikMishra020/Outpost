@@ -4,7 +4,7 @@
     {
       "name": "outpost",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["--enable-source-maps", "apps/server/dist/main.js"],
+      "runtimeArgs": ["scripts/start.mjs"],
       "port": 3000
     }
   ]

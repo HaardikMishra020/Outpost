@@ -6,22 +6,31 @@ An agent that lives on a server, takes plain-language instructions from a browse
 
 | Folder | What |
 | --- | --- |
-| `packages/agent` | The agent loop on `/v1/respond`, the gateway client, the path guard, the MCP bridge and the tools. Used by the server and the spike |
-| `packages/shared` | Browser and server messages (zod) |
-| `apps/server` | NestJS (Fastify): login, WebSocket, conversations, approvals, audit log; serves the page |
-| `apps/web` | Next.js chat page, built as static files that the server serves |
+| `packages/agent` | The agent loop on `/v1/respond`, the gateway client, the path guard, the MCP bridge, the tools and the permission rules. Used by the agent app and the spike |
+| `packages/shared` | Browser messages and the gateway–agent link messages (zod) |
+| `apps/gateway` | The central gateway, NestJS (Fastify): sign-in, 2FA, users and roles, the admin API, saved conversations, approvals in the browser, its audit log; serves the page. Never calls the AI, holds no AI key, never touches workspace files |
+| `apps/agent` | The agent, on the server whose files change: the loop and the AI key, the tools and path guard, MCP servers, the permission mode on every change, git snapshots for undo, the file browser's reads and its own audit log. It dials the gateway and listens on no port |
+| `apps/web` | Next.js chat page, built as static files that the gateway serves |
 | `spikes/01-gateway-tool` | Command-line version of the loop, for quick checks against the gateway |
 | `deploy` | Linux server install (`install.sh`), the hardened systemd unit, and Docker files for the Linux check and an install rehearsal |
 
+## Gateway and agent
+
+Outpost is two programs. The **gateway** is what browsers talk to. The **agent** runs on the server whose files change; it opens one WebSocket out to the gateway (`ws://127.0.0.1:3001/agent` by default) and keeps it open, reconnecting by itself. Only fixed messages cross that link: start an instruction, a change of permission mode, an approval's answer, stop, and requests for information (workspace checks, the file browser, the tool list, undo). There is no message that runs a command.
+
+The agent has the final say. It checks every workspace the gateway sends against its own limits (its roots, file types and MCP servers), applies the permission mode to every change, and keeps the changes and snapshots for undo. If the link drops, running instructions stop and every workspace shows as unavailable until the agent is back.
+
+Until mutual TLS comes in (plan step 3), the agent proves itself with a shared token. On one machine nothing needs setting: the gateway writes a random token to `data/agent-token` and the agent reads it. Across machines, set the same `OUTPOST_AGENT_TOKEN` on both.
+
 ## Set up
 
-Requires Node.js 22+ and pnpm.
+Requires Node.js 22+ and pnpm. On a laptop the gateway and the agent run together and share one `.env`.
 
 1. Run `pnpm install`.
 2. Create the folder the agent may work in, e.g. `C:\OutpostSandbox`. Use a test folder, not real documents.
 3. Copy `.env.example` to `.env` at the repo root and fill it in:
-   - `AI_GATEWAY_KEY`: your `air_` key.
-   - `OUTPOST_ALLOWED_ROOT`: the folder from step 2. It becomes the first workspace.
+   - `AI_GATEWAY_KEY`: your `air_` key. Only the agent uses it.
+   - `OUTPOST_ALLOWED_ROOT`: the folder from step 2. It becomes the first workspace when the agent first connects.
    - `OUTPOST_WORKSPACE_ROOTS` (optional): the folders that workspaces may be in, comma-separated. Defaults to `OUTPOST_ALLOWED_ROOT`.
    - `OUTPOST_USERNAME`: the first admin's username.
    - `OUTPOST_PASSWORD_HASH`: build once (`pnpm build`), then run `pnpm hash-password` and paste the line it prints.
@@ -37,7 +46,7 @@ pnpm build
 pnpm start
 ```
 
-Then open http://localhost:3000.
+Then open http://localhost:3000. `pnpm start` runs both; `pnpm start:gateway` and `pnpm start:agent` run one each (on separate machines, set `OUTPOST_GATEWAY_LINK` on the agent). The admin page's Workspaces card shows whether the agent is connected.
 
 ## Use
 
@@ -80,9 +89,10 @@ Each conversation has a mode, picked next to the model in the message box. It ap
 - Every approved change runs between two **git snapshots** of its workspace, so Outpost knows exactly which files it touched. A card under the change lists them, with an **Undo** button. The approval card says beforehand whether the change can be undone.
 - **Undo** puts those files back as they were just before the change: edited files get their old content, new files are removed, moved files go back, and a new empty folder is removed.
 - Undo refuses if any of those files changed since (by a later change, or by hand), so later work is never overwritten. Undo the later changes first.
-- The snapshots live outside the workspace, in `data/snapshots` (`OUTPOST_SNAPSHOTS_DIR`), one git repository per workspace. The workspace gets no `.git` folder, and a workspace that already is a git repository is left alone. Secrets (`.env`, keys...) are never copied into a snapshot.
+- The snapshots and the list of changes live on the agent, outside the workspace: `data/snapshots` (`OUTPOST_SNAPSHOTS_DIR`), one git repository per workspace, and `data/agent.db`. The gateway only asks the agent to undo a change of the conversation it belongs to. The workspace gets no `.git` folder, and a workspace that already is a git repository is left alone. Secrets (`.env`, keys...) are never copied into a snapshot.
 - Undo needs git on the server. Workspaces with more than 20,000 files or 500 MB get no snapshots; their approval cards say so.
-- Each undo is written to the audit log and kept in the conversation, so it still shows after a restart.
+- Each undo is written to both audit logs and kept in the conversation, so it still shows after a restart.
+- Changes made before the gateway and agent were split were listed in the gateway's database, so the agent doesn't know them and can't undo them.
 - Undoing a delete brings back the files and the folders, empty ones included.
 - Not covered: files inside a nested git repository in the workspace, and an empty folder moved on its own.
 
@@ -197,7 +207,7 @@ The Git server's environment turns off what a repository's own `.git/config` cou
 
 ## Run on a Linux server
 
-Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd (see "Linux check" below). Outpost runs as the limited user `outpost`, under a sandboxed systemd service, and listens on `127.0.0.1` only. Browsers reach it through a tunnel or VPN, which is set up separately.
+Tested on Ubuntu 24.04 with Node.js 26.13.1, in a container running real systemd (see "Linux check" below). Outpost runs as the limited user `outpost`, under two sandboxed systemd services: `outpost` (the gateway) and `outpost-agent` (the agent, the only one that may write to `/srv/outpost`). Both listen on `127.0.0.1` only. Browsers reach the gateway through a tunnel or VPN, which is set up separately. For now both run on the same server; moving the gateway to its own instance is plan step 8.
 
 **What it needs on the server:**
 
@@ -229,11 +239,11 @@ mkdir outpost-src && tar -xzf outpost.tar.gz -C outpost-src && cd outpost-src &&
 | --- | --- | --- |
 | `/opt/outpost` | The code, built as the `outpost` user and installed read-only | root |
 | `/etc/outpost/outpost.env` | Settings and the gateway key (mode 0640) | root, readable by outpost |
-| `/var/lib/outpost` | Database and undo snapshots | outpost |
-| `/var/log/outpost` | Audit log | outpost |
+| `/var/lib/outpost` | The gateway's and the agent's databases, undo snapshots and the link token | outpost |
+| `/var/log/outpost` | Both audit logs | outpost |
 | `/srv/outpost` | The workspace root; `/srv/outpost/main` is the first workspace | outpost |
 
-It also installs the `outpost` systemd service and the `outpost-admin` helper. The Git MCP server is installed from ready-made wheels only, so no package code runs while installing.
+It also installs the `outpost` (gateway) and `outpost-agent` systemd services and the `outpost-admin` helper. The Git MCP server is installed from ready-made wheels only, so no package code runs while installing.
 
 **The first time:**
 
@@ -249,19 +259,19 @@ It also installs the `outpost` systemd service and the `outpost-admin` helper. T
    sudo editor /etc/outpost/outpost.env
    ```
 
-3. Start the service:
+3. Start both services:
 
    ```bash
-   sudo systemctl start outpost
+   sudo systemctl start outpost outpost-agent
    ```
 
 **Day to day:**
 
-- **Logs:** `journalctl -u outpost`. The audit log is `/var/log/outpost/audit.jsonl`.
+- **Logs:** `journalctl -u outpost -u outpost-agent`. The audit logs are `/var/log/outpost/audit.jsonl` (gateway) and `agent-audit.jsonl` (agent).
 - **Update:** unpack the new version and run `install.sh` again. If the new version doesn't start, the installer puts the previous one back.
 - **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]`.
 - **Back up** `/var/lib/outpost` and `/etc/outpost`.
-- **Workspaces outside `/srv/outpost`:** add the folder to `OUTPOST_WORKSPACE_ROOTS`. Also add it to `ReadWritePaths` with `sudo systemctl edit outpost`, otherwise the sandbox keeps it read-only.
+- **Workspaces outside `/srv/outpost`:** add the folder to `OUTPOST_WORKSPACE_ROOTS`. Also add it to `ReadWritePaths` with `sudo systemctl edit outpost-agent`, otherwise the sandbox keeps it read-only.
 
 **The service's sandbox.** `systemd-analyze security outpost` rates it 1.3 ("OK"; 0 is best, 10 worst). It:
 
@@ -303,12 +313,13 @@ docker run --rm outpost-linux-check
   - the role and disabled state are read again on every request, so changes take effect at once. Disabling a user or resetting their password closes their open tabs.
 - **Every state-changing `/api` request** must come from the app's own address (`Origin` check), on top of `SameSite=Strict`.
 - **Roles are checked on the server** for every admin route, never only in the page. A user asking for someone else's conversation gets "not found".
-- **Database:** `data/outpost.db` must be outside every workspace root (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
+- **Gateway and agent:** the gateway holds no AI key and never touches workspace files. The agent connects out to it with a token compared in constant time (mutual TLS in step 3), accepts only the fixed link messages, validated with zod, and checks every workspace, mode and change itself. A wrong token is refused and logged.
+- **Database:** `data/outpost.db` (gateway) and `data/agent.db` (agent) must be outside every workspace root (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
 - **Network:** listens on `127.0.0.1` only. On a server, put a tunnel or VPN in front of it, list its address in `OUTPOST_PUBLIC_ORIGINS` and set `OUTPOST_TRUST_PROXY=true`.
 - **On a Linux server:** a limited user, read-only code and a sandboxed systemd service (see "Run on a Linux server").
-- **Audit log:** every login, instruction, AI answer, approval, result, recorded change, undo, conversation created or deleted, model change, file opened in the file browser and admin change goes to `logs/audit.jsonl`, with the workspace. The log must be outside every workspace root; the server checks this at start-up.
+- **Audit logs:** the gateway's `logs/audit.jsonl` has who did what: every login, instruction, approval, result, undo, conversation created or deleted, model and mode change, file opened in the file browser, admin change, and the agent connecting or being refused. The agent's `logs/agent-audit.jsonl` has what ran: every instruction, AI answer, tool call, change made without asking, recorded change and undo. Both must be outside every workspace root, checked at start-up.
 - **Extra MCP servers:** only from `mcp.json` on the server, only the tools its policy covers, read only for now (see "Extra MCP servers").
 
 - **Two-factor sign-in:** optional per account; when on, needed at sign-in and for every admin change (see "Two-factor sign-in").
@@ -321,7 +332,13 @@ Not yet in place: the tunnel or VPN itself (to be chosen), limiting the admin pa
 pnpm test
 ```
 
-This runs 116 agent tests (42 of them drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed) and 97 server tests (10 of them run undo against real git in a temp folder; 2FA is checked against the RFC 6238 test values). The server tests include an end-to-end run of the compiled server against a fake gateway, with a restart in the middle, so no key is needed. Tests use temporary databases, never `data/outpost.db`.
+This runs:
+
+- 116 tests of the agent library (`packages/agent`): 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed.
+- 23 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, and 10 that run undo against real git in a temp folder.
+- 82 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway, with a gateway restart in the middle, the agent dropping out and coming back, and a wrong link token. No key is needed.
+
+Tests use temporary databases, never the ones in `data/`.
 
 ## Spike (command line)
 

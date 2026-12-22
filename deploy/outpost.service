@@ -1,8 +1,8 @@
-# Outpost as a systemd service, run by a limited user. Installed by deploy/install.sh,
-# which fills in @NODE@. Workspaces outside /srv/outpost need their folder added to
-# ReadWritePaths (systemctl edit outpost), as well as to OUTPOST_WORKSPACE_ROOTS.
+# The Outpost gateway: the browser app, sign-in, users, conversations. It never
+# touches the workspaces; the agent (outpost-agent.service) does. Installed by
+# deploy/install.sh, which fills in @NODE@.
 [Unit]
-Description=Outpost (remote server agent)
+Description=Outpost gateway (browser app and sign-in)
 After=network-online.target
 Wants=network-online.target
 
@@ -15,9 +15,9 @@ WorkingDirectory=/opt/outpost
 Environment=NODE_ENV=production
 Environment=OUTPOST_ENV_FILE=/etc/outpost/outpost.env
 Environment=OUTPOST_DB=/var/lib/outpost/outpost.db
-Environment=OUTPOST_SNAPSHOTS_DIR=/var/lib/outpost/snapshots
 Environment=OUTPOST_AUDIT_LOG=/var/log/outpost/audit.jsonl
-ExecStart=@NODE@ /opt/outpost/apps/server/dist/main.js
+Environment=OUTPOST_AGENT_TOKEN_FILE=/var/lib/outpost/agent-token
+ExecStart=@NODE@ /opt/outpost/apps/gateway/dist/main.js
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
@@ -25,7 +25,7 @@ UMask=0027
 
 # The code is read-only; only these may be written.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/outpost /var/log/outpost /srv/outpost
+ReadWritePaths=/var/lib/outpost /var/log/outpost
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -50,7 +50,7 @@ RemoveIPC=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-# Local sockets (MCP servers) and the network (the AI gateway, the tunnel).
+# The network: browsers (through the tunnel) and the agent link.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 # Limits, so a runaway can't take the machine down.
