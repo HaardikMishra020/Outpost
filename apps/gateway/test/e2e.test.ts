@@ -30,6 +30,76 @@ let agent: ChildProcess;
 let agentAudit: string;
 let agentLog = "";
 let agentPort: number;
+let proxy: Awaited<ReturnType<typeof startProxy>>;
+
+/** A TCP relay to the gateway's agent port. cut() drops every connection through it, as a network blip would. */
+function startProxy(target: number) {
+  const sockets = new Set<net.Socket>();
+  const srv = net.createServer((client) => {
+    const upstream = net.connect(target, "127.0.0.1");
+    for (const [s, other] of [
+      [client, upstream],
+      [upstream, client],
+    ] as const) {
+      sockets.add(s);
+      // One side gone (or never reached): end the other too, as a real connection would.
+      s.on("close", () => {
+        sockets.delete(s);
+        other.destroy();
+      });
+      s.on("error", () => undefined);
+    }
+    client.pipe(upstream).pipe(client);
+  });
+  return new Promise<{ port: number; cut(): void; close(): void }>((resolve) =>
+    srv.listen(0, "127.0.0.1", () =>
+      resolve({
+        port: (srv.address() as net.AddressInfo).port,
+        cut: () => {
+          for (const s of sockets) s.destroy();
+        },
+        close: () => {
+          for (const s of sockets) s.destroy();
+          srv.close();
+        },
+      }),
+    ),
+  );
+}
+
+/** Wait until fn() is true (checked every 100 ms, up to 10 s). */
+async function until(fn: () => boolean, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error(`timed out; agent log:\n${agentLog}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+/** Start (again) the agent process, keeping its output for error messages. */
+function spawnAgent() {
+  agentLog = "";
+  agent = spawn(process.execPath, ["dist/main.js"], { cwd: agentDir, env: agentEnv, stdio: ["ignore", "pipe", "pipe"] });
+  agent.stdout!.on("data", (d: Buffer) => (agentLog += d.toString()));
+  agent.stderr!.on("data", (d: Buffer) => (agentLog += d.toString()));
+}
+
+async function killAgent() {
+  const exited = new Promise((r) => agent.once("exit", r));
+  agent.kill();
+  await exited;
+}
+
+/** Run the agent's command line (enrol) and return its output and exit code. */
+function agentCli(args: string[], env = agentEnv) {
+  return new Promise<{ code: number | null; out: string }>((resolve) => {
+    const p = spawn(process.execPath, ["dist/main.js", ...args], { cwd: agentDir, env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout!.on("data", (d: Buffer) => (out += d.toString()));
+    p.stderr!.on("data", (d: Buffer) => (out += d.toString()));
+    p.on("exit", (code) => resolve({ code, out }));
+  });
+}
 let origin: string;
 let serverEnv: NodeJS.ProcessEnv;
 let agentEnv: NodeJS.ProcessEnv;
@@ -97,7 +167,7 @@ function waitFor(proc: ChildProcess, ready: string, what: string) {
     proc.stdout!.on("data", onData);
     proc.stderr!.on("data", onData);
     proc.on("exit", (code) => reject(new Error(`${what} exited ${code}:\n${log}`)));
-    setTimeout(() => reject(new Error(`${what} did not get ready:\n${log}`)), 20_000);
+    setTimeout(() => reject(new Error(`${what} did not get ready:\n${log}`)), 15_000);
   });
 }
 
@@ -105,12 +175,7 @@ function waitFor(proc: ChildProcess, ready: string, what: string) {
 async function startServer() {
   server = spawn(process.execPath, ["dist/main.js"], { cwd: serverDir, env: serverEnv, stdio: ["ignore", "pipe", "pipe"] });
   const linked = waitFor(server, "Agent connected", "gateway");
-  if (!agent) {
-    agent = spawn(process.execPath, ["dist/main.js"], { cwd: agentDir, env: agentEnv, stdio: ["ignore", "pipe", "pipe"] });
-    const keep = (d: Buffer) => (agentLog += d.toString());
-    agent.stdout!.on("data", keep);
-    agent.stderr!.on("data", keep);
-  }
+  if (!agent) spawnAgent();
   await linked.catch((err) => {
     throw new Error(`${err.message}\n--- agent ---\n${agentLog}`);
   });
@@ -130,7 +195,9 @@ beforeAll(async () => {
   fs.mkdirSync(root);
   const [gwPort, port] = [await freePort(), await freePort()];
   agentPort = await freePort();
-  const linkToken = "e2e link token, long enough to be a secret";
+  // The agent reaches the gateway through a proxy the tests can cut, to drop the link without stopping either side.
+  proxy = await startProxy(agentPort);
+  const enrolFile = path.join(base, "data", "agent-enrol");
   gateway = await startFakeGateway(gwPort);
   origin = `http://localhost:${port}`;
   // The gateway: users, conversations, the admin API. No AI key, no folders.
@@ -145,7 +212,10 @@ beforeAll(async () => {
     OUTPOST_PASSWORD_HASH: await hashPassword(PASSWORD),
     OUTPOST_PORT: String(port),
     OUTPOST_AGENT_PORT: String(agentPort),
-    OUTPOST_AGENT_TOKEN: linkToken,
+    // No server enrolled at first start: the gateway leaves a one-time code here for the local agent.
+    OUTPOST_AGENT_ENROL_FILE: enrolFile,
+    OUTPOST_LINK_GRACE_MS: "3000",
+    OUTPOST_LINK_HEARTBEAT_MS: "1000",
     OUTPOST_WEB_DIR: path.join(base, "no-web"),
     OUTPOST_WS_HEARTBEAT_MS: "300",
   };
@@ -160,8 +230,13 @@ beforeAll(async () => {
     OUTPOST_AGENT_AUDIT_LOG: agentAudit,
     OUTPOST_AGENT_DB: path.join(base, "agent-data", "agent.db"),
     OUTPOST_SNAPSHOTS_DIR: path.join(base, "agent-data", "snapshots"),
-    OUTPOST_GATEWAY_LINK: `ws://127.0.0.1:${agentPort}/agent`,
-    OUTPOST_AGENT_TOKEN: linkToken,
+    OUTPOST_GATEWAY_LINK: `wss://localhost:${proxy.port}/agent`,
+    OUTPOST_AGENT_ENROL_FILE: enrolFile,
+    OUTPOST_AGENT_IDENTITY_DIR: path.join(base, "agent-data", "identity"),
+    OUTPOST_LINK_GRACE_MS: "3000",
+    OUTPOST_LINK_HEARTBEAT_MS: "1000",
+    // Renew at every connection, so renewal and switching certificates are always exercised.
+    OUTPOST_RENEW_BEFORE_HOURS: "100000",
     OUTPOST_RECONNECT_MAX_MS: "500",
     // The repository's own mcp.json (the Git server), so the policy tested is the real one.
     OUTPOST_MCP_CONFIG: path.join(serverDir, "..", "..", "mcp.json"),
@@ -172,6 +247,7 @@ beforeAll(async () => {
 afterAll(async () => {
   server?.kill();
   agent?.kill();
+  proxy?.close();
   await new Promise((r) => gateway?.close(r));
   await new Promise((r) => setTimeout(r, 300));
   fs.rmSync(base, { recursive: true, force: true });
@@ -570,16 +646,54 @@ describe("Outpost server end to end", () => {
     t.ws.close();
   });
 
-  it("refuses an agent without the link token", async () => {
-    const status = await new Promise<number>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${agentPort}/agent`, { headers: { authorization: "Bearer wrong" } });
-      ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
-      ws.on("open", () => resolve(101));
-      ws.on("error", () => undefined);
-    });
-    expect(status).toBe(401);
+  it("refuses an agent without a certificate from this gateway's CA", async () => {
+    const { generateKeyPairSync } = await import("node:crypto");
+    const { issue } = await import("../src/link/x509.js");
+    const kp = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const now = Date.now();
+    const self = { name: "Not Outpost", key: kp.privateKey, publicKey: kp.publicKey };
+    const foreign = issue({ subject: "intruder", publicKey: kp.publicKey, notBefore: new Date(now - 60_000), notAfter: new Date(now + 3600_000), issuer: self, kind: "client" });
+    const tryLink = (opts: object) =>
+      new Promise<number>((resolve) => {
+        const ws = new WebSocket(`wss://127.0.0.1:${agentPort}/agent`, { rejectUnauthorized: false, ...opts });
+        ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        ws.on("open", () => resolve(101));
+        ws.on("error", () => resolve(-1));
+      });
+    expect(await tryLink({})).toBe(401);
+    expect(await tryLink({ key: kp.privateKey.export({ type: "pkcs8", format: "pem" }), cert: foreign.pem })).toBe(401);
+    // Plain ws:// gets nowhere either.
+    expect(await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${agentPort}/agent`);
+      ws.on("open", () => resolve("open"));
+      ws.on("error", () => resolve("refused"));
+      ws.on("unexpected-response", () => resolve("refused"));
+    })).toBe("refused");
     const lines = fs.readFileSync(audit, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    expect(lines.filter((l) => l.type === "agent_refused").at(-1)).toMatchObject({ reason: "token" });
+    const refused = lines.filter((l) => l.type === "agent_refused").map((l) => l.reason);
+    expect(refused).toContain("no certificate");
+    expect(refused).toContain("certificate not from this gateway");
+  });
+
+  it("a dropped link resumes: an approval given while it was down still runs", async () => {
+    const s = openSocket(cookie);
+    await openConversation(s, firstId);
+    const mark = s.inbox.length;
+    await s.send({ type: "instruction", text: "Write a file named Resumed", mode: "ask" });
+    const approval = await s.next((m) => m.type === "approval_request", mark);
+
+    proxy.cut();
+    await s.next((m) => m.type === "gateway" && !m.status.usable, mark);
+    await s.send({ type: "approval", id: approval.id, approved: true });
+    // The agent dials again within the grace period; the answer reaches it and the instruction finishes.
+    const reply = await s.next((m) => m.type === "reply", mark);
+    expect(reply).toMatchObject({ status: "finished" });
+    expect(fs.readFileSync(path.join(root, "Resumed.md"), "utf8")).toBe("hello from Resumed");
+    const lines = fs.readFileSync(audit, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines.some((l) => l.type === "agent_resumed")).toBe(true);
+    // The certificate was renewed on connecting, and the new one is what it came back with.
+    expect(lines.some((l) => l.type === "agent_renewed")).toBe(true);
+    s.ws.close();
   });
 
   it("losing the agent stops a running instruction and makes workspaces unavailable until it is back", async () => {
@@ -589,9 +703,8 @@ describe("Outpost server end to end", () => {
     await s.send({ type: "instruction", text: "Write a file named Orphan", mode: "ask" });
     const approval = await s.next((m) => m.type === "approval_request", mark);
 
-    const exited = new Promise((r) => agent.once("exit", r));
-    agent.kill();
-    await exited;
+    await killAgent();
+    // After the grace period, the instruction stops.
     const reply = await s.next((m) => m.type === "reply", mark);
     expect(reply).toMatchObject({ status: "stopped", text: expect.stringMatching(/Lost the connection to the server's agent/) });
     expect((await s.next((m) => m.type === "approval_closed" && m.id === approval.id, mark)).outcome).toBe("stopped");
@@ -607,13 +720,74 @@ describe("Outpost server end to end", () => {
     expect(fs.existsSync(path.join(root, "Orphan.md"))).toBe(false);
 
     // It dials back in on its own; everything works again.
-    agentLog = "";
-    agent = spawn(process.execPath, ["dist/main.js"], { cwd: agentDir, env: agentEnv, stdio: ["ignore", "pipe", "pipe"] });
-    agent.stdout!.on("data", (d: Buffer) => (agentLog += d.toString()));
-    agent.stderr!.on("data", (d: Buffer) => (agentLog += d.toString()));
+    spawnAgent();
     await s.next((m) => m.type === "workspaces" && m.items.some((w: any) => w.id === 1 && w.available), mark);
     expect((await api("GET", "/api/workspaces/1/files", cookie)).status).toBe(200);
     s.ws.close();
+  });
+
+  it("enrolment codes are shown once, checked against the CA, used once; revoking cuts the server off", async () => {
+    const before = await (await api("GET", "/api/admin/agents", cookie)).json();
+    expect(before.items).toEqual([expect.objectContaining({ name: "This computer", status: "active", connected: true })]);
+    expect(JSON.stringify(before)).not.toMatch(/serial/i);
+    expect(fs.existsSync(agentEnv.OUTPOST_AGENT_ENROL_FILE!)).toBe(false); // used and removed
+
+    expect((await api("POST", "/api/admin/agents", cookie, { name: "Second", confirmPassword: "wrong" })).status).toBe(403);
+    const created = await api("POST", "/api/admin/agents", cookie, { name: "Second", confirmPassword: PASSWORD });
+    expect(created.status).toBe(201);
+    const { code } = await created.json();
+    expect(code).toMatch(/^outpost1\./);
+
+    // Already enrolled: refused without --replace.
+    expect((await agentCli(["enrol", code])).out).toMatch(/Already enrolled/);
+    // A code whose CA fingerprint doesn't match the gateway: refused before the code is sent, so it still works after.
+    const { decodeEnrolment, encodeEnrolment } = await import("@outpost/shared");
+    const real = decodeEnrolment(code)!;
+    const forged = encodeEnrolment({ ...real, ca: real.ca.replace(/^../, real.ca.startsWith("00") ? "11" : "00") });
+    const dir2 = path.join(base, "agent-data", "identity-2");
+    const env2 = { ...agentEnv, OUTPOST_AGENT_IDENTITY_DIR: dir2 };
+    const bad = await agentCli(["enrol", forged], env2);
+    expect(bad.code).not.toBe(0);
+    expect(bad.out).toMatch(/Not sending the code: its CA is not the one in the code/);
+
+    const s = openSocket(cookie);
+    await s.next((m) => m.type === "hello", 0);
+    const mark = s.inbox.length;
+    const ok = await agentCli(["enrol", code], env2);
+    expect(ok.out).toMatch(/Enrolled as "Second"/);
+    expect((await agentCli(["enrol", code, "--replace"], env2)).out).toMatch(/unknown, used or expired/);
+
+    // One server for now: the new one replaced the running agent, which is cut off at once.
+    await s.next((m) => m.type === "workspaces" && m.items.every((w: any) => !w.available), mark);
+    const after = await (await api("GET", "/api/admin/agents", cookie)).json();
+    expect(after.items.find((a: any) => a.name === "This computer")).toMatchObject({ status: "revoked", connected: false });
+    expect(after.items.find((a: any) => a.name === "Second")).toMatchObject({ status: "active" });
+    await until(() => /ended this agent's access|refused this agent's certificate/.test(agentLog));
+
+    // The new identity connects.
+    await killAgent();
+    agentEnv = env2;
+    spawnAgent();
+    await s.next((m) => m.type === "workspaces" && m.items.some((w: any) => w.id === 1 && w.available), mark);
+
+    // An admin revokes it: cut off at once, and its certificate no longer gets in.
+    const second = after.items.find((a: any) => a.name === "Second");
+    expect((await api("POST", `/api/admin/agents/${second.id}/revoke`, cookie, { confirmPassword: "wrong" })).status).toBe(403);
+    const m2 = s.inbox.length;
+    expect((await api("POST", `/api/admin/agents/${second.id}/revoke`, cookie, { confirmPassword: PASSWORD })).status).toBe(201);
+    await s.next((m) => m.type === "workspaces" && m.items.every((w: any) => !w.available), m2);
+
+    // Enrol again with a fresh code (replacing the revoked identity) and carry on.
+    await killAgent();
+    const again = await (await api("POST", "/api/admin/agents", cookie, { name: "This computer", confirmPassword: PASSWORD })).json();
+    expect((await agentCli(["enrol", again.code, "--replace"])).out).toMatch(/Enrolled/);
+    spawnAgent();
+    await s.next((m) => m.type === "workspaces" && m.items.some((w: any) => w.id === 1 && w.available), m2);
+    s.ws.close();
+
+    const lines = fs.readFileSync(audit, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    for (const t of ["agent_enrolled", "agent_enrol_refused", "admin_agent_code_created", "admin_agent_revoked"]) expect(lines.map((l) => l.type)).toContain(t);
+    expect(JSON.stringify(lines)).not.toContain(real.code); // codes are never logged
   });
 
   it("renames, exports and deletes a conversation", async () => {

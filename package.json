@@ -10,6 +10,7 @@
     "start": "node scripts/start.mjs",
     "start:gateway": "pnpm --filter @outpost/gateway start",
     "start:agent": "pnpm --filter @outpost/agent-app start",
+    "enrol": "node apps/agent/dist/main.js enrol",
     "hash-password": "pnpm --filter @outpost/gateway hash-password",
     "test": "pnpm -r build && pnpm -r test",
     "typecheck": "pnpm -r typecheck",

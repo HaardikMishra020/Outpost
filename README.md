@@ -16,11 +16,16 @@ An agent that lives on a server, takes plain-language instructions from a browse
 
 ## Gateway and agent
 
-Outpost is two programs. The **gateway** is what browsers talk to. The **agent** runs on the server whose files change; it opens one WebSocket out to the gateway (`ws://127.0.0.1:3001/agent` by default) and keeps it open, reconnecting by itself. Only fixed messages cross that link: start an instruction, a change of permission mode, an approval's answer, stop, and requests for information (workspace checks, the file browser, the tool list, undo). There is no message that runs a command.
+Outpost is two programs. The **gateway** is what browsers talk to. The **agent** runs on the server whose files change; it opens one WebSocket out to the gateway (`wss://localhost:3001/agent` by default) and keeps it open, reconnecting by itself. Only fixed messages cross that link: start an instruction, a change of permission mode, an approval's answer, stop, and requests for information (workspace checks, the file browser, the tool list, undo). There is no message that runs a command.
 
-The agent has the final say. It checks every workspace the gateway sends against its own limits (its roots, file types and MCP servers), applies the permission mode to every change, and keeps the changes and snapshots for undo. If the link drops, running instructions stop and every workspace shows as unavailable until the agent is back.
+The agent has the final say. It checks every workspace the gateway sends against its own limits (its roots, file types and MCP servers), applies the permission mode to every change, and keeps the changes and snapshots for undo. ### The link
 
-Until mutual TLS comes in (plan step 3), the agent proves itself with a shared token. On one machine nothing needs setting: the gateway writes a random token to `data/agent-token` and the agent reads it. Across machines, set the same `OUTPOST_AGENT_TOKEN` on both.
+- **Mutual TLS 1.3.** On its first start the gateway makes its own private CA (`data/ca`, key mode 0600, valid 10 years) and a 90-day certificate for the agent port, renewed by itself. The agent trusts only that CA, and shows a certificate the CA issued to it. Plain `ws://`, a certificate from anywhere else, or a revoked one is refused and audited.
+- **Enrolment.** The admin page's **Server** card makes a one-time code (it works once, for 60 minutes, and is stored only as a hash). On the server: `pnpm enrol <code>` (or `OUTPOST_ENROL=<code>` before the first start). The code carries the gateway's address and its CA's fingerprint: the agent checks the gateway shows a certificate from that CA *before* it sends the code. The agent makes its P-256 key itself; the key never leaves the server (`data/identity/identity.json`, mode 0600). On one machine nothing is needed: with no server enrolled, the gateway leaves a code in `data/agent-enrol` and the local agent uses it and deletes it.
+- **One server for now:** enrolling a new one revokes the old one.
+- **Renewal and revocation.** Certificates last 30 days; with under 10 days left the agent makes a new key and gets a new certificate over the link, and the old one stops working once the new one is used. **Revoke** on the Server card cuts the server off at once; it must be enrolled again with a new code.
+- **Resume.** Messages are numbered and acknowledged. If the link drops (a network blip; a gateway restart starts a new session instead), the agent dials again and both sides resend what the other missed; running instructions and their approvals carry on. After 30 seconds without it, running instructions stop and every workspace shows as unavailable until the agent is back. Each side pings every 15 seconds to notice a dead link.
+- **Limits.** Messages per second on both sides, 4 instructions at once per server, 8 KB enrolment requests and 10 tries per address per 15 minutes, and a cap on what may wait to be resent.
 
 ## Set up
 
@@ -46,7 +51,7 @@ pnpm build
 pnpm start
 ```
 
-Then open http://localhost:3000. `pnpm start` runs both; `pnpm start:gateway` and `pnpm start:agent` run one each (on separate machines, set `OUTPOST_GATEWAY_LINK` on the agent). The admin page's Workspaces card shows whether the agent is connected.
+Then open http://localhost:3000. `pnpm start` runs both; `pnpm start:gateway` and `pnpm start:agent` run one each (on separate machines, enrol the agent with a code from the admin page's Server card and set `OUTPOST_AGENT_PUBLIC_URL` on the gateway to the address agents use). The admin page's Workspaces card shows whether the agent is connected.
 
 ## Use
 
@@ -239,7 +244,7 @@ mkdir outpost-src && tar -xzf outpost.tar.gz -C outpost-src && cd outpost-src &&
 | --- | --- | --- |
 | `/opt/outpost` | The code, built as the `outpost` user and installed read-only | root |
 | `/etc/outpost/outpost.env` | Settings and the gateway key (mode 0640) | root, readable by outpost |
-| `/var/lib/outpost` | The gateway's and the agent's databases, undo snapshots and the link token | outpost |
+| `/var/lib/outpost` | The gateway's and the agent's databases, undo snapshots, the gateway's private CA (`ca/`) and the agent's key and certificate (`identity/`) | outpost |
 | `/var/log/outpost` | Both audit logs | outpost |
 | `/srv/outpost` | The workspace root; `/srv/outpost/main` is the first workspace | outpost |
 
@@ -313,7 +318,7 @@ docker run --rm outpost-linux-check
   - the role and disabled state are read again on every request, so changes take effect at once. Disabling a user or resetting their password closes their open tabs.
 - **Every state-changing `/api` request** must come from the app's own address (`Origin` check), on top of `SameSite=Strict`.
 - **Roles are checked on the server** for every admin route, never only in the page. A user asking for someone else's conversation gets "not found".
-- **Gateway and agent:** the gateway holds no AI key and never touches workspace files. The agent connects out to it with a token compared in constant time (mutual TLS in step 3), accepts only the fixed link messages, validated with zod, and checks every workspace, mode and change itself. A wrong token is refused and logged.
+- **Gateway and agent:** the gateway holds no AI key and never touches workspace files. The agent connects out to it over mutual TLS 1.3 with certificates from the gateway's own CA (enrolled with a one-time code it checks against the CA's fingerprint, renewed automatically, revocable from the admin page), accepts only the fixed numbered link messages, validated with zod, and checks every workspace, mode and change itself. While both run on one machine as one user, the agent could read the CA key; step 8 puts them on separate machines.
 - **Database:** `data/outpost.db` (gateway) and `data/agent.db` (agent) must be outside every workspace root (checked at start-up). Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.
@@ -335,8 +340,8 @@ pnpm test
 This runs:
 
 - 116 tests of the agent library (`packages/agent`): 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed.
-- 23 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, and 10 that run undo against real git in a temp folder.
-- 82 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway, with a gateway restart in the middle, the agent dropping out and coming back, and a wrong link token. No key is needed.
+- 25 agent app tests (`apps/agent`): workspace checks, the file browser's reads, the permission mode, the agent's saved identity, and 10 that run undo against real git in a temp folder.
+- 91 gateway tests (`apps/gateway`): 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA. No key is needed.
 
 Tests use temporary databases, never the ones in `data/`.
 

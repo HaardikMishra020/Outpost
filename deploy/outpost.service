@@ -16,7 +16,8 @@ Environment=NODE_ENV=production
 Environment=OUTPOST_ENV_FILE=/etc/outpost/outpost.env
 Environment=OUTPOST_DB=/var/lib/outpost/outpost.db
 Environment=OUTPOST_AUDIT_LOG=/var/log/outpost/audit.jsonl
-Environment=OUTPOST_AGENT_TOKEN_FILE=/var/lib/outpost/agent-token
+Environment=OUTPOST_CA_DIR=/var/lib/outpost/ca
+Environment=OUTPOST_AGENT_ENROL_FILE=/var/lib/outpost/agent-enrol
 ExecStart=@NODE@ /opt/outpost/apps/gateway/dist/main.js
 Restart=on-failure
 RestartSec=5

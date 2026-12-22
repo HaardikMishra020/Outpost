@@ -97,6 +97,27 @@ const MIGRATIONS: string[] = [
   ALTER TABLE conversations ADD COLUMN auto_until TEXT;
   ALTER TABLE conversations ADD COLUMN auto_return TEXT;
   `,
+  // 8: enrolled servers (agents) and their one-time enrolment codes (hashes only)
+  `
+  CREATE TABLE agents (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('pending', 'active', 'revoked')),
+    cert_serial   TEXT,
+    prev_serial   TEXT,
+    cert_expires  TEXT,
+    created_at    TEXT NOT NULL,
+    enrolled_at   TEXT,
+    last_seen     TEXT,
+    revoked_at    TEXT
+  );
+  CREATE TABLE enrol_codes (
+    code_hash  TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    used_at    TEXT
+  );
+  `,
 ];
 
 export class Database {

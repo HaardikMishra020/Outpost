@@ -1,17 +1,27 @@
 /**
  * Messages between the central gateway and an agent, over one WebSocket that
- * the agent opens (it listens on no port). Both sides validate the envelope
- * with these schemas; each request handler validates its own params.
+ * the agent opens (it listens on no port), with mutual TLS: the agent's
+ * certificate comes from the gateway's private CA at enrolment. Both sides
+ * validate every frame with these schemas; each request handler validates
+ * its own params.
  *
  * Only these fixed message types exist: there is no "run this command"
  * message. The agent decides what its tools may do; the gateway only starts
  * tasks, passes answers along and asks for information.
+ *
+ * Frames: the agent opens with `hello`, the gateway answers `welcome`. After
+ * that every message travels in a numbered `msg` frame that also acknowledges
+ * what was received; `ack` frames acknowledge without a message. After a short
+ * drop, both sides resend what the other has not acknowledged and running
+ * instructions go on (see LinkPeer).
  */
 import { z } from "zod";
 import type { ApprovalPreview, GatewayStatus, ModelName, ServerMessage } from "./index.js";
 import { MAX_MODES, PERMISSION_MODES } from "./modes.js";
 
 export const AGENT_LINK_PATH = "/agent";
+/** Where an agent with an enrolment code asks for its certificate (same port, no client certificate). */
+export const AGENT_ENROL_PATH = "/enrol";
 /** Big enough for a conversation's history; far below anything that would hurt. */
 export const MAX_LINK_MESSAGE_BYTES = 16 * 1024 * 1024;
 
@@ -69,6 +79,8 @@ export const GatewayToAgent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task_mode"), taskId: z.string().max(64), mode: ModeState }),
   z.object({ type: z.literal("task_approval"), taskId: z.string().max(64), requestId: z.string().max(64), outcome: z.enum(APPROVAL_OUTCOMES) }),
   z.object({ type: z.literal("task_stop"), taskId: z.string().max(64) }),
+  /** The answer to the agent's renew: a new certificate for its new key. */
+  z.object({ type: z.literal("renewed"), id: z.string().max(64), ok: z.boolean(), cert: z.string().max(8_000).optional(), message: z.string().max(500).optional() }),
 ]);
 export type GatewayToAgent = z.infer<typeof GatewayToAgent>;
 
@@ -93,12 +105,11 @@ export type TaskEvent =
     };
 
 export const AgentToGateway = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("hello"),
-    version: z.string().max(40),
-    /** OUTPOST_ALLOWED_ROOT on the agent: becomes the first workspace when the gateway has none. */
-    firstWorkspace: z.object({ name: z.string().max(100), path: z.string().max(1024) }).nullable(),
-  }),
+  /**
+   * Its certificate is getting old: a new one for a new key pair made on the agent. `proof` is the
+   * new key's signature over renewProofText(agentId, publicKey), so the key is really held.
+   */
+  z.object({ type: z.literal("renew"), id: z.string().max(64), publicKey: z.string().max(1_000), proof: z.string().max(400) }),
   z.object({ type: z.literal("ai_status"), status: z.custom<GatewayStatus>(), keyModels: z.custom<ModelName[] | null>() }),
   /** ok: result; not ok: an HTTP-like status and a message for the person. */
   z.object({
@@ -112,3 +123,65 @@ export const AgentToGateway = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task_event"), taskId: z.string().max(64), event: z.custom<TaskEvent>((v) => typeof v === "object" && v !== null) }),
 ]);
 export type AgentToGateway = z.infer<typeof AgentToGateway>;
+
+// ---------- frames ----------
+
+const Seq = z.number().int().nonnegative();
+
+export const AgentHello = z.object({
+  t: z.literal("hello"),
+  version: z.string().max(40),
+  /** The session to resume after a drop, and how many of its messages arrived; null for a fresh start. */
+  session: z.string().max(64).nullable(),
+  received: Seq,
+  /** OUTPOST_ALLOWED_ROOT on the agent: becomes the first workspace when the gateway has none. */
+  firstWorkspace: z.object({ name: z.string().max(100), path: z.string().max(1024) }).nullable(),
+});
+export type AgentHello = z.infer<typeof AgentHello>;
+
+/** resumed: unacknowledged messages follow and running instructions go on. Not resumed: start over. */
+export const GatewayWelcome = z.object({ t: z.literal("welcome"), session: z.string().max(64), resumed: z.boolean(), received: Seq });
+
+const ack = z.object({ t: z.literal("ack"), ack: Seq });
+
+export const AgentFrame = z.discriminatedUnion("t", [AgentHello, ack, z.object({ t: z.literal("msg"), seq: Seq, ack: Seq, msg: AgentToGateway })]);
+export type AgentFrame = z.infer<typeof AgentFrame>;
+export const GatewayFrame = z.discriminatedUnion("t", [GatewayWelcome, ack, z.object({ t: z.literal("msg"), seq: Seq, ack: Seq, msg: GatewayToAgent })]);
+export type GatewayFrame = z.infer<typeof GatewayFrame>;
+
+// ---------- enrolment ----------
+
+/** What the admin page hands out: where the gateway is, the one-time code, and its CA's fingerprint to trust. */
+export type EnrolmentCode = { url: string; code: string; ca: string };
+
+const ENROL_PREFIX = "outpost1.";
+
+export function encodeEnrolment(e: EnrolmentCode): string {
+  const json = JSON.stringify({ u: e.url, c: e.code, f: e.ca });
+  return ENROL_PREFIX + btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function decodeEnrolment(text: string): EnrolmentCode | null {
+  const t = text.trim();
+  if (!t.startsWith(ENROL_PREFIX) || t.length > 1_000) return null;
+  try {
+    const raw = JSON.parse(atob(t.slice(ENROL_PREFIX.length).replace(/-/g, "+").replace(/_/g, "/")));
+    const parsed = z.object({ u: z.string().regex(/^wss:\/\//).max(300), c: z.string().min(20).max(100), f: z.string().regex(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/) }).safeParse(raw);
+    return parsed.success ? { url: parsed.data.u, code: parsed.data.c, ca: parsed.data.f } : null;
+  } catch {
+    return null;
+  }
+}
+
+export const EnrolRequest = z.object({
+  code: z.string().min(20).max(100),
+  /** The agent's new public key (SPKI PEM, P-256); the private key never leaves the server. */
+  publicKey: z.string().max(1_000),
+  /** Signature by that key over enrolProofText(code, publicKey). */
+  proof: z.string().max(400),
+});
+export type EnrolRequest = z.infer<typeof EnrolRequest>;
+export type EnrolResponse = { agentId: string; name: string; cert: string; ca: string; url: string };
+
+export const enrolProofText = (code: string, publicKey: string) => `outpost-enrol\n${code}\n${publicKey}`;
+export const renewProofText = (agentId: string, publicKey: string) => `outpost-renew\n${agentId}\n${publicKey}`;

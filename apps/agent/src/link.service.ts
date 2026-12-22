@@ -2,26 +2,32 @@
  * The agent's only connection: a WebSocket it opens to the gateway and keeps
  * open, reconnecting with growing waits. Nothing connects in to this server.
  *
- * Until mutual TLS (step 3), the agent proves who it is with a shared token.
- * Every message from the gateway is validated; requests are answered with a
- * result or an error with a message for the person.
+ * Mutual TLS 1.3: the agent trusts only the gateway's private CA (from
+ * enrolment) and shows its own certificate. Every frame from the gateway is
+ * validated. Messages are numbered and acknowledged (LinkPeer): after a short
+ * drop the agent resumes its session, gets what it missed, and running
+ * instructions go on; after linkGraceMs they stop. The certificate renews
+ * itself over the link well before it runs out.
  */
+import fs from "node:fs";
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
 import { DEFAULT_DELETE_MAX_FILES, deleteTool, type AgentTool } from "@outpost/agent";
-import { GatewayToAgent, MAX_LINK_MESSAGE_BYTES, type AgentToGateway } from "@outpost/shared";
+import { GatewayFrame, LinkPeer, MAX_LINK_MESSAGE_BYTES, type AgentFrame, type AgentToGateway, type GatewayToAgent } from "@outpost/shared";
+import type { KeyObject } from "node:crypto";
 import WebSocket from "ws";
 import { z } from "zod";
 import { AiStatusService } from "./ai-status.service.js";
 import { AuditService } from "./audit.service.js";
-import { CONFIG, readToken, type AgentConfig } from "./config.js";
+import { CONFIG, type AgentConfig } from "./config.js";
 import { AgentStore } from "./db/store.js";
 import { listFiles, readFile } from "./files.js";
+import { certExpiry, enrol, loadIdentity, renewKey, saveIdentity, withNewCert, type Identity } from "./identity.js";
 import { SnapshotsService, UndoError } from "./snapshots.service.js";
 import { TasksService } from "./tasks.service.js";
 import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WorkspaceError, WorkspacesService } from "./workspaces.service.js";
 
-export const AGENT_VERSION = "0.3.0";
+export const AGENT_VERSION = "0.4.0";
 
 const PARTWAY = "The undo failed partway, so some files may already be back. Check the files before trying again.";
 
@@ -44,6 +50,10 @@ const CheckParams = z.object({
 });
 const UndoParams = z.object({ changeId: z.string().uuid(), conversationId: z.string().max(64) });
 
+/** Frames from the gateway: a burst of this many, refilled at this rate per second. */
+const RATE_BURST = 500;
+const RATE_PER_S = 200;
+
 @Injectable()
 export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger("Link");
@@ -51,7 +61,18 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
   private stopping = false;
   private wait = 1_000;
   private retryTimer?: NodeJS.Timeout;
+  private heartbeat?: NodeJS.Timeout;
   private connectedOnce = false;
+  private identity: Identity | null = null;
+  /** The session to resume after a drop, and its numbered messages. */
+  private sessionId: string | null = null;
+  private peer = new LinkPeer<AgentToGateway>();
+  private welcomed = false;
+  private grace?: NodeJS.Timeout;
+  private ackTimer?: NodeJS.Timeout;
+  private waitingNotice = false;
+  /** A renewal in flight: the new key, until its certificate arrives. */
+  private renewing: { id: string; key: KeyObject } | null = null;
 
   constructor(
     @Inject(CONFIG) private readonly cfg: AgentConfig,
@@ -65,73 +86,231 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
 
   onApplicationBootstrap() {
     this.aiStatus.onChange(() => this.sendStatus());
-    this.connect();
+    void this.connect();
   }
 
   onModuleDestroy() {
     this.stopping = true;
     clearTimeout(this.retryTimer);
+    clearTimeout(this.grace);
+    clearInterval(this.heartbeat);
     this.tasks.stopAll();
     this.ws?.close(1001, "agent stopping");
   }
 
-  private connect() {
-    if (this.stopping) return;
-    const token = readToken(this.cfg);
-    if (!token) {
-      this.logger.warn(`No link token yet (OUTPOST_AGENT_TOKEN, or ${this.cfg.tokenFile} written by the gateway); trying again.`);
-      return this.retry();
+  /** Our identity, enrolling first if a code is waiting (from the environment or a local gateway). */
+  private async ensureIdentity(): Promise<Identity | null> {
+    if (this.identity) return this.identity;
+    this.identity = loadIdentity(this.cfg.identityDir);
+    if (this.identity) return this.identity;
+    const fromFile = fs.existsSync(this.cfg.localEnrolFile) ? fs.readFileSync(this.cfg.localEnrolFile, "utf8").trim() : null;
+    const code = this.cfg.enrolCode ?? fromFile;
+    if (!code) {
+      if (!this.waitingNotice) this.logger.warn("Not enrolled yet. Get a code on the gateway's admin page, then run: pnpm enrol <code>");
+      this.waitingNotice = true;
+      return null;
     }
-    const ws = new WebSocket(this.cfg.gatewayLink, { headers: { authorization: `Bearer ${token}` }, maxPayload: MAX_LINK_MESSAGE_BYTES });
+    try {
+      const id = await enrol(code);
+      saveIdentity(this.cfg.identityDir, id);
+      if (fromFile && code === fromFile) fs.rmSync(this.cfg.localEnrolFile, { force: true });
+      this.logger.log(`Enrolled as "${id.name}"; certificate valid until ${certExpiry(id).toISOString().slice(0, 10)}.`);
+      this.audit.record("enrolled", { agent: id.agentId, name: id.name, gateway: id.url });
+      this.identity = id;
+      return id;
+    } catch (err) {
+      this.logger.warn(`Enrolment failed: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  private async connect() {
+    if (this.stopping) return;
+    const id = await this.ensureIdentity();
+    if (!id) return this.retry();
+    const url = this.cfg.gatewayLink ?? id.url;
+    const ws = new WebSocket(url, {
+      key: id.key,
+      cert: id.cert,
+      ca: [id.ca],
+      minVersion: "TLSv1.3",
+      maxPayload: MAX_LINK_MESSAGE_BYTES,
+      handshakeTimeout: 15_000,
+    });
     this.ws = ws;
+    this.welcomed = false;
+    let tokens = RATE_BURST;
+    let last = Date.now();
+
     ws.on("open", () => {
-      this.wait = 1_000;
-      this.logger.log(`Connected to the gateway at ${this.cfg.gatewayLink}`);
-      this.audit.record("link_connected", { gateway: this.cfg.gatewayLink });
       this.connectedOnce = true;
-      this.send({
-        type: "hello",
+      this.frame(ws, {
+        t: "hello",
         version: AGENT_VERSION,
+        session: this.sessionId,
+        received: this.peer.received,
         firstWorkspace: this.cfg.firstWorkspace ? { name: this.cfg.firstWorkspace.split(/[\\/]/).pop() || "Workspace", path: this.cfg.firstWorkspace } : null,
       });
-      this.sendStatus();
+      // No answer to a ping: the link is dead; drop it and dial again.
+      let answered = true;
+      clearInterval(this.heartbeat);
+      this.heartbeat = setInterval(() => {
+        if (!answered) return ws.terminate();
+        answered = false;
+        ws.once("pong", () => (answered = true));
+        ws.ping();
+      }, this.cfg.linkHeartbeatMs);
     });
     ws.on("message", (data, isBinary) => {
-      let parsed: ReturnType<typeof GatewayToAgent.safeParse>;
+      const now = Date.now();
+      tokens = Math.min(RATE_BURST, tokens + ((now - last) / 1000) * RATE_PER_S);
+      last = now;
+      if (--tokens < 0) return ws.close(4429, "too many messages");
+      let parsed: ReturnType<typeof GatewayFrame.safeParse>;
       try {
-        parsed = GatewayToAgent.safeParse(isBinary ? undefined : JSON.parse(data.toString()));
+        parsed = GatewayFrame.safeParse(isBinary ? undefined : JSON.parse(data.toString()));
       } catch {
-        return this.logger.warn("a message from the gateway was not JSON");
+        return ws.close(4400, "not JSON");
       }
-      if (!parsed.success) return this.logger.warn(`a message from the gateway was not understood: ${parsed.error.issues[0]?.message}`);
-      void this.handle(parsed.data).catch((err) => this.logger.warn(`message failed: ${String(err)}`));
+      if (!parsed.success) {
+        this.logger.warn(`a frame from the gateway was not understood: ${parsed.error.issues[0]?.message}`);
+        return ws.close(4400, "not understood");
+      }
+      const frame = parsed.data;
+      try {
+        if (frame.t === "welcome") return this.welcome(ws, frame);
+        if (!this.welcomed) return ws.close(4400, "welcome first");
+        if (frame.t === "ack") return this.peer.acknowledge(frame.ack);
+        if (!this.peer.receive(frame.seq, frame.ack)) return;
+      } catch (err) {
+        this.logger.warn(`link out of step: ${String(err)}`);
+        return ws.close(4400, "out of step");
+      }
+      this.scheduleAck(ws);
+      void this.handle(frame.msg).catch((err) => this.logger.warn(`message failed: ${String(err)}`));
     });
     ws.on("unexpected-response", (_req, res) => {
-      this.logger.warn(`The gateway refused the link (${res.statusCode}). Check OUTPOST_AGENT_TOKEN on both sides.`);
+      this.logger.warn(
+        res.statusCode === 401
+          ? "The gateway refused this agent's certificate (revoked, or enrolled again elsewhere). Enrol again with a new code: pnpm enrol <code>"
+          : `The gateway refused the link (${res.statusCode}).`,
+      );
     });
     ws.on("error", (err) => {
-      if (!this.connectedOnce) this.logger.warn(`Gateway not reachable yet (${err.message}).`);
+      if (!this.connectedOnce || this.wait <= 1_000) this.logger.warn(`Gateway not reachable (${err.message}).`);
     });
-    ws.on("close", () => {
+    ws.on("close", (code, reason) => {
+      clearInterval(this.heartbeat);
       if (this.ws !== ws) return;
       this.ws = null;
-      if (this.tasks.count) this.logger.warn("Lost the gateway; stopping running instructions.");
-      this.tasks.stopAll();
-      if (this.connectedOnce) this.audit.record("link_lost", {});
+      if (code === 4403) {
+        this.logger.warn(`The gateway ended this agent's access: ${reason.toString() || "revoked"}. Enrol again with a new code.`);
+        this.endSession();
+      }
+      if (this.welcomed) {
+        this.audit.record("link_lost", { code });
+        this.logger.warn(`Lost the gateway; running instructions wait ${this.cfg.linkGraceMs / 1000}s for it to come back.`);
+        clearTimeout(this.grace);
+        this.grace = setTimeout(() => this.endSession(), this.cfg.linkGraceMs);
+      }
+      this.welcomed = false;
+      this.renewing = null;
       this.retry();
     });
+  }
+
+  /** The gateway's answer to hello: resume (send what it missed) or start over. */
+  private welcome(ws: WebSocket, w: Extract<GatewayFrame, { t: "welcome" }>) {
+    const resend = w.resumed && w.session === this.sessionId ? this.peer.resume(w.received) : null;
+    clearTimeout(this.grace);
+    if (resend) {
+      for (const f of resend) this.frame(ws, { t: "msg", ...f });
+      this.logger.log(`Back with the gateway; resumed (${resend.length} message(s) sent again).`);
+      this.audit.record("link_resumed", { resent: resend.length });
+    } else {
+      if (this.sessionId) this.endSession();
+      this.sessionId = w.session;
+      this.peer = new LinkPeer();
+      this.logger.log(`Connected to the gateway at ${this.cfg.gatewayLink ?? this.identity!.url}`);
+      this.audit.record("link_connected", { gateway: this.cfg.gatewayLink ?? this.identity!.url });
+    }
+    this.welcomed = true;
+    this.wait = 1_000;
+    this.sendStatus();
+    this.maybeRenew();
+  }
+
+  /** The session is over: instructions that ran in it stop, and nothing more is reported for them. */
+  private endSession() {
+    clearTimeout(this.grace);
+    if (this.tasks.count) this.logger.warn("The gateway did not come back in time; stopping running instructions.");
+    this.tasks.stopAll();
+    this.sessionId = null;
+    this.peer = new LinkPeer();
+  }
+
+  /** Ask for a new certificate once the current one is getting old (one try per connection). */
+  private maybeRenew() {
+    const id = this.identity;
+    if (!id || this.renewing) return;
+    const left = certExpiry(id).getTime() - Date.now();
+    if (left > this.cfg.renewBeforeHours * 3600_000) return;
+    const { privateKey, publicKey, proof } = renewKey(id.agentId);
+    this.renewing = { id: crypto.randomUUID(), key: privateKey };
+    this.logger.log(`Certificate ends ${certExpiry(id).toISOString().slice(0, 10)}; asking the gateway for a new one.`);
+    this.send({ type: "renew", id: this.renewing.id, publicKey, proof });
+  }
+
+  private renewed(msg: Extract<GatewayToAgent, { type: "renewed" }>) {
+    const r = this.renewing;
+    if (!r || r.id !== msg.id || !this.identity) return;
+    if (!msg.ok || !msg.cert) {
+      this.logger.warn(`The gateway did not renew the certificate: ${msg.message ?? "no reason given"}`);
+      return;
+    }
+    try {
+      const next = withNewCert(this.identity, r.key, msg.cert);
+      saveIdentity(this.cfg.identityDir, next); // checks the certificate is from the CA and for this key
+      this.identity = next;
+      this.audit.record("certificate_renewed", { expires: certExpiry(next).toISOString() });
+      this.logger.log(`New certificate saved, valid until ${certExpiry(next).toISOString().slice(0, 10)}; used from the next connection.`);
+    } catch (err) {
+      this.logger.warn(`The renewed certificate was not usable: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private retry() {
     if (this.stopping) return;
     clearTimeout(this.retryTimer);
     // Not unref'd: waiting for the gateway is what keeps the agent running.
-    this.retryTimer = setTimeout(() => this.connect(), this.wait);
+    this.retryTimer = setTimeout(() => void this.connect(), this.wait);
     this.wait = Math.min(this.wait * 2, this.cfg.maxReconnectMs);
   }
 
+  private frame(ws: WebSocket, f: AgentFrame) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f));
+  }
+
+  /** Acknowledge soon, unless a message going out carries it first. */
+  private scheduleAck(ws: WebSocket) {
+    if (this.ackTimer) return;
+    this.ackTimer = setTimeout(() => {
+      this.ackTimer = undefined;
+      if (this.ws === ws && this.welcomed) this.frame(ws, { t: "ack", ack: this.peer.received });
+    }, 200);
+  }
+
+  /** Into the session: sent now if connected, else when it resumes. */
   private send(msg: AgentToGateway) {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    if (!this.sessionId) return;
+    const f = this.peer.send(msg);
+    if (this.peer.overflowed) {
+      this.logger.warn("Too much waiting for the gateway; ending the session.");
+      this.ws?.close(4413, "too much to resume");
+      this.endSession();
+      return;
+    }
+    if (this.ws && this.welcomed) this.frame(this.ws, { t: "msg", ...f });
   }
 
   private sendStatus() {
@@ -154,9 +333,19 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
           this.send({ type: "response", id: msg.id, ok: false, status, message: known ? (err as Error).message : msg.method === "undo" ? PARTWAY : "The server's agent failed to do that." });
         }
         break;
-      case "task_start":
-        void this.tasks.run(msg, (event) => this.send({ type: "task_event", taskId: msg.taskId, event }));
+      case "task_start": {
+        // Events of a task belong to the session it started in; after a new session they are dropped.
+        const peer = this.peer;
+        const report = (event: Parameters<Parameters<TasksService["run"]>[1]>[0]) => {
+          if (this.peer === peer) this.send({ type: "task_event", taskId: msg.taskId, event });
+        };
+        if (this.tasks.count >= this.cfg.maxTasks) {
+          report({ kind: "done", status: "stopped", text: `This server already runs ${this.cfg.maxTasks} instructions. Try again when one has finished.`, usage: { input: 0, output: 0, cached: 0 } });
+          break;
+        }
+        void this.tasks.run(msg, report);
         break;
+      }
       case "task_mode":
         this.tasks.setMode(msg.taskId, msg.mode);
         break;
@@ -165,6 +354,9 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         break;
       case "task_stop":
         this.tasks.stop(msg.taskId);
+        break;
+      case "renewed":
+        this.renewed(msg);
         break;
     }
   }

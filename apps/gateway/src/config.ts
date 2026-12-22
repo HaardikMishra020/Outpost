@@ -4,6 +4,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { AGENT_LINK_PATH } from "@outpost/shared";
 import { fileURLToPath } from "node:url";
 import type { Model } from "@outpost/agent";
 
@@ -54,10 +55,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     env.OUTPOST_DB?.trim() === ":memory:"
       ? ":memory:"
       : outside("OUTPOST_DB", path.resolve(env.OUTPOST_DB?.trim() || path.join(REPO_ROOT, "data", "outpost.db")));
-  // Agents dial in here. Local only by default; step 3 puts mutual TLS in front of it.
+  // Agents dial in here, with mutual TLS. Local only by default.
   const agentHost = env.OUTPOST_AGENT_HOST?.trim() || "127.0.0.1";
   const agentPort = Number(env.OUTPOST_AGENT_PORT ?? 3001);
   if (agentPort === port) throw new Error("OUTPOST_AGENT_PORT must differ from OUTPOST_PORT.");
+  // The address agents use, as written into enrolment codes and the gateway's certificate.
+  const agentUrl = new URL(env.OUTPOST_AGENT_PUBLIC_URL?.trim() || `wss://localhost:${agentPort}${AGENT_LINK_PATH}`);
+  if (agentUrl.protocol !== "wss:") throw new Error("OUTPOST_AGENT_PUBLIC_URL must start with wss://");
+  const dataDir = dbFile === ":memory:" ? path.join(REPO_ROOT, "data") : path.dirname(dbFile);
+  // The private certificate authority's key. Outside every workspace, like the database.
+  const caDir = outside("OUTPOST_CA_DIR", path.resolve(env.OUTPOST_CA_DIR?.trim() || path.join(dataDir, "ca")));
+  const hours = (name: string, fallback: number) => {
+    const v = Number(env[name] ?? fallback);
+    if (!Number.isFinite(v) || v <= 0) throw new Error(`${name} must be a positive number of hours.`);
+    return v;
+  };
 
   const maxRetentionDays = Number(env.OUTPOST_MAX_RETENTION_DAYS ?? 30);
   if (!Number.isInteger(maxRetentionDays) || maxRetentionDays < 1) throw new Error("OUTPOST_MAX_RETENTION_DAYS must be a whole number of days, 1 or more.");
@@ -68,9 +80,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     model,
     agentHost,
     agentPort,
-    /** The agent's shared secret. Unset: generated once into tokenFile, which an agent on this machine reads. */
-    agentToken: env.OUTPOST_AGENT_TOKEN?.trim() || null,
-    tokenFile: path.resolve(env.OUTPOST_AGENT_TOKEN_FILE?.trim() || path.join(REPO_ROOT, "data", "agent-token")),
+    agentUrl: agentUrl.toString().replace(/\/$/, ""),
+    agentHostname: agentUrl.hostname.replace(/^\[|\]$/g, ""),
+    caDir,
+    /** How long an agent's certificate lasts; it renews itself well before. */
+    agentCertHours: hours("OUTPOST_AGENT_CERT_HOURS", 30 * 24),
+    /** How long an enrolment code can be used. */
+    enrolMinutes: Number(env.OUTPOST_ENROL_MINUTES ?? 60),
+    /**
+     * With the agent listener on this machine only and no server enrolled, a code for "this
+     * computer" is written here (readable by this user only), so a local agent enrols by itself.
+     */
+    localEnrolFile: path.resolve(env.OUTPOST_AGENT_ENROL_FILE?.trim() || path.join(dataDir, "agent-enrol")),
+    /** How long a dropped agent may take to come back before its running instructions stop. */
+    linkGraceMs: Number(env.OUTPOST_LINK_GRACE_MS ?? 30_000),
+    /** How often the gateway pings the agent; one that misses a ping is dropped. */
+    linkHeartbeatMs: Number(env.OUTPOST_LINK_HEARTBEAT_MS ?? 15_000),
     /** How long the gateway waits for the agent to answer a request. */
     agentRequestMs: Number(env.OUTPOST_AGENT_REQUEST_MS ?? 30_000),
     /** Only used to create the first admin when the database has no users yet. */

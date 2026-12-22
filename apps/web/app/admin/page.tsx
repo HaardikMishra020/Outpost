@@ -51,6 +51,20 @@ type Workspaces = {
   suggestions: string[];
 };
 type Pending = { label: string; run: (c: Confirmation) => Promise<unknown> };
+type AgentRecord = {
+  id: string;
+  name: string;
+  status: "pending" | "active" | "revoked";
+  certExpires: string | null;
+  createdAt: string;
+  enrolledAt: string | null;
+  lastSeen: string | null;
+  revokedAt: string | null;
+  codeExpires: string | null;
+  connected: boolean;
+  version: string | null;
+};
+type Agents = { items: AgentRecord[]; url: string };
 
 /**
  * Admin area: users and roles, models, retention. The server checks the role
@@ -61,15 +75,18 @@ export default function AdminPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspaces | null>(null);
+  const [agents, setAgents] = useState<Agents | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
 
   const load = useCallback(async () => {
-    const [u, s, w] = await Promise.all([
+    const [u, s, w, a] = await Promise.all([
       api("GET", "/api/admin/users"),
       api("GET", "/api/admin/settings"),
       api("GET", "/api/admin/workspaces"),
+      api("GET", "/api/admin/agents"),
     ]);
+    setAgents(a as Agents);
     setUsers(u as User[]);
     setSettings(s as Settings);
     setWorkspaces(w as Workspaces);
@@ -122,6 +139,7 @@ export default function AdminPage() {
         </div>
       )}
 
+      {agents && <ServersCard data={agents} confirm={confirm} />}
       <Users users={users} me={me.user} confirm={confirm} />
       {workspaces && <WorkspacesCard data={workspaces} confirm={confirm} />}
       {settings && <SettingsForm settings={settings} confirm={confirm} />}
@@ -145,6 +163,125 @@ export default function AdminPage() {
         />
       )}
     </PageShell>
+  );
+}
+
+const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "—");
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—");
+
+/** The server whose agent may connect, its certificate, and the one-time codes that enrol a server. */
+function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: Pending["run"]) => void }) {
+  const [created, setCode] = useState<{ agentId: string; name: string; code: string; minutes: number } | null>(null);
+  // Shown while its code still waits: gone once used, cancelled or expired.
+  const code = created && data.items.some((a) => a.id === created.agentId && a.status === "pending") ? created : null;
+  const [copied, setCopied] = useState(false);
+  const shown = data.items.filter((a) => a.status !== "revoked" || data.items.length <= 3).slice(0, 8);
+  const hasActive = data.items.some((a) => a.status === "active");
+
+  const create = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const name = String(new FormData(form).get("name") ?? "").trim();
+    confirm(`New enrolment code for ${name}`, async (c) => {
+      const r = (await api("POST", "/api/admin/agents", { name, ...c })) as { agentId: string; code: string; minutes: number };
+      setCode({ name, ...r });
+      setCopied(false);
+      form.reset();
+    });
+  };
+
+  return (
+    <section className="card">
+      <h2>Server</h2>
+      <p className="muted small">
+        The agent on the server connects out to this gateway over mutual TLS: it shows a certificate this gateway issued to it, and trusts only
+        this gateway&rsquo;s own CA. Certificates renew themselves; revoking one cuts the server off at once. One server for now: enrolling a new
+        one replaces the current one.
+      </p>
+      {shown.length > 0 && (
+        <div className="table-box">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Status</th>
+                <th>Certificate until</th>
+                <th>Last seen</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((a) => (
+                <tr key={a.id} className={a.status === "revoked" ? "disabled" : undefined}>
+                  <td>{a.name}</td>
+                  <td>
+                    {a.status === "active" ? (
+                      a.connected ? (
+                        <span className="badge ok">Connected{a.version ? ` · v${a.version}` : ""}</span>
+                      ) : (
+                        <span className="badge warn">Not connected</span>
+                      )
+                    ) : a.status === "pending" ? (
+                      <span className="badge read">Waiting for its code · until {when(a.codeExpires)}</span>
+                    ) : (
+                      <span className="badge bad">Revoked {day(a.revokedAt)}</span>
+                    )}
+                  </td>
+                  <td className="small">{a.status === "active" ? day(a.certExpires) : "—"}</td>
+                  <td className="small">{a.connected ? "now" : when(a.lastSeen)}</td>
+                  <td className="row-actions">
+                    {a.status !== "revoked" && (
+                      <button
+                        className="danger"
+                        onClick={() => confirm(`${a.status === "pending" ? "Cancel the code for" : "Revoke"} ${a.name}`, (c) => api("POST", `/api/admin/agents/${a.id}/revoke`, c))}
+                      >
+                        {a.status === "pending" ? "Cancel code" : "Revoke"}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {code ? (
+        <div className="enrol-code">
+          <h3>Enrolment code for {code.name}</h3>
+          <p className="small">
+            Shown only now. It works once, within {code.minutes} minutes{hasActive ? ", and using it replaces the current server" : ""}. On the server, run:
+          </p>
+          <pre className="mono">pnpm enrol {code.code}</pre>
+          <p className="muted small">
+            or set <code>OUTPOST_ENROL</code> to it before the agent&rsquo;s first start. The agent checks it is talking to this gateway (by its CA&rsquo;s
+            fingerprint, which the code carries) before it sends the code, then keeps its key on the server and connects to <code>{data.url}</code>.
+          </p>
+          <div className="row-actions start">
+            <button
+              onClick={async () => {
+                await navigator.clipboard.writeText(code.code);
+                setCopied(true);
+              }}
+            >
+              {copied ? "Copied" : "Copy code"}
+            </button>
+            <button onClick={() => setCode(null)}>Done</button>
+          </div>
+        </div>
+      ) : (
+        <form className="add-workspace" onSubmit={create}>
+          <h3>{hasActive ? "Enrol a different server" : "Enrol a server"}</h3>
+          <label>
+            Name
+            <input name="name" required maxLength={60} placeholder="e.g. Production VPS" autoComplete="off" />
+          </label>
+          <button type="submit" className="primary">
+            Create a one-time code
+          </button>
+        </form>
+      )}
+    </section>
   );
 }
 

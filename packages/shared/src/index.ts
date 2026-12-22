@@ -158,3 +158,4 @@ export type ServerMessage =
   | { type: "gateway"; status: GatewayStatus }
   | { type: "error"; message: string };
 export * from "./link.js";
+export * from "./link-session.js";

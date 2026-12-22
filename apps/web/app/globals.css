@@ -369,6 +369,10 @@ select option { background: var(--panel); }
 .add-user label, .settings label, .add-workspace label { display: grid; gap: 6px; font-size: 13.5px; color: var(--ink-2); font-weight: 500; }
 .add-workspace { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
 .add-workspace button { justify-self: start; }
+.row-actions.start { justify-content: flex-start; }
+.enrol-code { margin-top: 16px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; display: grid; gap: 10px; }
+.enrol-code h3, .enrol-code p { margin: 0; }
+.enrol-code pre { margin: 0; padding: 12px; border-radius: 8px; background: rgb(0 0 0 / 0.25); white-space: pre-wrap; word-break: break-all; user-select: all; }
 .settings { display: grid; gap: 16px; justify-items: start; }
 .settings fieldset { border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; display: grid; gap: 10px; margin: 0; width: 100%; }
 .settings legend { font-size: 13px; color: var(--muted); padding: 0 6px; }

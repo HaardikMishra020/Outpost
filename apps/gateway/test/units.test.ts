@@ -13,6 +13,11 @@ import { loadConfig } from "../src/config.js";
 import type { ServerConfig } from "../src/config.js";
 import { WorkspaceError, WorkspacesService } from "../src/workspaces/workspaces.service.js";
 import { AgentError, NOT_CONNECTED } from "../src/agent/agent-link.service.js";
+import { generateKeyPairSync, X509Certificate } from "node:crypto";
+import tls from "node:tls";
+import { LinkPeer, decodeEnrolment, encodeEnrolment } from "@outpost/shared";
+import { CaService } from "../src/link/ca.service.js";
+import { issue } from "../src/link/x509.js";
 import { checkUpgrade } from "../src/ws/ws.server.js";
 import { Database } from "../src/db/database.js";
 import type { AuditService } from "../src/audit/audit.service.js";
@@ -484,11 +489,13 @@ describe("config", () => {
   it("needs no AI key or workspace roots, but keeps its database out of roots set on the same machine", () => {
     const roots = [path.join(os.tmpdir(), "r1"), path.join(os.tmpdir(), "r2")];
     const { OUTPOST_ALLOWED_ROOT: _r, AI_GATEWAY_KEY: _k, ...bare } = base;
-    expect(loadConfig(bare)).toMatchObject({ agentHost: "127.0.0.1", agentPort: 3001, agentToken: null });
+    expect(loadConfig(bare)).toMatchObject({ agentHost: "127.0.0.1", agentPort: 3001, agentUrl: "wss://localhost:3001/agent", agentHostname: "localhost" });
     expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(","), OUTPOST_DB: path.join(roots[1]!, "x.db") })).toThrow(/outside/);
     expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: "relative/path" })).toThrow(/absolute/);
     expect(() => loadConfig({ ...bare, OUTPOST_AGENT_PORT: "3000", OUTPOST_PORT: "3000" })).toThrow(/differ/);
-    expect(loadConfig({ ...bare, OUTPOST_AGENT_TOKEN: " s3cret " }).agentToken).toBe("s3cret");
+    expect(loadConfig({ ...bare, OUTPOST_AGENT_PUBLIC_URL: "wss://gw.example.com:8443/agent" })).toMatchObject({ agentUrl: "wss://gw.example.com:8443/agent", agentHostname: "gw.example.com" });
+    expect(() => loadConfig({ ...bare, OUTPOST_AGENT_PUBLIC_URL: "ws://gw.example.com/agent" })).toThrow(/wss/);
+    expect(() => loadConfig({ ...base, OUTPOST_WORKSPACE_ROOTS: roots.join(","), OUTPOST_CA_DIR: path.join(roots[0]!, "ca") })).toThrow(/outside/);
   });
   it("turns on Secure cookies for an https address, and trusts a proxy only when asked", () => {
     expect(loadConfig(base)).toMatchObject({ cookieSecure: false, trustProxy: false });
@@ -596,5 +603,167 @@ describe("permission modes in conversations", () => {
     expect(svc.effectiveMode(conv, "auto")).toBe("ask");
     expect(store.conversations.get(conv.id)).toMatchObject({ mode: "ask", autoUntil: null, autoReturn: null });
     expect(sent.at(-1)).toMatchObject({ type: "step", step: { kind: "mode", text: expect.stringContaining("Auto ended") } });
+  });
+});
+
+describe("private CA", () => {
+  const make = (over: Record<string, unknown> = {}) => {
+    const caDir = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-ca-"));
+    return { caDir, ca: new CaService({ caDir, agentHostname: "gw.example.com", agentCertHours: 24, ...over } as any) };
+  };
+  const pub = () => {
+    const kp = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    return { kp, pem: kp.publicKey.export({ type: "spki", format: "pem" }) as string };
+  };
+
+  it("creates its key once, readable only by this user, and keeps it across starts", () => {
+    const { caDir, ca } = make();
+    const again = new CaService({ caDir, agentHostname: "gw.example.com", agentCertHours: 24 } as any);
+    expect(again.fingerprint).toBe(ca.fingerprint);
+    expect(new X509Certificate(ca.caPem).ca).toBe(true);
+    if (process.platform !== "win32") expect(fs.statSync(path.join(caDir, "ca.key")).mode & 0o077).toBe(0);
+  });
+
+  it("issues the listener a certificate for the agents' address, and agents client certificates for their own keys", () => {
+    const { ca } = make();
+    const caCert = new X509Certificate(ca.caPem);
+    const server = new X509Certificate(ca.serverIdentity().cert.split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n");
+    expect(server.checkIssued(caCert) && server.verify(caCert.publicKey)).toBe(true);
+    expect(server.checkHost("gw.example.com")).toBe("gw.example.com");
+    expect(server.checkIP("127.0.0.1")).toBe("127.0.0.1");
+    expect(server.ca).toBe(false);
+    // Reused while fresh; a different address makes a new one.
+    expect(ca.serverIdentity().cert).toBe(ca.serverIdentity().cert);
+
+    const { pem } = pub();
+    const issued = ca.issueAgent("agent-1", pem);
+    const client = new X509Certificate(issued.pem);
+    expect(client.subject).toContain("agent-1");
+    expect(client.verify(caCert.publicKey) && !client.ca).toBe(true);
+    expect(client.serialNumber.toUpperCase()).toBe(issued.serial);
+    expect(Math.abs(issued.notAfter.getTime() - Date.now() - 24 * 3600_000)).toBeLessThan(5_000);
+    expect(ca.issueAgent("agent-1", pem).serial).not.toBe(issued.serial);
+    // Only P-256 keys.
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" }) as string;
+    expect(() => ca.issueAgent("agent-1", rsa)).toThrow(/P-256/);
+  });
+
+  it("mutual TLS works with its certificates, and refuses a client from another CA", async () => {
+    const { ca } = make({ agentHostname: "localhost" });
+    const id = ca.serverIdentity();
+    const agent = pub();
+    const mine = ca.issueAgent("agent-1", agent.pem);
+    const other = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const foreign = issue({
+      subject: "agent-1",
+      publicKey: agent.kp.publicKey,
+      notBefore: new Date(Date.now() - 60_000),
+      notAfter: new Date(Date.now() + 3600_000),
+      issuer: { name: "Outpost private CA", key: other.privateKey, publicKey: other.publicKey },
+      kind: "client",
+    });
+    const server = tls.createServer({ key: id.key, cert: id.cert, ca: [ca.caPem], requestCert: true, rejectUnauthorized: false, minVersion: "TLSv1.3" }, (s) => {
+      s.end(s.authorized ? "yes" : "no");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as any).port;
+    const talk = (cert: string) =>
+      new Promise<string>((resolve, reject) => {
+        const s = tls.connect({ port, host: "127.0.0.1", servername: "localhost", ca: [ca.caPem], key: agent.kp.privateKey.export({ type: "pkcs8", format: "pem" }), cert }, () => undefined);
+        let got = "";
+        s.on("data", (d) => (got += d));
+        s.on("end", () => resolve(got));
+        s.on("error", reject);
+      });
+    expect(await talk(mine.pem)).toBe("yes");
+    expect(await talk(foreign.pem)).toBe("no"); // same name, wrong CA
+    server.close();
+  });
+
+  it("enrolment codes round-trip and refuse anything else", () => {
+    const e = { url: "wss://gw.example.com:3001/agent", code: "x".repeat(32), ca: Array(32).fill("AB").join(":") };
+    expect(decodeEnrolment(encodeEnrolment(e))).toEqual(e);
+    expect(decodeEnrolment("outpost1.bm90IGpzb24")).toBeNull();
+    expect(decodeEnrolment(encodeEnrolment({ ...e, url: "ws://plain/agent" }))).toBeNull();
+    expect(decodeEnrolment(encodeEnrolment({ ...e, ca: "AB" }))).toBeNull();
+    expect(decodeEnrolment("hello")).toBeNull();
+  });
+});
+
+describe("enrolled servers", () => {
+  it("codes are used once and expire; enrolling a server revokes the other; renewal keeps the old certificate until the new is seen", () => {
+    const store = memoryStore();
+    const repo = store.agents;
+    const a = repo.createPending("one", 30);
+    expect(a.agent.status).toBe("pending");
+    expect(store.database.db.prepare("SELECT code_hash FROM enrol_codes").get()).not.toMatchObject({ code_hash: a.code }); // only the hash
+    expect(repo.takeCode("not a code at all, really")).toBeNull();
+    expect(repo.takeCode(a.code)!.id).toBe(a.agent.id);
+    expect(repo.takeCode(a.code)).toBeNull(); // once
+    repo.activate(a.agent.id, "AA01", new Date(Date.now() + 3600_000));
+    expect(repo.bySerial("AA01")!.id).toBe(a.agent.id);
+
+    // Renewed: both work until the new one is used.
+    repo.renewed(a.agent.id, "AA02", new Date(Date.now() + 7200_000));
+    expect(repo.bySerial("AA01")!.id).toBe(a.agent.id);
+    expect(repo.bySerial("AA02")!.id).toBe(a.agent.id);
+    repo.seen(a.agent.id, "AA02");
+    expect(repo.bySerial("AA01")).toBeNull();
+
+    // A second server: the first is revoked.
+    const b = repo.createPending("two", 30);
+    repo.takeCode(b.code);
+    expect(repo.activate(b.agent.id, "BB01", new Date(Date.now() + 3600_000))).toEqual([a.agent.id]);
+    expect(repo.bySerial("AA02")).toBeNull();
+    expect(repo.byId(a.agent.id)!.status).toBe("revoked");
+    expect(repo.revoke(b.agent.id)).toBe(true);
+    expect(repo.bySerial("BB01")).toBeNull();
+    expect(repo.activeCount()).toBe(0);
+
+    // Expired codes don't work, and their servers are forgotten.
+    const c = repo.createPending("three", -1);
+    expect(repo.takeCode(c.code)).toBeNull();
+    repo.dropExpiredPending();
+    expect(repo.byId(c.agent.id)).toBeNull();
+  });
+});
+
+describe("link sessions (numbered messages)", () => {
+  it("delivers each message once, in order, and resends what wasn't acknowledged after a drop", () => {
+    const a = new LinkPeer<string>();
+    const b = new LinkPeer<string>();
+    const got: string[] = [];
+    const deliver = (f: { seq: number; ack: number; msg: string }) => {
+      if (b.receive(f.seq, f.ack)) got.push(f.msg);
+    };
+    deliver(a.send("one"));
+    const lost = a.send("two"); // the link drops before it arrives
+    const lost2 = a.send("three");
+    expect(lost.seq).toBe(2);
+    a.acknowledge(b.received);
+    expect(a.unacked).toBe(2);
+    // Reconnected: b says it has 1, a resends 2 and 3; a repeat of 1 is ignored.
+    const again = a.resume(b.received)!;
+    expect(again.map((f) => f.msg)).toEqual(["two", "three"]);
+    deliver({ seq: 1, ack: 0, msg: "one" });
+    for (const f of again) deliver(f);
+    deliver(lost2); // late duplicate
+    expect(got).toEqual(["one", "two", "three"]);
+    a.acknowledge(b.received);
+    expect(a.unacked).toBe(0);
+  });
+
+  it("refuses gaps and impossible acknowledgements, and gives up resuming when too much piled up", () => {
+    const a = new LinkPeer<string>();
+    expect(() => a.receive(2, 0)).toThrow(/lost/);
+    expect(() => a.acknowledge(5)).toThrow(/only 0/);
+    expect(a.resume(3)).toBeNull(); // claims more than was sent
+    const small = new LinkPeer<string>({ maxFrames: 2, maxBytes: 1_000 });
+    small.send("x");
+    small.send("y");
+    expect(small.overflowed).toBe(false);
+    small.send("z");
+    expect(small.overflowed).toBe(true);
+    expect(small.resume(0)).toBeNull();
   });
 });

@@ -4,6 +4,7 @@ import path from "node:path";
 import { PathGuard } from "@outpost/agent";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { certExpiry, enrol, loadIdentity, saveIdentity } from "../src/identity.js";
 import { listFiles, readFile } from "../src/files.js";
 import { effectiveMode } from "../src/tasks.service.js";
 import { WorkspaceError, WorkspacesService, type Workspace } from "../src/workspaces.service.js";
@@ -160,8 +161,39 @@ describe("agent config", () => {
     expect(loadConfig({ ...noRoot, OUTPOST_WORKSPACE_ROOTS: roots[0] }).firstWorkspace).toBeNull();
     expect(() => loadConfig({ OUTPOST_ALLOWED_ROOT: base.OUTPOST_ALLOWED_ROOT })).toThrow(/AI_GATEWAY_KEY/);
   });
-  it("dials the local gateway by default", () => {
-    expect(loadConfig(base).gatewayLink).toBe("ws://127.0.0.1:3001/agent");
+  it("takes the gateway's address from enrolment unless overridden, and only over wss://", () => {
+    expect(loadConfig(base).gatewayLink).toBeNull();
     expect(loadConfig({ ...base, OUTPOST_GATEWAY_LINK: "wss://gw.example/agent" }).gatewayLink).toBe("wss://gw.example/agent");
+    expect(() => loadConfig({ ...base, OUTPOST_GATEWAY_LINK: "ws://gw.example/agent" })).toThrow(/wss/);
+    expect(() => loadConfig({ ...base, OUTPOST_AGENT_IDENTITY_DIR: path.join(os.tmpdir(), "sandbox", "id") })).toThrow(/outside/);
+  });
+});
+
+describe("agent identity", () => {
+  it("saves key and certificate together, readable only by this user, and refuses a mismatched pair", async () => {
+    const { generateKeyPairSync } = await import("node:crypto");
+    const { issue } = await import("../../gateway/src/link/x509.js");
+    const ca = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const issuer = { name: "Outpost private CA", key: ca.privateKey, publicKey: ca.publicKey };
+    const now = Date.now();
+    const caPem = issue({ subject: issuer.name, publicKey: ca.publicKey, notBefore: new Date(now - 60_000), notAfter: new Date(now + 86_400_000), issuer, kind: "ca" }).pem;
+    const mine = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const cert = issue({ subject: "a1", publicKey: mine.publicKey, notBefore: new Date(now - 60_000), notAfter: new Date(now + 3_600_000), issuer, kind: "client" }).pem;
+    const dir = tmp();
+    const id = { agentId: "a1", name: "n", url: "wss://localhost:3001/agent", key: mine.privateKey.export({ type: "pkcs8", format: "pem" }) as string, cert, ca: caPem };
+    saveIdentity(dir, id);
+    expect(loadIdentity(dir)).toEqual(id);
+    if (process.platform !== "win32") expect(fs.statSync(path.join(dir, "identity.json")).mode & 0o077).toBe(0);
+    expect(Math.abs(certExpiry(id).getTime() - (now + 3_600_000))).toBeLessThan(2_000);
+
+    const other = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    expect(() => saveIdentity(dir, { ...id, key: other.privateKey.export({ type: "pkcs8", format: "pem" }) as string })).toThrow(/not for this key/);
+    expect(loadIdentity(tmp())).toBeNull();
+    fs.writeFileSync(path.join(dir, "identity.json"), "{");
+    expect(() => loadIdentity(dir)).toThrow(/damaged/);
+  });
+
+  it("refuses a code that isn't one, before contacting anything", async () => {
+    await expect(enrol("hello")).rejects.toThrow(/not an Outpost enrolment code/);
   });
 });

@@ -8,7 +8,8 @@
  * authenticator code too if they have 2FA on (confirmCode), and is audited
  * with the values before and after.
  */
-import { Body, Controller, Get, HttpCode, HttpException, Param, Patch, Post, Put, Req } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, HttpException, Inject, Param, Patch, Post, Put, Req } from "@nestjs/common";
+import { CONFIG, type ServerConfig } from "../config.js";
 import { MAX_MODES, MODEL_NAMES } from "@outpost/shared";
 import type { FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -27,6 +28,9 @@ import { WsServer } from "../ws/ws.server.js";
 const Confirm = { confirmPassword: z.string().min(1).max(200), confirmCode: z.string().max(40).optional() };
 const Role = z.enum(["admin", "user"]);
 const NewPassword = z.string().min(12, "Passwords need at least 12 characters.").max(200);
+
+const NewAgent = z.object({ name: z.string().trim().min(1).max(60), ...Confirm });
+const RevokeAgent = z.object({ ...Confirm });
 
 const CreateUser = z.object({
   ...Confirm,
@@ -94,6 +98,7 @@ export class AdminController {
     private readonly conversations: ConversationsService,
     private readonly link: AgentLinkService,
     private readonly workspaces: WorkspacesService,
+    @Inject(CONFIG) private readonly cfg: ServerConfig,
   ) {}
 
   /** Admin role, a valid body, and the admin's password typed again. */
@@ -108,6 +113,33 @@ export class AdminController {
     }
     if (check.factor === "recovery") this.audit.record("recovery_code_used", { user: session.user, ip: req.ip });
     return { session, data: parsed.data };
+  }
+
+  /** Servers whose agent may connect: enrolled, waiting for their code, or revoked. */
+  @Get("agents")
+  agents(@Req() req: FastifyRequest) {
+    requireAdmin(this.auth, req);
+    return { items: this.link.agents(), url: this.cfg.agentUrl };
+  }
+
+  /** A one-time enrolment code for a new server (shown once). Using it revokes the current server. */
+  @Post("agents")
+  @HttpCode(201)
+  async createAgent(@Req() req: FastifyRequest, @Body() body: unknown) {
+    const { session, data } = await this.authorize(req, NewAgent, body);
+    const { agentId, code } = this.link.createEnrolment(data.name);
+    this.audit.record("admin_agent_code_created", { user: session.user, agent: agentId, name: data.name });
+    return { agentId, code, minutes: this.cfg.enrolMinutes };
+  }
+
+  @Post("agents/:id/revoke")
+  async revokeAgent(@Req() req: FastifyRequest, @Param("id") id: string, @Body() body: unknown) {
+    const { session } = await this.authorize(req, RevokeAgent, body);
+    const agent = this.link.agents().find((a) => a.id === id);
+    if (!agent || agent.status === "revoked") throw new HttpException("No such server, or it is already revoked.", 404);
+    this.link.revoke(id);
+    this.audit.record("admin_agent_revoked", { user: session.user, agent: id, name: agent.name });
+    return { items: this.link.agents() };
   }
 
   @Get("users")

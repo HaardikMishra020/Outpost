@@ -7,7 +7,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Model } from "@outpost/agent";
-import { AGENT_LINK_PATH } from "@outpost/shared";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -63,10 +62,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     path.resolve(env.OUTPOST_SNAPSHOTS_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "snapshots")),
   );
 
-  // Where the gateway listens for agents. Its token comes from the environment, or (on one
-  // machine) from the file the gateway writes on its first start.
-  const gatewayLink = env.OUTPOST_GATEWAY_LINK?.trim() || `ws://127.0.0.1:${Number(env.OUTPOST_AGENT_PORT ?? 3001)}${AGENT_LINK_PATH}`;
-  const tokenFile = path.resolve(env.OUTPOST_AGENT_TOKEN_FILE?.trim() || path.join(dataDir, "agent-token"));
+  // This agent's private key and certificate, and the gateway's CA. Outside every workspace.
+  const identityDir = outside(
+    "OUTPOST_AGENT_IDENTITY_DIR",
+    path.resolve(env.OUTPOST_AGENT_IDENTITY_DIR?.trim() || path.join(dbFile === ":memory:" ? dataDir : path.dirname(dbFile), "identity")),
+  );
+  const gatewayLink = env.OUTPOST_GATEWAY_LINK?.trim() || null;
+  if (gatewayLink && !gatewayLink.startsWith("wss://")) throw new Error("OUTPOST_GATEWAY_LINK must start with wss://");
 
   return {
     gatewayUrl: env.AI_GATEWAY_URL?.trim() || "https://ai-router.vitragsearch.online",
@@ -86,23 +88,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       .split(",")
       .map((s) => s.trim().replace(/^\./, "").toLowerCase())
       .filter(Boolean),
+    /** Overrides the gateway address saved at enrolment. */
     gatewayLink,
-    /** The shared secret for the link (until step 3 brings mutual TLS). */
-    agentToken: env.OUTPOST_AGENT_TOKEN?.trim() || null,
-    tokenFile,
+    identityDir,
+    /** An enrolment code given in the environment (used once, when not enrolled yet). */
+    enrolCode: env.OUTPOST_ENROL?.trim() || null,
+    /** Where a gateway on this machine leaves a code for a local agent. */
+    localEnrolFile: path.resolve(env.OUTPOST_AGENT_ENROL_FILE?.trim() || path.join(dataDir, "agent-enrol")),
+    /** Get a new certificate when the current one has less than this left. */
+    renewBeforeHours: Number(env.OUTPOST_RENEW_BEFORE_HOURS ?? 10 * 24),
+    /** How long running instructions wait for the gateway to come back after a drop. */
+    linkGraceMs: Number(env.OUTPOST_LINK_GRACE_MS ?? 30_000),
+    /** How often the agent pings the gateway; no answer, and it reconnects. */
+    linkHeartbeatMs: Number(env.OUTPOST_LINK_HEARTBEAT_MS ?? 15_000),
+    /** Instructions running at once on this server. */
+    maxTasks: Number(env.OUTPOST_AGENT_MAX_TASKS ?? 4),
     /** Waits between reconnect attempts: 1 s, doubling up to this. */
     maxReconnectMs: Number(env.OUTPOST_RECONNECT_MAX_MS ?? 30_000),
   };
 }
 
 export const CONFIG = Symbol("CONFIG");
-
-/** The link token: the environment's, else the gateway's file on this machine. */
-export function readToken(cfg: Pick<AgentConfig, "agentToken" | "tokenFile">): string | null {
-  if (cfg.agentToken) return cfg.agentToken;
-  try {
-    return fs.readFileSync(cfg.tokenFile, "utf8").trim() || null;
-  } catch {
-    return null;
-  }
-}
