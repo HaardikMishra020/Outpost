@@ -10,7 +10,7 @@ import { effectiveMode } from "../src/tasks.service.js";
 import { AiRelayService } from "../src/ai-relay.service.js";
 import { WorkspaceError, WorkspacesService, type Workspace } from "../src/workspaces.service.js";
 
-const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-agent-")));
+const tmp = () => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-agent-")));
 const refusal = async (p: Promise<unknown>) => {
   const err = await p.catch((e) => e);
   expect(err).toBeInstanceOf(WorkspaceError);

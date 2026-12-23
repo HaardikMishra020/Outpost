@@ -23,7 +23,7 @@ const hasPython = (() => {
 let root: string;
 let guard: PathGuard;
 beforeAll(async () => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-cmd-"));
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-cmd-")));
   fs.writeFileSync(path.join(root, "hello.py"), "import sys\nprint('hello', *sys.argv[1:])\n");
   fs.writeFileSync(path.join(root, "loop.py"), "import time\nfor i in range(100):\n    print('tick', i, flush=True)\n    time.sleep(0.1)\n");
   fs.writeFileSync(path.join(root, "loud.py"), "print('x' * 50000)\nprint('THE END')\n");

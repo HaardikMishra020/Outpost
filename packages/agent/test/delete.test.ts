@@ -18,7 +18,7 @@ const write = (p: string, text = "x") => {
 const has = (p: string) => fs.existsSync(path.join(root, p));
 
 beforeEach(async () => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-del-")));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-del-")));
   root = path.join(base, "ws");
   fs.mkdirSync(root);
   fs.mkdirSync(path.join(base, "outside"));

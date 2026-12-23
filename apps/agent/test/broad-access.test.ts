@@ -19,7 +19,7 @@ import { RuleError, RulesService } from "../src/rules.service.js";
 import { SnapshotsService } from "../src/snapshots.service.js";
 import { FakePasskey } from "./fake-passkey.js";
 
-const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-broad-")));
+const tmp = () => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-broad-")));
 
 describe("rules on the agent", () => {
   const make = (signed = true) => {

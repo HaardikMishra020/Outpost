@@ -53,7 +53,7 @@ describe("passkey signatures (WebAuthn)", () => {
 
 describe("trusted passkeys", () => {
   const make = (over: Partial<AgentConfig> = {}) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-passkeys-"));
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-passkeys-")));
     const cfg = {
       ...loadConfig({ AI_GATEWAY_KEY: "air_x", OUTPOST_ALLOWED_ROOT: path.join(dir, "sandbox"), OUTPOST_AGENT_DB: ":memory:" }),
       auditLog: path.join(dir, "audit.jsonl"),

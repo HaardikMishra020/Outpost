@@ -44,7 +44,7 @@ const preview = async (name: string, args: Record<string, unknown>) => {
 };
 
 beforeAll(async () => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-bridge-")));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-bridge-")));
   root = path.join(base, "sandbox");
   outside = path.join(base, "outside");
   fs.mkdirSync(path.join(root, "docs"), { recursive: true });

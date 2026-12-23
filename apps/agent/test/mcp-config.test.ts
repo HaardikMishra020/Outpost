@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadMcpConfig } from "../src/mcp-config.js";
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-mcpcfg-"));
+const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-mcpcfg-")));
 afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 const write = (body: unknown) => {

@@ -18,7 +18,8 @@ const hasPython = (() => {
   }
 })();
 
-const SERVER = `import http.server, os, sys
+// Not HTTPServer: it looks up the machine's name before it listens, which takes many seconds on some Macs.
+const SERVER = `import http.server, os, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = ("folders: " + ", ".join(sorted(d for d in os.listdir(".") if os.path.isdir(d)))).encode()
@@ -28,13 +29,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 port = int(sys.argv[1])
 print("listening on", port, flush=True)
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+socketserver.TCPServer(("127.0.0.1", port), H).serve_forever()
 `;
 
 let root: string;
 let guard: PathGuard;
 beforeAll(async () => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-proc-"));
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-proc-")));
   fs.writeFileSync(path.join(root, "server.py"), SERVER);
   fs.writeFileSync(path.join(root, "fails.py"), "import sys\nprint('oops', flush=True)\nsys.exit(3)\n");
   fs.writeFileSync(path.join(root, "chatty.py"), "import time\nfor i in range(20000):\n    print('line', i)\ntime.sleep(30)\n");

@@ -14,7 +14,7 @@ let root: string;
 let guard: PathGuard;
 
 beforeEach(async () => {
-  base = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-agent-"));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-agent-")));
   root = path.join(base, "sandbox");
   fs.mkdirSync(root);
   guard = await PathGuard.create(root);

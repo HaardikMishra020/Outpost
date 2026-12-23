@@ -9,7 +9,7 @@ let scope: AccessScope;
 let guard: PathGuard;
 
 beforeAll(async () => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-access-")));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-access-")));
   for (const d of ["work/proj", "etc-like/nginx", "outpost/data", "db"]) fs.mkdirSync(path.join(base, d), { recursive: true });
   fs.writeFileSync(path.join(base, "etc-like/nginx/site.conf"), "server {}");
   fs.writeFileSync(path.join(base, "outpost/data/agent.db"), "x");

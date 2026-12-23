@@ -28,8 +28,12 @@ const win = process.platform === "win32";
 const mac = process.platform === "darwin";
 const app = win ? "C:\\Program Files\\Outpost\\agent" : "/opt/outpost/agent";
 const data = win ? "C:\\ProgramData\\Outpost" : "/var/lib/outpost/agent";
-if (!process.argv.includes("--this-machine")) fail("this installs and then deletes the agent on this machine; add --this-machine if that is what you want");
-if (fs.existsSync(app) || fs.existsSync(data)) fail("an Outpost agent is already installed here; not touching it");
+const refuse = (why) => {
+  console.error(`FAILED: ${why}`);
+  process.exit(1);
+};
+if (!process.argv.includes("--this-machine")) refuse("this installs and then deletes the agent on this machine; add --this-machine if that is what you want");
+if (fs.existsSync(app) || fs.existsSync(data)) refuse("an Outpost agent is already installed here; not touching it");
 
 const PORT = 3917;
 const AI_PORT = 3918;
@@ -40,20 +44,27 @@ let gatewayLog = "";
 let gateway;
 
 let lastOutput = "";
+// Written at once: on Windows, console.log's last lines are lost when the process exits.
+const print = (text) => fs.writeSync(1, `${text}\n`);
+const passed = [];
 function fail(message) {
-  // On GitHub, also as an annotation: readable without opening the log.
-  if (process.env.GITHUB_ACTIONS) console.log(`::error::${`${message}\n${lastOutput.slice(-3000)}`.replace(/%/g, "%25").replace(/\r/g, "").replace(/\n/g, "%0A")}`);
-  console.error(`\nFAILED: ${message}`);
-  if (gatewayLog) console.error(`--- gateway ---\n${gatewayLog.slice(-3000)}`);
   const log = win ? `${data}\\logs\\agent.log` : "/var/log/outpost/agent/agent.log";
-  if (win && fs.existsSync(log)) console.error(`--- agent ---\n${fs.readFileSync(log, "utf8").slice(-4000)}`);
-  else if (!win) spawnSync("sudo", ["sh", "-c", mac ? `tail -n 60 ${log}` : "journalctl -u outpost-agent -n 60 --no-pager"], { stdio: "inherit" });
+  const agentLog = win
+    ? fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "(no agent log)"
+    : output("sudo", ["sh", "-c", mac ? `tail -n 60 ${log}` : "journalctl -u outpost-agent -n 60 --no-pager"]);
+  // On GitHub, also as an annotation: readable without opening the log.
+  const short = `${message}\n--- passed: ${passed.join("; ")}\n--- last command\n${lastOutput.slice(-1300)}\n--- agent\n${agentLog.slice(-1300)}`;
+  if (process.env.GITHUB_ACTIONS) print(`\n::error::${short.replace(/\x1b\[\d+m/g, "").replace(/%/g, "%25").replace(/\r/g, "").replace(/\n/g, "%0A")}`);
+  print(`\nFAILED: ${message}\n--- gateway ---\n${gatewayLog.slice(-3000)}\n--- agent ---\n${agentLog.slice(-4000)}`);
   gateway?.kill();
   process.exit(1);
 }
-process.on("unhandledRejection", (err) => fail(err?.stack ?? String(err)));
+for (const e of ["unhandledRejection", "uncaughtException"]) process.on(e, (err) => fail(err?.stack ?? String(err)));
 
-const ok = (what) => console.log(`OK    ${what}`);
+const ok = (what) => {
+  passed.push(what);
+  print(`OK    ${what}`);
+};
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(fn, what, seconds) {
   const end = Date.now() + seconds * 1000;
@@ -72,7 +83,7 @@ function paste(line) {
     ? spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", line], { encoding: "utf8", env: windowEnv })
     : spawnSync("bash", ["-c", line], { encoding: "utf8" });
   lastOutput = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ?? ""}`;
-  console.log(lastOutput);
+  print(lastOutput);
   return r.status;
 }
 const output = (cmd, args) => {
@@ -163,7 +174,7 @@ const reply = await until(() => seen.find((m) => m.type === "reply"), "the reply
 if (!/Exit code: 0/.test(reply.text) || !/made by the agent/.test(reply.text) || !(win ? /nt authority\\system/i : /root/).test(reply.text)) fail(`the command did not run as it should:\n${reply.text}`);
 ok(`ran a command in ${space.path} as ${win ? "SYSTEM" : "root"}`);
 const undo = seen.some((m) => JSON.stringify(m).includes("hello.txt") && m.type !== "reply" && /undo|change/i.test(m.type));
-console.log(`      ${undo ? "the change was recorded for undo" : "note: no undo record seen for the change"}`);
+print(`      ${undo ? "the change was recorded for undo" : "note: no undo record seen for the change"}`);
 
 // ---------- killed: it must come back by itself ----------
 const pids = () =>
@@ -210,5 +221,5 @@ ws.close();
 gateway.kill();
 await wait(500);
 fs.rmSync(base, { recursive: true, force: true });
-console.log("\nEverything passed.");
+print("\nEverything passed.");
 process.exit(0);

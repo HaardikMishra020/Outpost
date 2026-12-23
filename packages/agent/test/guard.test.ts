@@ -12,7 +12,7 @@ let outside: string;
 let guard: PathGuard;
 
 beforeAll(async () => {
-  base = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-guard-"));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-guard-")));
   root = path.join(base, "sandbox");
   outside = path.join(base, "outside");
   fs.mkdirSync(root);

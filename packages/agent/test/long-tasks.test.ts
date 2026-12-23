@@ -13,7 +13,7 @@ import { call, fakeGateway, finish } from "./fake-gateway.js";
 let base: string;
 let guard: PathGuard;
 beforeEach(async () => {
-  base = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-long-"));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-long-")));
   fs.mkdirSync(path.join(base, "ws"));
   guard = await PathGuard.create(path.join(base, "ws"));
 });

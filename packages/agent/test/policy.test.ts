@@ -101,7 +101,7 @@ describe.skipIf(!installed)("the Git MCP server through its policy", () => {
   };
 
   beforeAll(async () => {
-    base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-policy-")));
+    base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-policy-")));
     root = path.join(base, "sandbox");
     const proj = path.join(root, "proj");
     fs.mkdirSync(proj, { recursive: true });

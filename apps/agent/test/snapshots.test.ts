@@ -31,7 +31,7 @@ async function change(tool: string, args: Record<string, unknown>, fn: () => voi
 }
 
 beforeEach(async () => {
-  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-snap-")));
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "outpost-snap-")));
   root = path.join(base, "ws");
   fs.mkdirSync(root);
   write("keep.md", "keep");
