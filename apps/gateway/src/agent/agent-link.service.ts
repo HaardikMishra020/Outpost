@@ -41,6 +41,10 @@ import {
   type RequestMethod,
   type TaskEvent,
 } from "@outpost/shared";
+import { agentCertSerial, sealAsGateway, sealTarget, type SealedSocket } from "@outpost/shared/seal";
+import { HttpAdapterHost } from "@nestjs/core";
+import { BlockList, isIP } from "node:net";
+import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { AuditService } from "../audit/audit.service.js";
 import { CONFIG, type ServerConfig } from "../config.js";
@@ -75,11 +79,14 @@ const ENROL_ATTEMPTS = 10;
 /** Requests waiting on the agent at once. */
 const MAX_PENDING = 64;
 
+/** The agent's socket: a mutual-TLS WebSocket (tls mode) or the sealed layer over a plain one (sealed mode). */
+type LinkSocket = WebSocket | SealedSocket;
+
 type Session = {
   id: string;
   agent: AgentRecord;
   peer: LinkPeer<GatewayToAgent>;
-  ws: WebSocket | null;
+  ws: LinkSocket | null;
   hello: AgentHello;
   grace?: NodeJS.Timeout;
 };
@@ -111,8 +118,26 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     private readonly store: Store,
     private readonly ca: CaService,
     private readonly ai: AiService,
+    private readonly adapterHost: HttpAdapterHost,
   ) {
     ai.onChange(() => this.changed());
+    for (const p of cfg.trustedProxies) {
+      const [addr, bits] = p.split("/");
+      const family = isIP(addr ?? "") === 6 ? "ipv6" : "ipv4";
+      if (!isIP(addr ?? "")) continue;
+      if (bits) this.proxies.addSubnet(addr!, Number(bits), family);
+      else this.proxies.addAddress(addr!, family);
+    }
+  }
+
+  private readonly proxies = new BlockList();
+
+  /** Who connected: the socket's address, or behind a trusted proxy (OUTPOST_TRUST_PROXY) the client it names. */
+  private clientAddress(req: import("node:http").IncomingMessage): string {
+    const direct = (req.socket.remoteAddress ?? "?").replace(/^::ffff:/, "");
+    if (!this.cfg.trustProxy || !isIP(direct) || !this.proxies.check(direct, isIP(direct) === 6 ? "ipv6" : "ipv4")) return direct;
+    const forwarded = String(req.headers["x-forwarded-for"] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    return forwarded.at(-1) ?? direct;
   }
 
   /** Models the AI key may use (from this gateway's own check of the AI gateway). */
@@ -146,6 +171,57 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   async onApplicationBootstrap() {
+    if (this.cfg.linkMode === "sealed") this.listenSealed();
+    else await this.listenTls();
+    this.startHeartbeat();
+    this.writeLocalEnrolment();
+  }
+
+  /** Sealed: agents come to /agent on the main port (through any HTTPS proxy) and are checked inside the WebSocket. */
+  private listenSealed() {
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_LINK_MESSAGE_BYTES });
+    const server = this.adapterHost.httpAdapter.getHttpServer() as import("node:http").Server;
+    server.on("upgrade", (req: import("node:http").IncomingMessage, socket: Duplex, head: Buffer) => {
+      if (new URL(req.url ?? "/", "http://link").pathname !== AGENT_LINK_PATH) return;
+      const from = this.clientAddress(req);
+      this.wss!.handleUpgrade(req, socket, head, (raw) => void this.acceptSealed(raw, from));
+    });
+    this.logger.log(`Waiting for the agent at ${this.cfg.agentUrl} (sealed link, on the main port)`);
+  }
+
+  private async acceptSealed(raw: WebSocket, from: string) {
+    const refuse = (reason: string, code = 4401) => {
+      this.audit.record("agent_refused", { from, reason });
+      raw.close(code, reason.slice(0, 100));
+    };
+    let seal: Awaited<ReturnType<typeof sealAsGateway>>;
+    try {
+      const id = this.ca.serverIdentity();
+      seal = await sealAsGateway(raw, { target: sealTarget(this.cfg.agentUrl), chain: id.cert, key: id.key });
+    } catch (err) {
+      return refuse(`handshake: ${err instanceof Error ? err.message : String(err)}`, 4400);
+    }
+
+    if (seal.auth.t === "enrol") {
+      const { status, body } = await this.enrolWith(from, seal.auth);
+      seal.answer(status === 200 ? { t: "enrolled", ...(body as EnrolResponse) } : { t: "refused", status, message: (body as { message: string }).message });
+      raw.close(1000, "enrolment done");
+      return;
+    }
+
+    const serial = seal.agentCert ? agentCertSerial(seal.agentCert, this.ca.caPem) : null;
+    const agent = serial ? this.store.agents.bySerial(serial) : null;
+    if (!serial || !agent) {
+      const reason = serial ? "certificate revoked or unknown" : "certificate not from this gateway";
+      seal.answer({ t: "refused", status: 401, message: reason });
+      return refuse(reason);
+    }
+    seal.answer({ t: "ok" });
+    this.accept(seal.socket(), agent, serial, from);
+  }
+
+  /** tls: our own port, mutual TLS checked by Node's TLS. */
+  private async listenTls() {
     const tlsOptions = () => {
       const id = this.ca.serverIdentity();
       this.certNotAfter = id.notAfter;
@@ -180,7 +256,9 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
       if (this.certNotAfter.getTime() - Date.now() < 31 * 24 * 3600_000) this.server?.setSecureContext(tlsOptions());
     }, 6 * 3600_000);
     this.certTimer.unref();
+  }
 
+  private startHeartbeat() {
     // A dead link (sleep, cable, crash) shows up as a missed ping.
     let answered = true;
     this.heartbeat = setInterval(() => {
@@ -197,8 +275,6 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
       ws.ping();
     }, this.cfg.linkHeartbeatMs);
     this.heartbeat.unref();
-
-    this.writeLocalEnrolment();
   }
 
   async onModuleDestroy() {
@@ -226,7 +302,9 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
 
   /** On a machine where agents can only connect locally and none is enrolled: a code a local agent finds by itself. */
   private writeLocalEnrolment() {
-    const local = ["127.0.0.1", "::1", "localhost"].includes(this.cfg.agentHost);
+    const loopback = ["127.0.0.1", "::1", "localhost"];
+    // Sealed: the link is on the main port, so "local only" means that port and the agent address are this machine.
+    const local = this.cfg.linkMode === "sealed" ? loopback.includes(this.cfg.host) && loopback.includes(this.cfg.agentHostname) : loopback.includes(this.cfg.agentHost);
     if (!local || this.store.agents.activeCount() > 0) {
       fs.rmSync(this.cfg.localEnrolFile, { force: true });
       return;
@@ -244,7 +322,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     this.store.agents.dropExpiredPending();
     const { agent, code } = this.store.agents.createPending(name, this.cfg.enrolMinutes);
     this.audit.record("agent_enrolment_created", { agent: agent.id, name });
-    return { agentId: agent.id, code: encodeEnrolment({ url: this.cfg.agentUrl, code, ca: this.ca.fingerprint }) };
+    return { agentId: agent.id, code: encodeEnrolment({ url: this.cfg.agentUrl, code, ca: this.ca.fingerprint, mode: this.cfg.linkMode }) };
   }
 
   private async onRequest(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) {
@@ -253,11 +331,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     };
     if (req.method !== "POST" || new URL(req.url ?? "/", "https://link").pathname !== AGENT_ENROL_PATH) return reply(404, { message: "Not found." });
     const from = req.socket.remoteAddress ?? "?";
-    const now = Date.now();
-    const tries = (this.enrolTries.get(from) ?? []).filter((t) => t > now - 15 * 60_000);
-    tries.push(now);
-    this.enrolTries.set(from, tries);
-    if (tries.length > ENROL_ATTEMPTS) return reply(429, { message: "Too many attempts. Wait a while." });
+    if (this.tooManyTries(from)) return reply(429, { message: "Too many attempts. Wait a while." });
 
     let body = "";
     for await (const chunk of req) {
@@ -271,19 +345,35 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
       return reply(400, { message: "Not understood." });
     }
     if (!parsed.success) return reply(400, { message: "Not understood." });
-    const { code, publicKey, proof } = parsed.data;
+    const { status, body: answer } = await this.enrolWith(from, parsed.data, false);
+    reply(status, answer);
+  }
+
+  /** Enrolment attempts from one address in the last 15 minutes (counts this one). */
+  private tooManyTries(from: string): boolean {
+    const now = Date.now();
+    const tries = (this.enrolTries.get(from) ?? []).filter((t) => t > now - 15 * 60_000);
+    tries.push(now);
+    this.enrolTries.set(from, tries);
+    return tries.length > ENROL_ATTEMPTS;
+  }
+
+  /** Turn a one-time code and a new key into the agent's certificate (both link modes). */
+  private async enrolWith(from: string, req: EnrolRequest, countTry = true): Promise<{ status: number; body: EnrolResponse | { message: string } }> {
+    if (countTry && this.tooManyTries(from)) return { status: 429, body: { message: "Too many attempts. Wait a while." } };
+    const { code, publicKey, proof } = req;
     let key: KeyObject;
     try {
       key = p256PublicKey(publicKey);
     } catch {
-      return reply(400, { message: "The key must be an EC P-256 public key." });
+      return { status: 400, body: { message: "The key must be an EC P-256 public key." } };
     }
-    if (!verifyProof(key, enrolProofText(code, publicKey), proof)) return reply(400, { message: "The proof does not match the key." });
+    if (!verifyProof(key, enrolProofText(code, publicKey), proof)) return { status: 400, body: { message: "The proof does not match the key." } };
 
     const agent = this.store.agents.takeCode(code);
     if (!agent) {
       this.audit.record("agent_enrol_refused", { from });
-      return reply(403, { message: "That code is unknown, used or expired. Ask an admin for a new one." });
+      return { status: 403, body: { message: "That code is unknown, used or expired. Ask an admin for a new one." } };
     }
     const cert = this.ca.issueAgent(agent.id, publicKey);
     const revoked = this.store.agents.activate(agent.id, cert.serial, cert.notAfter);
@@ -291,7 +381,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     this.audit.record("agent_enrolled", { from, agent: agent.id, name: agent.name, serial: cert.serial, expires: cert.notAfter.toISOString(), revoked });
     this.logger.log(`Enrolled the server "${agent.name}".`);
     this.changed();
-    reply(200, { agentId: agent.id, name: agent.name, cert: cert.pem, ca: this.ca.caPem, url: this.cfg.agentUrl } satisfies EnrolResponse);
+    return { status: 200, body: { agentId: agent.id, name: agent.name, cert: cert.pem, ca: this.ca.caPem, url: this.cfg.agentUrl } satisfies EnrolResponse };
   }
 
   // ---------- admin ----------
@@ -321,7 +411,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
 
   // ---------- the link ----------
 
-  private accept(ws: WebSocket, agent: AgentRecord, serial: string, from: string) {
+  private accept(ws: LinkSocket, agent: AgentRecord, serial: string, from: string) {
     let greeted = false;
     const helloTimer = setTimeout(() => ws.close(4408, "no hello"), HELLO_MS);
     let tokens = RATE_BURST;
@@ -379,7 +469,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /** hello: resume the session it names, or start a new one. */
-  private greet(ws: WebSocket, agent: AgentRecord, hello: AgentHello, from: string) {
+  private greet(ws: LinkSocket, agent: AgentRecord, hello: AgentHello, from: string) {
     const old = this.session;
     let resend: ReturnType<LinkPeer<GatewayToAgent>["resume"]> = null;
     if (old && old.agent.id === agent.id && hello.session === old.id) resend = old.peer.resume(hello.received);
@@ -444,7 +534,7 @@ export class AgentLinkService implements OnApplicationBootstrap, OnModuleDestroy
     );
   }
 
-  private sendFrame(ws: WebSocket, frame: GatewayFrame) {
+  private sendFrame(ws: LinkSocket, frame: GatewayFrame) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame));
   }
 

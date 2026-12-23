@@ -743,9 +743,15 @@ describe("private CA", () => {
 
   it("enrolment codes round-trip and refuse anything else", () => {
     const e = { url: "wss://gw.example.com:3001/agent", code: "x".repeat(32), ca: Array(32).fill("AB").join(":") };
-    expect(decodeEnrolment(encodeEnrolment(e))).toEqual(e);
+    // Codes from before the sealed link carry no mode: they mean tls.
+    expect(decodeEnrolment(encodeEnrolment(e))).toEqual({ ...e, mode: "tls" });
+    expect(decodeEnrolment(encodeEnrolment({ ...e, mode: "sealed" }))).toEqual({ ...e, mode: "sealed" });
     expect(decodeEnrolment("outpost1.bm90IGpzb24")).toBeNull();
     expect(decodeEnrolment(encodeEnrolment({ ...e, url: "ws://plain/agent" }))).toBeNull();
+    // Plain ws:// only to this machine, and only for the sealed link (which is secured inside).
+    expect(decodeEnrolment(encodeEnrolment({ ...e, url: "ws://localhost:3000/agent", mode: "sealed" }))).toMatchObject({ mode: "sealed" });
+    expect(decodeEnrolment(encodeEnrolment({ ...e, url: "ws://localhost:3000/agent" }))).toBeNull();
+    expect(decodeEnrolment(encodeEnrolment({ ...e, url: "ws://plain/agent", mode: "sealed" }))).toBeNull();
     expect(decodeEnrolment(encodeEnrolment({ ...e, ca: "AB" }))).toBeNull();
     expect(decodeEnrolment("hello")).toBeNull();
   });

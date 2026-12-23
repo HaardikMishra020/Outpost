@@ -8,6 +8,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./seal": {
+      "types": "./dist/seal.d.ts",
+      "default": "./dist/seal.js"
     }
   },
   "scripts": {
@@ -18,6 +22,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "typescript": "7.1.2"
+    "typescript": "7.1.2",
+    "@types/node": "26.6.12"
   }
 }

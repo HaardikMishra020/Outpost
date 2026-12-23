@@ -7,7 +7,7 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
 import { HttpAdapterHost } from "@nestjs/core";
-import { ClientMessage, WS_PATH, type ServerMessage } from "@outpost/shared";
+import { AGENT_LINK_PATH, ClientMessage, WS_PATH, type ServerMessage } from "@outpost/shared";
 import { WebSocketServer, type WebSocket } from "ws";
 import { AgentService } from "../agent/agent.service.js";
 import type { Conversation, Sink } from "../agent/conversation.js";
@@ -111,6 +111,8 @@ export class WsServer implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+    // With the sealed link, agents come in on this port too: AgentLinkService answers them.
+    if (this.cfg.linkMode === "sealed" && new URL(req.url ?? "/", "http://x").pathname === AGENT_LINK_PATH) return;
     const verdict = checkUpgrade(req, this.cfg.allowedOrigins, this.auth);
     if (!verdict.ok) {
       if (verdict.status !== 404) {

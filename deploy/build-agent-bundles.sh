@@ -21,7 +21,7 @@ NODE_VERSION=26.13.1
 ARCHES="x64 arm64"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$(mkdir -p "${1:-$SRC/dist-bundles}" && cd "${1:-$SRC/dist-bundles}" && pwd)"
-VERSION=$(sed -n 's/^export const AGENT_VERSION = "\(.*\)";/\1/p' "$SRC/apps/agent/src/link.service.ts")
+VERSION=$(sed -n 's/^export const AGENT_VERSION = "\(.*\)";/\1/p' "$SRC/apps/agent/src/link.service.ts" | tr -d '\r')
 [ -n "$VERSION" ] || { echo "no AGENT_VERSION found" >&2; exit 1; }
 [ -f "$SRC/apps/agent/dist/main.js" ] && [ -f "$SRC/packages/agent/dist/index.js" ] && [ -f "$SRC/packages/shared/dist/index.js" ] ||
   { echo "build first: pnpm -r build" >&2; exit 1; }

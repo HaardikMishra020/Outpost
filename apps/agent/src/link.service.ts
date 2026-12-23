@@ -31,6 +31,8 @@ import { CONFIG, type AgentConfig } from "./config.js";
 import { AgentStore } from "./db/store.js";
 import { listFiles, readFile } from "./files.js";
 import { certExpiry, enrol, loadIdentity, renewKey, saveIdentity, withNewCert, type Identity } from "./identity.js";
+import { sealAsAgent } from "@outpost/shared/seal";
+import { createPrivateKey } from "node:crypto";
 import { SnapshotsService, UndoError } from "./snapshots.service.js";
 import { PasskeysService } from "./passkeys.service.js";
 import { RuleError, RulesService, type RuleChange } from "./rules.service.js";
@@ -40,7 +42,7 @@ import { ProcessSet, processTools } from "./commands/process-tools.js";
 import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WorkspaceError, WorkspacesService } from "./workspaces.service.js";
 
-export const AGENT_VERSION = "0.6.0";
+export const AGENT_VERSION = "0.7.0";
 
 const PARTWAY = "The undo failed partway, so some files may already be back. Check the files before trying again.";
 
@@ -153,6 +155,7 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
     const id = await this.ensureIdentity();
     if (!id) return this.retry();
     const url = this.cfg.gatewayLink ?? id.url;
+    if (id.mode === "sealed") return this.connectSealed(url, id);
     const ws = new WebSocket(url, {
       key: id.key,
       cert: id.cert,
@@ -161,12 +164,57 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
       maxPayload: MAX_LINK_MESSAGE_BYTES,
       handshakeTimeout: 15_000,
     });
+    this.attach(ws, false);
+  }
+
+  /**
+   * The sealed link: a plain WebSocket (any HTTPS proxy may be in front), then the handshake
+   * inside it, where the gateway must prove it holds a key from our CA and we show our certificate.
+   */
+  private connectSealed(url: string, id: Identity) {
+    const raw = new WebSocket(url, { maxPayload: MAX_LINK_MESSAGE_BYTES, handshakeTimeout: 15_000 });
+    this.ws = raw;
+    let attached = false;
+    raw.on("error", (err) => {
+      if (!attached && (!this.connectedOnce || this.wait <= 1_000)) this.logger.warn(`Gateway not reachable (${err.message}).`);
+    });
+    raw.on("unexpected-response", (_req, res) => this.logger.warn(`The gateway refused the link (${res.statusCode}).`));
+    raw.on("close", () => {
+      if (attached || this.ws !== raw) return;
+      this.ws = null;
+      this.retry();
+    });
+    raw.once("open", async () => {
+      try {
+        const seal = await sealAsAgent(raw, url, { ca: id.ca }, { signKey: createPrivateKey(id.key) });
+        const verdict = await seal.authenticate(seal.signLink(id.cert));
+        if (verdict.t !== "ok") {
+          this.logger.warn(
+            verdict.t === "refused" && verdict.status === 401
+              ? "The gateway refused this agent's certificate (revoked, or enrolled again elsewhere). Enrol again with a new code: pnpm enrol <code>"
+              : `The gateway refused the link: ${verdict.t === "refused" ? verdict.message : "unexpected answer"}`,
+          );
+          raw.close(1000, "refused");
+          return;
+        }
+        attached = true;
+        // Same handling as a TLS socket from here on: SealedSocket opens and seals each frame.
+        this.attach(seal.socket as unknown as WebSocket, true);
+      } catch (err) {
+        this.logger.warn(`Sealed link handshake failed: ${err instanceof Error ? err.message : String(err)}`);
+        raw.terminate();
+      }
+    });
+  }
+
+  /** Listen on the link's socket; `openNow` when it is already open (sealed, after the handshake). */
+  private attach(ws: WebSocket, openNow: boolean) {
     this.ws = ws;
     this.welcomed = false;
     let tokens = RATE_BURST;
     let last = Date.now();
 
-    ws.on("open", () => {
+    const onOpen = () => {
       this.connectedOnce = true;
       this.frame(ws, {
         t: "hello",
@@ -184,7 +232,9 @@ export class LinkService implements OnApplicationBootstrap, OnModuleDestroy {
         ws.once("pong", () => (answered = true));
         ws.ping();
       }, this.cfg.linkHeartbeatMs);
-    });
+    };
+    if (openNow) onOpen();
+    else ws.on("open", onOpen);
     ws.on("message", (data, isBinary) => {
       const now = Date.now();
       tokens = Math.min(RATE_BURST, tokens + ((now - last) / 1000) * RATE_PER_S);

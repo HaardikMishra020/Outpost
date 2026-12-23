@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MAX_TASK_LIMITS, type Model } from "@outpost/agent";
+import { linkUrlAllowed } from "@outpost/shared";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -69,7 +70,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     if (u.origin !== o) throw new Error(`OUTPOST_APPROVAL_ORIGINS: "${o}" is not an origin (scheme://host[:port]).`);
     if (u.protocol !== "https:" && u.hostname !== "localhost") throw new Error(`OUTPOST_APPROVAL_ORIGINS: "${o}" must use https (passkeys need it, except on localhost).`);
   }
-  if (gatewayLink && !gatewayLink.startsWith("wss://")) throw new Error("OUTPOST_GATEWAY_LINK must start with wss://");
+  if (gatewayLink && !linkUrlAllowed(gatewayLink, "sealed")) throw new Error("OUTPOST_GATEWAY_LINK must start with wss:// (ws:// only to localhost, for a sealed link)");
 
   const localEnrolFile = path.resolve(env.OUTPOST_AGENT_ENROL_FILE?.trim() || path.join(dataDir, "agent-enrol"));
   const floor = [

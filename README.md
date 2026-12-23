@@ -344,6 +344,24 @@ Agents don't go through Caddy: they dial `wss://<domain>:3001/agent` straight to
 3. `sudo systemctl start outpost`.
 4. Open `https://<domain>`, sign in, and set up two-factor sign-in: **every account must** (`OUTPOST_REQUIRE_2FA=true`); until it does, it can only reach its Account page.
 
+### The gateway in Docker (one port, behind any HTTPS proxy)
+
+Use this where the gateway sits behind a proxy you don't control, or where a second open port is a problem: a shared server whose router only forwards to containers, a platform router, a load balancer. The image runs the website, sign-in, admin and the agents' link all on **one port (3000)**, with the **sealed link** (`OUTPOST_AGENT_LINK=sealed`). Agents connect to `wss://<your address>/agent` through the same HTTPS proxy as the website, so you open only 443, and agent servers open nothing (they always dial out).
+
+The proxy can't impersonate the gateway or read the link. Agents still pin the gateway's own CA, and the link is end-to-end encrypted and signed inside the WebSocket (see "Security in this build").
+
+```bash
+cp deploy/docker.env.example outpost.env      # fill in OUTPOST_PUBLIC_ORIGINS, the AI key, the first admin
+docker compose run --rm -it outpost node apps/gateway/scripts/hash-password.mjs   # paste into OUTPOST_PASSWORD_HASH
+docker compose up -d --build
+```
+
+- Data, the private CA and the audit log are in the `outpost-data` volume (`/data`). Keep it and back it up: losing the CA means re-enrolling every server.
+- The compose file publishes `127.0.0.1:3000` only. Point your HTTPS proxy at it, and let it pass WebSocket upgrades (`Upgrade`/`Connection` headers) for `/ws` (the browser) and `/agent` (agents). Keep its read timeout above a minute.
+- Outpost reads `outpost.env` itself (mounted read-only), so write values as they are, including the `$` in the password hash. On Linux the container runs as uid 1000: `sudo chown 1000 outpost.env && chmod 600 outpost.env`.
+- The image believes `X-Forwarded-For` only from private ranges (Docker networks). To narrow `OUTPOST_TRUSTED_PROXIES` to your proxy's address, set it under `environment:` in `docker-compose.yml`, since the image's own settings win over `outpost.env`.
+- Update: `git pull && docker compose up -d --build`.
+
 ### An agent (each server)
 
 On the admin page, **Server → Add a server**: name it, confirm, and copy the command it shows. On the server (Linux with systemd, x86_64 or arm64):
@@ -424,6 +442,7 @@ docker run --rm outpost-linux-check
 - **Every state-changing `/api` request** must come from the app's own address (`Origin` check), on top of `SameSite=Strict`.
 - **Roles are checked on the server** for every admin route, never only in the page. A user asking for someone else's conversation gets "not found".
 - **Gateway and agent:** the gateway holds the AI key and makes every AI call (only for a task it started on that agent, with that task's model, at most `OUTPOST_AI_CALLS_PER_AGENT` at once, each audited with tokens but not content), and never touches workspace files. A gateway taken over could spend the key or change the AI's replies; the agent treats replies as untrusted anyway, checks every tool call itself, and risky steps still need a passkey signature. The agent connects out to it over mutual TLS 1.3 with certificates from the gateway's own CA (enrolled with a one-time code it checks against the CA's fingerprint, renewed automatically, revocable from the admin page), accepts only the fixed numbered link messages, validated with zod, and checks every workspace, mode and change itself. While both run on one machine as one user, the agent could read the CA key; step 8 puts them on separate machines.
+- **The sealed link** (`OUTPOST_AGENT_LINK=sealed`, the Docker image's default) gives the same guarantees through a proxy that ends TLS. Inside an ordinary WebSocket, the agent and gateway run a signed ephemeral ECDH handshake (P-256). The gateway signs with its link key from its own CA, for the host and path the agent dialled, and the agent checks it against the CA it pinned at enrolment. The agent signs with its enrolled key, and the gateway checks the certificate, its expiry and revocation. Every later frame is AES-256-GCM with a key per direction and a strict counter, so anything read, changed, replayed, reordered or dropped by the proxy is useless or closes the link. Enrolment runs inside it too, so the one-time code is never visible to the proxy. Tests: `apps/gateway/test/seal.test.ts`, and `sealed-e2e.test.ts` through a TLS-terminating proxy.
 - **Database:** `data/outpost.db` (gateway) and `data/agent.db` (agent) are among Outpost's own files, which the AI never reads or changes, wherever they are. Deleted rows are overwritten (`secure_delete`). Saved conversations contain what the AI read (already redacted); treat the file like the audit log.
 - **WebSocket:** checked before the connection is accepted (path, `Origin` and session). Messages are validated and rate-limited. Logout closes the socket.
 - **Headers:** a Content-Security-Policy that only allows the app's own scripts and connections, plus `frame-ancestors 'none'`, `nosniff` and no referrer.

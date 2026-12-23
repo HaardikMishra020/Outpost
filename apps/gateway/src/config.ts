@@ -4,7 +4,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { AGENT_LINK_PATH } from "@outpost/shared";
+import { AGENT_LINK_PATH, LINK_MODES, linkUrlAllowed, type LinkMode } from "@outpost/shared";
 import { fileURLToPath } from "node:url";
 import type { Model } from "@outpost/agent";
 
@@ -55,13 +55,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     env.OUTPOST_DB?.trim() === ":memory:"
       ? ":memory:"
       : outside("OUTPOST_DB", path.resolve(env.OUTPOST_DB?.trim() || path.join(REPO_ROOT, "data", "outpost.db")));
-  // Agents dial in here, with mutual TLS. Local only by default.
+  // How agents reach us. tls: mutual TLS on our own agent port. sealed: a WebSocket at /agent on
+  // the main port, through any HTTPS proxy, secured inside the WebSocket (@outpost/shared/seal).
+  const linkMode = (env.OUTPOST_AGENT_LINK?.trim() || "tls") as LinkMode;
+  if (!LINK_MODES.includes(linkMode)) throw new Error(`OUTPOST_AGENT_LINK must be one of ${LINK_MODES.join(", ")}`);
+  // Agents dial in here, with mutual TLS (tls mode only). Local only by default.
   const agentHost = env.OUTPOST_AGENT_HOST?.trim() || "127.0.0.1";
   const agentPort = Number(env.OUTPOST_AGENT_PORT ?? 3001);
-  if (agentPort === port) throw new Error("OUTPOST_AGENT_PORT must differ from OUTPOST_PORT.");
+  if (linkMode === "tls" && agentPort === port) throw new Error("OUTPOST_AGENT_PORT must differ from OUTPOST_PORT.");
   // The address agents use, as written into enrolment codes and the gateway's certificate.
-  const agentUrl = new URL(env.OUTPOST_AGENT_PUBLIC_URL?.trim() || `wss://localhost:${agentPort}${AGENT_LINK_PATH}`);
-  if (agentUrl.protocol !== "wss:") throw new Error("OUTPOST_AGENT_PUBLIC_URL must start with wss://");
+  // Sealed: by default the page's own address (first public origin), with wss:// and /agent.
+  const pageUrl = new URL(publicOrigins[0] ?? `http://localhost:${port}`);
+  const defaultAgentUrl =
+    linkMode === "sealed"
+      ? `${pageUrl.protocol === "https:" ? "wss:" : "ws:"}//${pageUrl.host}${AGENT_LINK_PATH}`
+      : `wss://localhost:${agentPort}${AGENT_LINK_PATH}`;
+  const agentUrl = new URL(env.OUTPOST_AGENT_PUBLIC_URL?.trim() || defaultAgentUrl);
+  if (!linkUrlAllowed(agentUrl.toString(), linkMode)) {
+    throw new Error("OUTPOST_AGENT_PUBLIC_URL must start with wss:// (ws:// only to localhost, with OUTPOST_AGENT_LINK=sealed)");
+  }
+  if (linkMode === "sealed" && agentUrl.pathname !== AGENT_LINK_PATH) throw new Error(`OUTPOST_AGENT_PUBLIC_URL must end in ${AGENT_LINK_PATH} with the sealed link.`);
+  // Proxies whose X-Forwarded-For is believed (OUTPOST_TRUST_PROXY). In Docker the proxy comes
+  // from the bridge network, so add its range, e.g. 172.16.0.0/12.
+  const trustedProxies = ["127.0.0.1", "::1", ...(env.OUTPOST_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean)];
   const dataDir = dbFile === ":memory:" ? path.join(REPO_ROOT, "data") : path.dirname(dbFile);
   // The private certificate authority's key. Outside every workspace, like the database.
   const caDir = outside("OUTPOST_CA_DIR", path.resolve(env.OUTPOST_CA_DIR?.trim() || path.join(dataDir, "ca")));
@@ -84,6 +100,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     aiKey: env.AI_GATEWAY_KEY?.trim() || "",
     /** AI calls one server may have going at once. */
     aiCallsPerAgent: Number(env.OUTPOST_AI_CALLS_PER_AGENT ?? 4),
+    linkMode,
     agentHost,
     agentPort,
     agentUrl: agentUrl.toString().replace(/\/$/, ""),
@@ -124,6 +141,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
      * is read from X-Forwarded-For, but only when the request itself comes from this machine.
      */
     trustProxy: (env.OUTPOST_TRUST_PROXY ?? "false").trim() === "true",
+    /** Addresses (or CIDR ranges) a proxy's X-Forwarded-For is believed from, when trustProxy is on. */
+    trustedProxies,
     /** Every account must turn on 2FA before it can do anything else (the server install sets this). */
     requireTwoFactor: (env.OUTPOST_REQUIRE_2FA ?? "false").trim() === "true",
     sessionHours: Number(env.OUTPOST_SESSION_HOURS ?? 8),

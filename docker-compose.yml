@@ -1,0 +1,30 @@
+# The Outpost gateway in Docker. Put your settings in outpost.env next to this file (start
+# from deploy/docker.env.example; never commit it), then:
+#
+#   docker compose up -d --build
+#   docker compose logs -f outpost
+#
+# outpost.env is read by Outpost itself, not by Compose, so values (like the password hash,
+# which has $ in it) are taken exactly as written. Behind an HTTPS proxy, set
+# OUTPOST_PUBLIC_ORIGINS=https://<your address> there: agents then use wss://<your address>/agent
+# through the same proxy.
+services:
+  outpost:
+    build: .
+    image: outpost-gateway
+    volumes:
+      - outpost-data:/data
+      # Fails to start if outpost.env is missing, instead of making an empty folder in its place.
+      - type: bind
+        source: ./outpost.env
+        target: /config/outpost.env
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      # Only this machine: the HTTPS proxy in front forwards to it.
+      - "127.0.0.1:${OUTPOST_HOST_PORT:-3000}:3000"
+    restart: unless-stopped
+
+volumes:
+  outpost-data:

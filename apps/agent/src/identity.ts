@@ -14,13 +14,17 @@ import fs from "node:fs";
 import https from "node:https";
 import path from "node:path";
 import tls, { type TLSSocket } from "node:tls";
-import { AGENT_ENROL_PATH, decodeEnrolment, enrolProofText, renewProofText, type EnrolResponse } from "@outpost/shared";
+import { AGENT_ENROL_PATH, decodeEnrolment, enrolProofText, renewProofText, type EnrolResponse, type EnrolmentCode, type LinkMode } from "@outpost/shared";
+import { sealAsAgent } from "@outpost/shared/seal";
+import WebSocket from "ws";
 
 export type Identity = {
   agentId: string;
   name: string;
   /** The gateway's link address, wss://... */
   url: string;
+  /** How the link is made: missing means tls (identities from before the sealed link). */
+  mode?: LinkMode;
   key: string;
   cert: string;
   ca: string;
@@ -79,6 +83,7 @@ export function withNewCert(id: Identity, key: KeyObject, cert: string): Identit
 export async function enrol(text: string): Promise<Identity> {
   const e = decodeEnrolment(text);
   if (!e) throw new Error("That is not an Outpost enrolment code (it starts with outpost1.).");
+  if (e.mode === "sealed") return enrolSealed(e);
   const link = new URL(e.url);
   const { privateKey, publicKey, proof } = newKey((pub) => enrolProofText(e.code, pub));
   const body = JSON.stringify({ code: e.code, publicKey, proof });
@@ -146,4 +151,43 @@ function pinned(socket: TLSSocket, host: string, fingerprint: string): string | 
   if (tls.checkServerIdentity(host, leaf)) return `its certificate is not for ${host}`;
   if (Date.parse(cert.validTo) < Date.now()) return "its certificate has expired";
   return null;
+}
+
+/**
+ * Enrolment over the sealed link: an ordinary WebSocket (through whatever HTTPS proxy is in
+ * front), where the gateway proves it holds a key from the CA in the code before the code is sent.
+ */
+async function enrolSealed(e: EnrolmentCode): Promise<Identity> {
+  const { privateKey, publicKey, proof } = newKey((pub) => enrolProofText(e.code, pub));
+  const raw = new WebSocket(e.url, { handshakeTimeout: 20_000 });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      raw.once("open", () => resolve());
+      raw.once("error", reject);
+      raw.once("unexpected-response", (_req, res) => reject(new Error(`The gateway answered ${res.statusCode} instead of opening the link.`)));
+    });
+    let seal: Awaited<ReturnType<typeof sealAsAgent>>;
+    try {
+      seal = await sealAsAgent(raw, e.url, { fingerprint: e.ca });
+    } catch (err) {
+      throw new Error(`Not sending the code: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const verdict = await seal.authenticate({ t: "enrol", code: e.code, publicKey, proof });
+    if (verdict.t === "refused") throw new Error(verdict.message);
+    if (verdict.t !== "enrolled") throw new Error("The gateway answered something unexpected.");
+    if (new X509Certificate(verdict.ca).fingerprint256 !== e.ca) throw new Error("The gateway sent a different CA than the code names.");
+    const id: Identity = {
+      agentId: verdict.agentId,
+      name: verdict.name,
+      url: e.url,
+      mode: "sealed",
+      key: privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+      cert: verdict.cert,
+      ca: verdict.ca,
+    };
+    check(id);
+    return id;
+  } finally {
+    raw.close();
+  }
 }

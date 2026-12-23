@@ -243,12 +243,30 @@ export type GatewayFrame = z.infer<typeof GatewayFrame>;
 // ---------- enrolment ----------
 
 /** What the admin page hands out: where the gateway is, the one-time code, and its CA's fingerprint to trust. */
-export type EnrolmentCode = { url: string; code: string; ca: string };
+export type EnrolmentCode = { url: string; code: string; ca: string; mode?: LinkMode };
+
+/**
+ * How an agent reaches the gateway. tls: mutual TLS straight to the gateway's own port.
+ * sealed: an ordinary WebSocket that may pass any HTTPS proxy, secured inside (see seal.ts).
+ */
+export const LINK_MODES = ["tls", "sealed"] as const;
+export type LinkMode = (typeof LINK_MODES)[number];
+
+/** wss:// anywhere; ws:// only to this machine (a local gateway, sealed link). */
+export const linkUrlAllowed = (url: string, mode: LinkMode) => {
+  try {
+    const u = new URL(url);
+    if (u.protocol === "wss:") return true;
+    return mode === "sealed" && u.protocol === "ws:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
+};
 
 const ENROL_PREFIX = "outpost1.";
 
 export function encodeEnrolment(e: EnrolmentCode): string {
-  const json = JSON.stringify({ u: e.url, c: e.code, f: e.ca });
+  const json = JSON.stringify({ u: e.url, c: e.code, f: e.ca, ...(e.mode && e.mode !== "tls" ? { m: e.mode } : {}) });
   return ENROL_PREFIX + btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
@@ -257,8 +275,13 @@ export function decodeEnrolment(text: string): EnrolmentCode | null {
   if (!t.startsWith(ENROL_PREFIX) || t.length > 1_000) return null;
   try {
     const raw = JSON.parse(atob(t.slice(ENROL_PREFIX.length).replace(/-/g, "+").replace(/_/g, "/")));
-    const parsed = z.object({ u: z.string().regex(/^wss:\/\//).max(300), c: z.string().min(20).max(100), f: z.string().regex(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/) }).safeParse(raw);
-    return parsed.success ? { url: parsed.data.u, code: parsed.data.c, ca: parsed.data.f } : null;
+    const parsed = z
+      .object({ u: z.string().max(300), c: z.string().min(20).max(100), f: z.string().regex(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/), m: z.enum(LINK_MODES).optional() })
+      .safeParse(raw);
+    if (!parsed.success) return null;
+    const mode = parsed.data.m ?? "tls";
+    if (!linkUrlAllowed(parsed.data.u, mode)) return null;
+    return { url: parsed.data.u, code: parsed.data.c, ca: parsed.data.f, mode };
   } catch {
     return null;
   }

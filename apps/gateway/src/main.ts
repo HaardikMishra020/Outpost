@@ -28,8 +28,8 @@ async function bootstrap() {
 
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule.forConfig(cfg),
-    // Forwarded addresses are believed only from a proxy on this machine (OUTPOST_TRUST_PROXY).
-    new FastifyAdapter({ bodyLimit: 64 * 1024, trustProxy: cfg.trustProxy ? ["127.0.0.1", "::1"] : false }),
+    // Forwarded addresses are believed only from a proxy on this machine, or OUTPOST_TRUSTED_PROXIES (OUTPOST_TRUST_PROXY).
+    new FastifyAdapter({ bodyLimit: 64 * 1024, trustProxy: cfg.trustProxy ? cfg.trustedProxies : false }),
     { logger: ["log", "warn", "error"] },
   );
   await app.register(fastifyCookie);

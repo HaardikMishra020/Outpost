@@ -1,7 +1,9 @@
 # Caddy in front of the Outpost gateway: HTTPS for the website (certificates from
 # Let's Encrypt, renewed by Caddy). Installed by deploy/install.sh --domain, which
-# fills in @DOMAIN@. Agents don't come through here: they dial the gateway's own
-# port (3001) with mutual TLS, so their client certificates are checked.
+# fills in @DOMAIN@. With install.sh's default (OUTPOST_AGENT_LINK=tls), agents don't come
+# through here: they dial the gateway's own port (3001) with mutual TLS. With
+# OUTPOST_AGENT_LINK=sealed they come through here too, at /agent (reverse_proxy passes
+# WebSockets on), and are checked inside the link, so no second port is needed.
 @DOMAIN@ {
 	encode gzip
 	reverse_proxy 127.0.0.1:3000
