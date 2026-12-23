@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RuleSet, checkPowerShell, macCritical, macSecret, parsePowerShell, psCopySources, psRemovingParts, windowsCritical, windowsSecret, type AccessScope, type ShellContext } from "../src/index.js";
+import { RuleSet, checkPowerShell, macCritical, macRelative, macSecret, parsePowerShell, psCopySources, psRemovingParts, windowsCritical, windowsSecret, type AccessScope, type ShellContext } from "../src/index.js";
 
 // Windows paths by Windows' rules, so these run on every system.
 const scope: AccessScope = { roots: ["C:\\"], floor: ["C:\\Program Files\\Outpost", "C:\\ProgramData\\Outpost"], secretsAllowed: [] };
@@ -98,6 +98,10 @@ describe("places on Windows and macOS", () => {
     expect(windowsCritical("C:\\inetpub\\x")).toBeNull();
     expect(macSecret("/Users/bob/Library/Keychains/login.keychain-db")).toBe(true);
     expect(macSecret("/private/var/db/dslocal/nodes")).toBe(true);
+    // /var is a link to /private/var: the same place whichever way it is written.
+    expect(macRelative("/private/var/lib/outpost/agent", "/var/lib/Outpost/agent/identity")).toBe("identity");
+    expect(macRelative("/var/lib/outpost", "/private/var/lib/outpost")).toBe("");
+    expect(macRelative("/var/lib/outpost", "/private/varied")).toMatch(/^\.\./);
     expect(macCritical("/System/Library/x")).toBeTruthy();
     expect(macCritical("/Users/Shared/outpost/x")).toBeNull();
   });

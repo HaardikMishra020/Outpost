@@ -33,6 +33,8 @@ param(
 function Install-OutpostAgent {
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
+  # Its own modules first: started from PowerShell 7, Windows PowerShell finds that one's and can't load them.
+  $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
   $Gateway = '@GATEWAY@'
   $Version = '@VERSION@'
   $Bundles = @{

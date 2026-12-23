@@ -9,7 +9,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { FLOOR_REASON, SECRET_REASON, inFloor, isSecretPath, secretAllowed, within, type AccessScope } from "./access.js";
+import { FLOOR_REASON, SECRET_REASON, inFloor, isSecretPath, relativePath, secretAllowed, within, type AccessScope } from "./access.js";
 import type { RuleSet } from "./rules.js";
 
 export type GuardResult =
@@ -178,7 +178,7 @@ export class PathGuard {
     const allowedSecret = secretAllowed(this.scope, abs);
     const inside = isInside(this.root, abs);
     const base = inside ? this.root : (this.scope?.roots.find((r) => isInside(r, abs)) ?? this.root);
-    for (const segment of path.relative(base, abs).split(path.sep).filter(Boolean)) {
+    for (const segment of relativePath(base, abs).split(path.sep).filter(Boolean)) {
       if (allowedSecret && isProtectedName(segment) && segment.toLowerCase() !== ".git") continue;
       // Without a scope (the folder-only guard of before step 8) names are checked strictly, as then.
       const bad = this.scope ? checkSystemName(segment) : checkName(segment);

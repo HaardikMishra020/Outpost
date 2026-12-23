@@ -63,4 +63,5 @@ jobs:
       - name: Install, use, kill, update and remove the agent
         run: node scripts/check-agent-install.mjs --this-machine
       - name: The tests on this system
-        run: pnpm --filter @outpost/agent --filter @outpost/agent-app exec vitest run
+        if: success() || failure()
+        run: pnpm --no-bail --filter @outpost/agent --filter @outpost/agent-app exec vitest run

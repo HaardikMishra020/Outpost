@@ -162,9 +162,13 @@ export function mentionsMetadata(text: string): boolean {
   return METADATA_HOSTS.some((h) => t.includes(h));
 }
 
+/** On macOS /var/x and /private/var/x are one place, and case doesn't count: from one to the other. */
+export const macRelative = (from: string, to: string) => path.posix.relative(macSlashed(from), macSlashed(to));
+export const relativePath = (from: string, to: string) => (isMac ? macRelative(from, to) : path.relative(from, to));
+
 /** True if `child` is `root` or inside it (case-insensitive on Windows and macOS, as their disks are). */
 export function within(root: string, child: string): boolean {
-  const rel = isMac ? path.relative(root.toLowerCase(), child.toLowerCase()) : path.relative(root, child);
+  const rel = relativePath(root, child);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 

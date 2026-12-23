@@ -39,7 +39,10 @@ const base = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-install-check-"));
 let gatewayLog = "";
 let gateway;
 
+let lastOutput = "";
 function fail(message) {
+  // On GitHub, also as an annotation: readable without opening the log.
+  if (process.env.GITHUB_ACTIONS) console.log(`::error::${`${message}\n${lastOutput.slice(-3000)}`.replace(/%/g, "%25").replace(/\r/g, "").replace(/\n/g, "%0A")}`);
   console.error(`\nFAILED: ${message}`);
   if (gatewayLog) console.error(`--- gateway ---\n${gatewayLog.slice(-3000)}`);
   const log = win ? `${data}\\logs\\agent.log` : "/var/log/outpost/agent/agent.log";
@@ -61,15 +64,19 @@ async function until(fn, what, seconds) {
     await wait(500);
   }
 }
+// A window someone opens doesn't have PowerShell 7's module path, which GitHub's steps do.
+const windowEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== "psmodulepath"));
 /** Run a line as a person would paste it. */
 function paste(line) {
   const r = win
-    ? spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", line], { stdio: "inherit" })
-    : spawnSync("bash", ["-c", line], { stdio: "inherit" });
+    ? spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", line], { encoding: "utf8", env: windowEnv })
+    : spawnSync("bash", ["-c", line], { encoding: "utf8" });
+  lastOutput = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ?? ""}`;
+  console.log(lastOutput);
   return r.status;
 }
 const output = (cmd, args) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8" });
+  const r = spawnSync(cmd, args, { encoding: "utf8", env: windowEnv });
   return `${r.stdout ?? ""}${r.stderr ?? ""}`;
 };
 
