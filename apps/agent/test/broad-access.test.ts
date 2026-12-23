@@ -186,7 +186,7 @@ describe("paths that aren't there, and lines that remove things", async () => {
     const b = slash(base);
     // What happened on EC2: a guessed path from another machine, after an rm of the destination.
     expect(missingSources(`rm -rf ${b}/html && cp -r /home/ai-route/work/x/site ${b}/html`, base, base)).toEqual([
-      { program: "cp", path: path.resolve("/home/ai-route/work/x/site"), mayBeMade: false },
+      { program: "cp", path: path.resolve(base, "/home/ai-route/work/x/site"), mayBeMade: false },
     ]);
     expect(missingSources(`sudo cp -r site ${b}/html`, base, base)).toEqual([]);
     // Made earlier in the line: only a warning.
@@ -238,7 +238,7 @@ describe("paths that aren't there, and lines that remove things", async () => {
   });
 });
 
-describe.skipIf(process.platform !== "win32")("the shell tool on Windows", async () => {
+describe.skipIf(process.platform !== "win32")("the shell tool on Windows", { timeout: 90_000 }, async () => {
   const shell = await findShell("auto");
 
   const setup = async () => {

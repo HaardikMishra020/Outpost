@@ -142,7 +142,8 @@ const api = async (method, url, body) => {
   if (!res.ok) fail(`${method} ${url}: ${res.status} ${await res.text()}`);
   return res.json();
 };
-const connected = async () => (await api("GET", "/api/admin/agents")).items.find((a) => a.connected);
+// A kept-alive connection may have gone stale while an install ran: then just ask again.
+const connected = () => api("GET", "/api/admin/agents").then((r) => r.items.find((a) => a.connected), () => null);
 
 // ---------- install ----------
 const made = await api("POST", "/api/admin/agents", { name: "Install check", confirmPassword: PASSWORD });
