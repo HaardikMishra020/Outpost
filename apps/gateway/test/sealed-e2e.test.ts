@@ -237,7 +237,7 @@ describe("sealed link through a TLS-terminating proxy", () => {
     const res = await api("GET", "/api/admin/tools", cookie);
     expect(res.status).toBe(200);
     const agents = await (await api("GET", "/api/admin/agents", cookie)).json();
-    expect(agents.items.find((a: any) => a.connected)).toMatchObject({ name: "This computer", version: "0.7.0" });
+    expect(agents.items.find((a: any) => a.connected)).toMatchObject({ name: "This computer", version: "0.8.0" });
   });
 
   it("comes back after the connection drops", async () => {

@@ -298,9 +298,12 @@ export class Sandbox {
   }
 }
 
+export type ShellKind = "bash" | "powershell";
+
 export type HostRunSpec = {
-  /** The shell (bash) that runs the line. */
+  /** The shell (bash or powershell.exe) that runs the line. */
   shell: string;
+  kind?: ShellKind;
   line: string;
   /** Absolute folder to start in. */
   cwd: string;
@@ -317,7 +320,7 @@ export type HostRunSpec = {
  */
 export function runOnHost(spec: HostRunSpec): Promise<RunOutcome> {
   const env: NodeJS.ProcessEnv = {
-    PATH: process.platform === "win32" ? process.env.PATH : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    PATH: process.platform === "win32" ? process.env.PATH : `${process.platform === "darwin" ? "/opt/homebrew/bin:/opt/homebrew/sbin:" : ""}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
     HOME: spec.home,
     LANG: "C.UTF-8",
     TERM: "dumb",
@@ -330,9 +333,9 @@ export function runOnHost(spec: HostRunSpec): Promise<RunOutcome> {
     PYTHONUNBUFFERED: "1",
     PIP_DISABLE_PIP_VERSION_CHECK: "1",
   };
-  if (process.platform === "win32") for (const k of ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "PATHEXT"]) if (process.env[k]) env[k] = process.env[k];
+  if (process.platform === "win32") for (const k of WINDOWS_ENV) if (process.env[k]) env[k] = process.env[k];
   const started = Date.now();
-  const child = spawn(spec.shell, ["-c", spec.line], {
+  const child = spawn(spec.shell, spec.kind === "powershell" ? powershellArgs(spec.line) : ["-c", spec.line], {
     cwd: spec.cwd,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -340,6 +343,30 @@ export function runOnHost(spec: HostRunSpec): Promise<RunOutcome> {
     detached: process.platform !== "win32",
   });
   return collect(child, { root: spec.cwd, cwd: ".", program: path.basename(spec.shell), args: [], timeoutMs: spec.timeoutMs, hosts: [], signal: spec.signal, onOutput: spec.onOutput }, started, null, "none");
+}
+
+/** What Windows and its programs need to find their own places. None of it is secret, or Outpost's. */
+const WINDOWS_ENV = ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "PATHEXT", "ComSpec", "OS", "COMPUTERNAME", "USERNAME", "USERDOMAIN", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ALLUSERSPROFILE",
+  "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"];
+
+/** Longer lines don't fit in one Windows command line once encoded. */
+export const POWERSHELL_MAX = 10_000;
+
+/**
+ * Run one line with Windows PowerShell. It is passed encoded, so no quoting on the way can change
+ * it. It stops at the first cmdlet that fails, as a person reading the card would expect, and ends
+ * with the last program's exit code. PATH is read again, so a program just installed is found.
+ */
+export function powershellArgs(line: string): string[] {
+  const script = [
+    "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding",
+    "$env:Path=[Environment]::GetEnvironmentVariable('Path','Machine')+';'+$env:Path; $global:LASTEXITCODE=0",
+    line,
+    "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+  ].join("\n");
+  return ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-Command",
+    // Not -EncodedCommand: with it, errors come out as XML.
+    `& ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${Buffer.from(script, "utf16le").toString("base64")}'))))`];
 }
 
 /** Protected names in the workspace (folders end with a separator), up to the scan limit. */

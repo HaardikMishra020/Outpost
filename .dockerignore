@@ -14,3 +14,4 @@ mcp/*/.venv/
 .git/
 dist-bundles/
 outpost.env
+*recovery-codes*

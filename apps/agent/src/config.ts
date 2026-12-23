@@ -82,12 +82,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     path.dirname(auditLog),
     envFile,
     localEnrolFile,
+    // The PowerShell installer's places (install-agent.ps1), and launchd's on macOS.
+    ...(process.platform === "win32" ? [path.join(env.ProgramFiles ?? "C:\\Program Files", "Outpost"), path.join(env.ProgramData ?? "C:\\ProgramData", "Outpost")] : []),
+    ...(process.platform === "darwin" ? ["/Library/LaunchDaemons/online.outpost.agent.plist"] : []),
     ...(process.platform === "win32" ? [] : ["/etc/outpost", "/opt/outpost", "/var/lib/outpost", "/var/log/outpost", "/etc/systemd/system/outpost.service", "/etc/systemd/system/outpost-agent.service", "/etc/systemd/system/outpost-agent.service.d", "/usr/local/sbin/outpost-admin", "/usr/local/sbin/outpost-agent", "/etc/systemd/system/outpost.service.d"]),
     ...listed("OUTPOST_FLOOR"),
   ].map((p) => path.resolve(p));
   // The shell tool: bash on the server, under the rules. "off" turns it off.
   const shellSetting = env.OUTPOST_SHELL?.trim() || "auto";
-  const systemSnapshots = env.OUTPOST_SYSTEM_SNAPSHOTS !== undefined ? listed("OUTPOST_SYSTEM_SNAPSHOTS") : process.platform === "win32" ? [] : ["/etc"];
+  const systemSnapshots = env.OUTPOST_SYSTEM_SNAPSHOTS !== undefined ? listed("OUTPOST_SYSTEM_SNAPSHOTS") : process.platform === "win32" ? [] : [process.platform === "darwin" ? "/private/etc" : "/etc"];
 
   return {
     /**
@@ -102,10 +105,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     floor: [...new Set(floor)],
     /** Secret paths (keys, .env...) the AI may read and change anyway. Everything it reads goes to the AI gateway. */
     secretsAllowed: listed("OUTPOST_SECRETS_ALLOW"),
-    /** bash for the shell tool: "auto" (found on the server), "off", or a full path. */
+    /** The shell tool's shell: "auto" (bash, or Windows PowerShell on Windows), "bash", "off", or a full path. */
     shell: shellSetting,
     /** HOME for commands the shell tool runs. */
-    commandHome: env.OUTPOST_COMMAND_HOME?.trim() || (process.platform === "win32" ? (env.USERPROFILE ?? "C:\\") : "/root"),
+    commandHome: env.OUTPOST_COMMAND_HOME?.trim() || (process.platform === "win32" ? (env.USERPROFILE ?? "C:\\") : process.platform === "darwin" ? "/var/root" : "/root"),
     /** System folders kept in undo snapshots too (default /etc on Linux), so changes there can be undone. */
     systemSnapshots,
     /** The most a workspace's task limits may be (set per workspace on the admin page). */

@@ -7,7 +7,7 @@
 FROM node:26-trixie-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git python3 python3-venv ca-certificates bubblewrap util-linux curl xz-utils \
+ && apt-get install -y --no-install-recommends git python3 python3-venv ca-certificates bubblewrap util-linux curl xz-utils zip unzip \
  && rm -rf /var/lib/apt/lists/*
 
 # Node 25+ no longer ships corepack: install the pnpm version package.json pins.

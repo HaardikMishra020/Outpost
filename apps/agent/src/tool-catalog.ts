@@ -46,7 +46,7 @@ const INFO: Record<string, Info> = {
   shell: {
     title: "Run on the server",
     summary:
-      "Runs a command line with bash on the server itself, not in the sandbox: packages, services, configuration, logs. Each part is checked before it runs; changes to SSH, sudo, users, the firewall, networking, disks or rebooting always ask; Outpost's own files and secrets are refused.",
+      "Runs a command line with bash (Windows PowerShell on Windows) on the server itself, not in the sandbox: packages, services, configuration, logs. Each part is checked before it runs; changes to SSH, sudo, users, the firewall, networking, disks or rebooting always ask; Outpost's own files and secrets are refused.",
   },
   read_process_output: { title: "Read a program's output", summary: "The new output of a program started in this task, and whether it still runs." },
   stop_process: { title: "Stop a program", summary: "Stops a program started in this task." },

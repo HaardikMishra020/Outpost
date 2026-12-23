@@ -9,7 +9,7 @@ FROM ubuntu:24.04
 ARG NODE_VERSION=26.13.1
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
- && apt-get install -y --no-install-recommends systemd systemd-sysv dbus ca-certificates curl xz-utils libatomic1 git python3 python3-venv bubblewrap util-linux \
+ && apt-get install -y --no-install-recommends systemd systemd-sysv dbus ca-certificates curl xz-utils zip unzip libatomic1 git python3 python3-venv bubblewrap util-linux \
  && rm -rf /var/lib/apt/lists/*
 # Node.js from nodejs.org, checked against the published checksum.
 RUN cd /tmp \

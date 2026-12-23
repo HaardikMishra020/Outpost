@@ -14,6 +14,8 @@
 Description=Outpost agent (works on this server)
 After=network-online.target
 Wants=network-online.target
+# Never give up starting it again, however often it failed.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -31,7 +33,8 @@ Environment=OUTPOST_AGENT_AUDIT_LOG=/var/log/outpost/agent/audit.jsonl
 Environment=OUTPOST_AGENT_IDENTITY_DIR=/var/lib/outpost/agent/identity
 Environment=OUTPOST_AGENT_ENROL_FILE=/var/lib/outpost/agent-enrol
 ExecStart=/opt/outpost/agent/node/bin/node /opt/outpost/agent/apps/agent/dist/main.js
-Restart=on-failure
+# Starts with the server (enabled by the installer) and comes back whatever ended it.
+Restart=always
 RestartSec=5
 TimeoutStopSec=20
 # Commands it started end with it.

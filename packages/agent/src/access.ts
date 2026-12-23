@@ -20,15 +20,74 @@
 import path from "node:path";
 
 const isWindows = process.platform === "win32";
+const isMac = process.platform === "darwin";
 
 /**
  * Forward slashes everywhere, and on Windows lower-case with the drive taken
- * off (C:\etc\ssh -> /etc/ssh): for pattern checks only.
+ * off (C:\etc\ssh -> /etc/ssh): for pattern checks only. macOS ignores case too,
+ * and its /etc, /var and /tmp are links into /private.
  */
 export function slashed(p: string): string {
   const s = p.split(path.sep).join("/");
-  return isWindows ? s.replace(/^[a-zA-Z]:/, "").toLowerCase() : s;
+  if (isWindows) return s.replace(/^[a-zA-Z]:/, "").toLowerCase();
+  return isMac ? macSlashed(s) : s;
 }
+
+export function macSlashed(p: string): string {
+  return p.toLowerCase().replace(/^\/private(?=\/(etc|var|tmp)(\/|$))/, "");
+}
+
+/** Windows' secret places, on any drive: lower-case, forward slashes, no drive. */
+const WINDOWS_SECRETS: RegExp[] = [
+  /^\/windows\/(system32|syswow64)\/config\/(sam|security|system|software|default)(\.|$)/,
+  /^\/windows\/(system32|syswow64)\/config\/(regback|systemprofile\/appdata\/[^/]+\/microsoft\/(credentials|protect|vault|crypto))(\/|$)/,
+  /^\/windows\/repair(\/|$)/,
+  /^\/windows\/ntds(\/|$)/,
+  /^\/windows\/(panther\/|system32\/sysprep\/)(.*\/)?(unattend|sysprep|autounattend)[^/]*\.(xml|inf)$/,
+  /^\/(programdata|users\/[^/]+\/appdata\/(roaming|local))\/microsoft\/(credentials|protect|vault|crypto|systemcertificates)(\/|$)/,
+  /^\/users\/[^/]+\/appdata\/.*\/(login data|cookies|key4\.db|logins\.json|consolehost_history\.txt)$/,
+  /^\/programdata\/ssh\/ssh_host_[^/]*_key$/,
+  /^\/programdata\/amazon\/(ec2|ssm)\/.*(instancedata|vault|credentials)/,
+];
+
+/** Windows' own places: a change there can stop it starting, or lock people out. */
+const WINDOWS_CRITICAL: Array<[RegExp, string]> = [
+  [/^\/programdata\/ssh(\/|$)/, "SSH access"],
+  [/\/\.ssh(\/|$)/, "SSH access"],
+  [/^\/windows\/system32\/drivers\/etc(\/|$)/, "networking"],
+  [/^\/windows\/(?!temp(\/|$))|^\/windows$/, "Windows itself"],
+  [/^\/(boot|efi|recovery|system volume information)(\/|$)|^\/(bootmgr|bcd|pagefile\.sys|hiberfil\.sys)$/, "how Windows starts"],
+];
+
+const windowsForm = (p: string) => p.replace(/\\/g, "/").replace(/^[a-zA-Z]:/, "").toLowerCase();
+
+export function windowsSecret(abs: string): boolean {
+  const s = windowsForm(abs);
+  return WINDOWS_SECRETS.some((r) => r.test(s)) || s.split("/").some((seg) => SECRET_NAMES.some((r) => r.test(seg)));
+}
+
+export function windowsCritical(abs: string): string | null {
+  const s = windowsForm(abs);
+  for (const [r, what] of WINDOWS_CRITICAL) if (r.test(s)) return what;
+  return null;
+}
+
+/** macOS places, after macSlashed. */
+const MAC_SECRETS: RegExp[] = [
+  /^(\/users\/[^/]+|\/var\/root)?\/library\/keychains(\/|$)/,
+  /^\/var\/db\/(dslocal|krb5kdc|shadow)(\/|$)/,
+  /^\/etc\/(master\.passwd|krb5\.keytab)$/,
+  /^\/users\/[^/]+\/library\/(cookies|application support\/.*\/(login data|cookies|key4\.db|logins\.json))/,
+];
+const MAC_CRITICAL: Array<[RegExp, string]> = [
+  [/^\/(system|usr\/(bin|sbin|lib|libexec)|bin|sbin)(\/|$)/, "macOS itself"],
+  [/^\/library\/(preferences\/(systemconfiguration|com\.apple\.alf[^/]*)|security|extensions)(\/|$)/, "networking, the firewall or security"],
+  [/^\/(library\/launchdaemons\/com\.apple|etc\/(pf\.conf|pf\.anchors|master\.passwd))/, "Apple's services or the firewall"],
+];
+
+/** For tests, and used on macOS. */
+export const macSecret = (abs: string) => MAC_SECRETS.some((r) => r.test(macSlashed(abs)));
+export const macCritical = (abs: string) => MAC_CRITICAL.find(([r]) => r.test(macSlashed(abs)))?.[1] ?? null;
 
 /**
  * Secret places by absolute path (Linux). Names that are secret anywhere
@@ -61,6 +120,8 @@ const SECRET_NAMES: RegExp[] = [
 ];
 
 export function isSecretPath(abs: string): boolean {
+  if (isWindows && windowsSecret(abs)) return true;
+  if (isMac && macSecret(abs)) return true;
   const s = slashed(abs);
   if (SECRET_PATHS.some((r) => r.test(s))) return true;
   return s.split("/").some((seg) => SECRET_NAMES.some((r) => r.test(seg)));
@@ -89,7 +150,8 @@ const CRITICAL_PATHS: Array<[RegExp, string]> = [
 export function criticalPath(abs: string): string | null {
   const s = slashed(abs);
   for (const [r, what] of CRITICAL_PATHS) if (r.test(s)) return what;
-  return null;
+  if (isWindows) return windowsCritical(abs);
+  return isMac ? macCritical(abs) : null;
 }
 
 /** Hosts that hand out cloud credentials to anything on the machine. Never reachable. */
@@ -100,9 +162,9 @@ export function mentionsMetadata(text: string): boolean {
   return METADATA_HOSTS.some((h) => t.includes(h));
 }
 
-/** True if `child` is `root` or inside it (case-insensitive on Windows). */
+/** True if `child` is `root` or inside it (case-insensitive on Windows and macOS, as their disks are). */
 export function within(root: string, child: string): boolean {
-  const rel = path.relative(root, child);
+  const rel = isMac ? path.relative(root.toLowerCase(), child.toLowerCase()) : path.relative(root, child);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 

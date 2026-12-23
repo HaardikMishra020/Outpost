@@ -12,7 +12,7 @@ An agent that lives on a server, takes plain-language instructions from a browse
 | `apps/agent` | The agent, on the server whose files change: the loop (asking the gateway to call the AI; it holds no key), the tools and path guard, MCP servers, the permission mode on every change, git snapshots for undo, the file browser's reads and its own audit log. It dials the gateway and listens on no port |
 | `apps/web` | Next.js chat page, built as static files that the gateway serves |
 | `spikes/01-gateway-tool` | Command-line version of the loop, for quick checks against the gateway |
-| `deploy` | Linux server install (`install.sh`), the hardened systemd unit, and Docker files for the Linux check and an install rehearsal |
+| `deploy` | Gateway install on Linux (`install.sh`), agent installers for Linux, macOS and Windows, the hardened systemd unit, and Docker files for the Linux check and an install rehearsal |
 
 ## Gateway and agent
 
@@ -142,6 +142,8 @@ Without undo in that workspace, a normal command counts as risky.
 - each command has a time limit (default 120 s, at most `OUTPOST_COMMAND_MAX_SECONDS`, 600) and limits on processes, file size and output. Memory is capped for the agent and everything it runs by its service.
 
 Output streams into the chat while the command runs. The result line keeps the exit code and the start and end of the output, which is also what the AI gets, with secrets redacted. **Stop** ends the command and everything it started. Files a command changes are snapshotted like any other change and can be undone; `.venv`, `node_modules` and caches are left out of snapshots.
+
+On Windows and macOS the sandboxed tools are off, and work goes through the `shell` tool: PowerShell on Windows, where only plain commands with literal arguments are followed and anything else (variables, script blocks, .NET calls, pipes into code) is critical and always asks.
 
 `OUTPOST_COMMAND_SANDBOX` on the agent: `auto` (the default: bubblewrap when it is installed and works, otherwise commands are off and the admin page says why), `bwrap` (refuse to start without it), `off`, or `none`. `none` runs commands with no sandbox and no network rules, for development on a laptop only (Windows has no bubblewrap); the admin page and every approval say so. The tools never install system packages: `check_environment` tells the AI to ask an admin.
 
@@ -325,7 +327,7 @@ Copy `outpost.tar.gz` to the machine (for example with `scp`), then unpack it in
 mkdir outpost-src && tar -xzf outpost.tar.gz -C outpost-src && cd outpost-src && sudo ./deploy/install.sh --domain outpost.example.com
 ```
 
-It builds as the `outpost` user, also builds the agent bundles servers will download (`deploy/build-agent-bundles.sh`: the agent with only its production packages, a pinned Node.js 26.13.1 for x64 and arm64 checked against nodejs.org's SHA-256 list, and a manifest of their SHA-256), installs Caddy, and writes:
+It builds as the `outpost` user, also builds the agent bundles servers will download (`deploy/build-agent-bundles.sh`: one each for Linux, macOS and Windows on x64 and arm64, with only the agent's production packages, a pinned Node.js 26.13.1 checked against nodejs.org's SHA-256 list, a pinned portable git on Windows, and a manifest of their SHA-256), installs Caddy, and writes:
 
 | Path | What | Owner |
 | --- | --- | --- |
@@ -364,15 +366,37 @@ docker compose up -d --build
 
 ### An agent (each server)
 
-On the admin page, **Server → Add a server**: name it, confirm, and copy the command it shows. On the server (Linux with systemd, x86_64 or arm64):
+On the admin page, **Server → Add a server**: name it, confirm, and copy the command it shows. It has a command for each kind of system (x64 or arm64).
+
+**Linux (with systemd) or macOS**, in a terminal:
 
 ```bash
 sudo bash -c "$(curl -fsSL https://outpost.example.com/install-agent.sh)" install-agent --code <one-time code>
 ```
 
+**Windows** (Windows 10 / Server 2016 or newer), in PowerShell opened with "Run as administrator":
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((Invoke-RestMethod https://outpost.example.com/install-agent.ps1))) -Code <one-time code>
+```
+
+**No maintenance.** The agent starts with the machine, before anyone signs in, is started again whenever it stops, and keeps dialling the gateway until it answers.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Kept running by | systemd (`Restart=always`, 5 s) | launchd (`KeepAlive`) | Task Scheduler: at startup, and a check every minute |
+| Runs as | root | root | SYSTEM |
+| The `shell` tool speaks | bash | bash or zsh | PowerShell |
+| Files, undo, web pages, risk checks | yes | yes (undo needs Apple's command line tools) | yes |
+| Sandboxed commands (`run_command`, `start_process`, `http_check`) | yes (bubblewrap) | no | no |
+
+Not supported: Linux without systemd (Alpine, most containers). On macOS, the system itself keeps every background program, root included, out of Documents, Desktop and Downloads unless you allow it under Privacy & Security → Full Disk Access.
+
+What follows describes Linux; the differences are in "On macOS and Windows" below.
+
 The script comes from the gateway with its address and each bundle's SHA-256 written in. It:
 
-1. installs git, python3-venv and bubblewrap (apt or dnf);
+1. installs git, python3-venv and bubblewrap (apt, dnf, yum, zypper or pacman);
 2. downloads the agent bundle for the server's CPU and checks its SHA-256 (nothing changes if it doesn't match);
 3. writes `/etc/outpost/agent.env` (root only, 0600) with the whole system as its scope and the gateway as the only place passkey signatures may come from. Nothing is asked: the server gets no AI key, because the gateway calls the AI for it;
 4. installs to `/opt/outpost/agent` with the `outpost-agent` service and helper, enrols with the one-time code (it checks the gateway's CA fingerprint first), starts it and waits until it is connected, putting the previous version back if the new one doesn't start;
@@ -389,6 +413,16 @@ Options: `--scope /srv,/var/www` (what the agent may reach; default `/`), `--wor
 | `/var/lib/outpost/agent` | Its database, undo snapshots, and key and certificate (`identity/`) (root, 0700) |
 | `/var/log/outpost/agent` | Its audit log (root, 0700) |
 
+**On macOS and Windows.** The same script does macOS, with the same folders; the service is `/Library/LaunchDaemons/online.outpost.agent.plist`, nothing is installed with a package manager, and the first folder is `/Users/Shared/outpost`. On Windows the options are `-Code`, `-Scope`, `-Workspace` (default `C:\outpost`), `-PasskeyUser`, `-Replace`, `-Uninstall` and `-Purge`, the scope is every fixed drive, and:
+
+| Path | What |
+| --- | --- |
+| `C:\Program Files\Outpost\agent` | The agent with its own Node.js and git |
+| `C:\ProgramData\Outpost` | Settings (`agent.env`), database, snapshots, key and certificate, logs: SYSTEM and administrators only |
+| Task Scheduler → "Outpost Agent" | What starts it and keeps it running |
+
+The kernel guards in the next paragraph are Linux's; elsewhere Outpost's own checks do the work alone.
+
 The service runs as root. The kernel keeps a few guards for it and everything it runs: `/opt/outpost`, `/etc/outpost`, the units and helpers are read-only, the cloud metadata address is blocked, and memory (4 GB) and tasks (2048) are capped. The rest is Outpost's own checks (see "Access and rules").
 
 ### Day to day
@@ -397,7 +431,7 @@ The service runs as root. The kernel keeps a few guards for it and everything it
 - **Update the gateway:** unpack the new version and run `install.sh` again (it rebuilds the agent bundles too). If the new version doesn't start, the installer puts the previous one back. Then update each agent with its command.
 - **Reset a password or 2FA:** `sudo outpost-admin set-password <user> [--admin | --reset-2fa]` on the gateway.
 - **Passkeys for approvals:** `sudo outpost-agent passkey-code <user>` on the server makes a one-time code; `sudo outpost-agent passkeys` lists them.
-- **Narrow what an agent reaches:** `OUTPOST_SCOPE=/srv,/var/www` in `/etc/outpost/agent.env`, then `sudo systemctl restart outpost-agent`.
+- **Narrow what an agent reaches:** `OUTPOST_SCOPE=/srv,/var/www` in `/etc/outpost/agent.env`, then `sudo outpost-agent restart`. On Windows: `C:\ProgramData\Outpost\agent.env`, then `outpost-agent restart` as administrator.
 - **Back up** `/var/lib/outpost` and `/etc/outpost` on each machine.
 
 **The gateway's sandbox.** `systemd-analyze security outpost` rates it 1.3 ("OK"; 0 is best, 10 worst). It:
@@ -424,6 +458,8 @@ docker build -f deploy/linux-check.Dockerfile -t outpost-linux-check .
 ```powershell
 docker run --rm outpost-linux-check
 ```
+
+**Install check.** `scripts/check-agent-install.mjs --this-machine` installs the agent for real with the admin page's command, runs a command through it, kills it and waits for it to come back, updates it and removes it. It is for throwaway machines. `.github/workflows/agent-install.yml` runs it on fresh Linux, macOS and Windows machines when the agent or its installers change.
 
 **Rehearsal.** `deploy/rehearse.Dockerfile` is a stand-in Ubuntu 24.04 server with systemd; how to run it is at the top of the file. Two of them on one Docker network stand in for the gateway and a server: `install.sh` on one, then the one-line command on the other, downloading from the first.
 
@@ -469,9 +505,9 @@ pnpm test
 
 This runs:
 
-- 166 tests of the agent library (`packages/agent`): a tool ending the task after a failed delete, and the rule not to guess after one; 17 check shell lines part by part (wrappers, `bash -c`, packages, services, the firewall, hosts and uploads, what can't be checked) and 12 check the scope, Outpost's own files, secrets, the critical list and rules; 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed; 6 cover the command rules; 13 cover long tasks (each limit, sending back a finish without proof, repeats, trimming and shortening the conversation, the short tool descriptions).
-- 75 agent app tests (`apps/agent`): copies from a path that isn't there refused before anything runs (or flagged on the card when an earlier part could make it), and a failed line that deletes or moves things ending the task; AI calls through the gateway (sent for the task, answered, refused, cancelled when stopped, failed when the link ends), the scope and Outpost's own files in the settings, rules (tightening freely, loosening only with a passkey signature for exactly that change), `/etc`-style snapshots that leave secrets and Outpost's settings out and undo, the shell tool running a checked line (refusing Outpost's files, asking for what it can't check, no AI key in its environment), workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, 20 for commands, and 10 for programs that keep running (a web app started, checked through its own network, read and stopped; one that ends at once; the limit of 3, stopping all at the end; the output buffer; the rules). Thirteen of those need Linux with bubblewrap; besides the five program ones, under bubblewrap the app's port must not be open on the server itself, only through the check socket: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
-- 103 gateway tests (`apps/gateway`): the AI called from the gateway (none without a key, only the task's model, a cap per server, tokens audited, cancelled with the session), the install script and its manifest checks, 2FA required, the admin rules routes (the password again, the passkey for loosening, checked on the agent); 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off; the reply's proof of the last run and progress while it runs; task limits set per workspace within the agent's caps, with a task stopping at them; and a web app started (asking, as risky), checked over HTTP as proof, its file changes recorded and undone, and stopped when the task ends; every AI call made by the gateway with its key, the agent never having one; and the AI told the working folder's real path. No real key is needed.
+- 176 tests of the agent library (`packages/agent`): a tool ending the task after a failed delete, and the rule not to guess after one; 17 check shell lines part by part (wrappers, `bash -c`, packages, services, the firewall, hosts and uploads, what can't be checked) and 12 check the scope, Outpost's own files, secrets, the critical list and rules; 42 drive the real Filesystem MCP server in a temp folder, including escape and secret checks; 5 drive the real Git MCP server, and are skipped if it isn't installed; 6 cover the command rules; 13 cover long tasks (each limit, sending back a finish without proof, repeats, trimming and shortening the conversation, the short tool descriptions).
+- 79 agent app tests (`apps/agent`): copies from a path that isn't there refused before anything runs (or flagged on the card when an earlier part could make it), and a failed line that deletes or moves things ending the task; AI calls through the gateway (sent for the task, answered, refused, cancelled when stopped, failed when the link ends), the scope and Outpost's own files in the settings, rules (tightening freely, loosening only with a passkey signature for exactly that change), `/etc`-style snapshots that leave secrets and Outpost's settings out and undo, the shell tool running a checked line (refusing Outpost's files, asking for what it can't check, no AI key in its environment), workspace checks, the file browser's reads, the permission mode, the agent's saved identity, passkey signatures (ES256, EdDSA and RS256 from a software authenticator, and every way one should be refused), pairing codes and Auto grants, 10 that run undo against real git in a temp folder, 20 for commands, and 10 for programs that keep running (a web app started, checked through its own network, read and stopped; one that ends at once; the limit of 3, stopping all at the end; the output buffer; the rules). Thirteen of those need Linux with bubblewrap; besides the five program ones, under bubblewrap the app's port must not be open on the server itself, only through the check socket: they check the sandbox from inside (only the workspace can be written, `.env` and home folders are hidden, no secrets in the environment, no network, the gate refuses other sites, a venv works, Stop ends child processes). One more installs a package from PyPI through the gate when `OUTPOST_TEST_NETWORK=1`.
+- 121 gateway tests (`apps/gateway`): the AI called from the gateway (none without a key, only the task's model, a cap per server, tokens audited, cancelled with the session), the install script and its manifest checks, 2FA required, the admin rules routes (the password again, the passkey for loosening, checked on the agent); 2FA is checked against the RFC 6238 test values; the private CA's certificates are checked with OpenSSL's own parser and a real mutual-TLS handshake; enrolment codes, renewal and revocation in the database; numbered messages with drops, duplicates and gaps. They include an end-to-end run of the compiled gateway and agent as two linked processes against a fake AI gateway: the agent enrols itself, renews its certificate, and resumes after the link is cut mid-approval; a gateway restart, the agent dropping out for longer than the grace period, codes refused for the wrong CA or a second use, revocation, and certificates from another CA; adding a passkey with a code made on the server, approvals refused without a valid signature (and kept open), and Auto running as Ask for risky only until a signed grant; and commands: turned on per workspace within the agent's sites, a normal command running without asking with its output streamed and its change recorded, inline code asking, `sudo` refused, and the tools gone again when commands are off; the reply's proof of the last run and progress while it runs; task limits set per workspace within the agent's caps, with a task stopping at them; and a web app started (asking, as risky), checked over HTTP as proof, its file changes recorded and undone, and stopped when the task ends; every AI call made by the gateway with its key, the agent never having one; and the AI told the working folder's real path. No real key is needed.
 
 On Linux, with the sandbox (Docker's default profiles block the namespaces bubblewrap needs; a real server doesn't need these flags):
 

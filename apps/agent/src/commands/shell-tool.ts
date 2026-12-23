@@ -1,6 +1,6 @@
 /**
- * The shell tool (step 8): a real command line, run by bash on the server
- * itself (not in the sandbox), for the work the server is there for:
+ * The shell tool (step 8): a real command line, run by bash (PowerShell on
+ * Windows) on the server itself (not in the sandbox), for the work the server is there for:
  * packages, services, configuration, logs.
  *
  * Every line is checked part by part before it runs (checkShell in
@@ -13,14 +13,16 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { checkShell, defineTool, parseShell, redactSecrets, type AccessScope, type AgentTool, type PathGuard, type RuleSet, type ShellVerdict, type ToolContext } from "@outpost/agent";
+import { checkPowerShell, checkShell, defineTool, parseShell, psCopySources, psRemovingParts, redactSecrets, type AccessScope, type AgentTool, type PathGuard, type RuleSet, type ShellVerdict, type ToolContext } from "@outpost/agent";
 import { z } from "zod";
 import { describe } from "./command-tools.js";
-import { runOnHost, type RunOutcome } from "./sandbox.js";
+import { POWERSHELL_MAX, runOnHost, type RunOutcome, type ShellKind } from "./sandbox.js";
 
 export type ShellContext = {
-  /** bash on this server. */
+  /** bash on this server, or powershell.exe on Windows. */
   shell: string;
+  /** Which language the line is in: it decides who checks it. Default bash. */
+  kind?: ShellKind;
   guard: PathGuard;
   scope: AccessScope;
   /** The rules in force when the call is checked. */
@@ -45,26 +47,35 @@ type Args = z.infer<typeof Input>;
 type Located = { ok: true; cwd: string; verdict: Exclude<ShellVerdict, { blocked: string }>; missing: Missing[] } | { ok: false; reason: string };
 
 export function shellTool(ctx: ShellContext) {
+  const ps = ctx.kind === "powershell";
   const seconds = (a: Args) => Math.min(a.timeout_seconds ?? DEFAULT_SECONDS, ctx.maxSeconds);
 
   const locate = async (a: Args): Promise<Located> => {
     const dir = await ctx.guard.check(a.cwd || ".");
     if (!dir.ok) return { ok: false, reason: `the folder to run in is not allowed: ${dir.reason}` };
     if (!(await fs.stat(dir.resolved).then((s) => s.isDirectory(), () => false))) return { ok: false, reason: `the folder ${a.cwd} does not exist` };
-    const verdict = checkShell(a.command, { root: ctx.guard.root, cwd: dir.resolved, home: ctx.home, scope: ctx.scope, rules: ctx.rules() });
+    if (ps && a.command.length > POWERSHELL_MAX) return { ok: false, reason: `the line is longer than ${POWERSHELL_MAX} characters; write a file with write_file, or split it` };
+    const place = { root: ctx.guard.root, cwd: dir.resolved, home: ctx.home, scope: ctx.scope, rules: ctx.rules() };
+    const verdict = ps ? checkPowerShell(a.command, place, process.env) : checkShell(a.command, place);
     if ("blocked" in verdict) return { ok: false, reason: verdict.blocked };
-    const missing = missingSources(a.command, dir.resolved, ctx.home);
+    const missing = ps
+      ? psCopySources(a.command, dir.resolved, ctx.home, process.env).filter((m) => !fsSync.existsSync(m.path))
+      : missingSources(a.command, dir.resolved, ctx.home);
     // Nothing earlier in the line could make it: the copy can only fail, and whatever runs before it
     // (an rm -rf of the destination, say) would run for nothing. Refused before anyone is asked.
     const sure = missing.find((m) => !m.mayBeMade);
-    if (sure) return { ok: false, reason: `${sure.program} would read ${sure.path}, which does not exist on this server; nothing was run. Find the right path first (ls, find) instead of guessing` };
+    if (sure) return { ok: false, reason: `${sure.program} would read ${sure.path}, which does not exist on this server; nothing was run. Find the right path first (${ps ? "Get-ChildItem" : "ls, find"}) instead of guessing` };
     return { ok: true, cwd: dir.resolved, verdict, missing };
   };
 
   return defineTool({
     name: "shell",
-    description:
-      `Run a bash command line on the server itself as ${ctx.user} (not sandboxed): packages (apt), services (systemctl), config, logs, anything outside the working folder. ` +
+    description: ps
+      ? `Run a Windows PowerShell 5.1 command line on the server itself as ${ctx.user} (not sandboxed): programs (winget, Install-WindowsFeature), services, config, event logs, anything outside the working folder. ` +
+        "Join commands with ; or |. Each part is checked before it runs, and changes ask for approval; it stops at the first cmdlet that fails. " +
+        "Use plain cmdlets with literal arguments: assignments, $(...), (...), script blocks, [Type]:: calls and aliases for them always ask. " +
+        "No && or ||, and no 2>&1 (errors are captured already). Non-interactive only. cwd: folder to start in (default the working folder)."
+      : `Run a bash command line on the server itself as ${ctx.user} (not sandboxed): packages (apt), services (systemctl), config, logs, anything outside the working folder. ` +
       "Pipes, &&, ; and redirections work; each part is checked before it runs, and changes ask for approval. " +
       "No $(...), backticks, loops or background (&): those always ask or are refused. Non-interactive only (use -y; no editors). " +
       "cwd: folder to start in (default the working folder). For project scripts and tests prefer run_command (sandboxed).",
@@ -87,7 +98,7 @@ export function shellTool(ctx: ShellContext) {
           ...parts,
           ...l.missing.map((m) => `⚠ ${m.program} reads ${m.path}, which does not exist yet (only an earlier part of this line could make it)`),
           `Time limit: ${seconds(a)} s`,
-          `Runs as ${ctx.user} on the server itself, not in a sandbox. ${v.risk === "safe" ? "" : "Changes outside the working folder and /etc can't be undone."}`.trim(),
+          `Runs as ${ctx.user} on the server itself, not in a sandbox. ${v.risk === "safe" ? "" : `Changes outside the working folder${process.platform === "linux" ? " and /etc" : ""} can't be undone.`}`.trim(),
         ].join("\n"),
         warning: v.risk === "critical" ? `Always asks: ${v.reason}.` : l.missing.length ? `It reads ${l.missing.map((m) => m.path).join(", ")}, which does not exist yet.` : undefined,
         risk: v.risk,
@@ -101,13 +112,13 @@ export function shellTool(ctx: ShellContext) {
       const stream = streamer(tc);
       let out: RunOutcome;
       try {
-        out = await runOnHost({ shell: ctx.shell, line: a.command, cwd: l.cwd, home: ctx.home, timeoutMs: seconds(a) * 1000, signal: tc?.signal, onOutput: stream.push });
+        out = await runOnHost({ shell: ctx.shell, kind: ctx.kind, line: a.command, cwd: l.cwd, home: ctx.home, timeoutMs: seconds(a) * 1000, signal: tc?.signal, onOutput: stream.push });
       } finally {
         stream.flush();
       }
-      const text = describe({ program: "x", args: [] }, out, ctx.guard.root, seconds(a)).replace(/^\$ x\n/, `$ ${a.command.length > 500 ? `${a.command.slice(0, 500)} …` : a.command}\n`);
+      const text = describe({ program: "x", args: [] }, out, ctx.guard.root, seconds(a)).replace(/^\$ x\n/, `${ps ? "PS>" : "$"} ${a.command.length > 500 ? `${a.command.slice(0, 500)} …` : a.command}\n`);
       const ok = out.code === 0 && !out.ended;
-      const removing = ok ? [] : removingParts(a.command);
+      const removing = ok ? [] : ps ? psRemovingParts(a.command) : removingParts(a.command);
       return {
         ok,
         text,
@@ -232,20 +243,30 @@ function streamer(tc?: ToolContext) {
   };
 }
 
-/** bash on this server, or null with the reason. */
-export async function findShell(setting: string): Promise<{ path: string; reason?: undefined } | { path: null; reason: string }> {
+export type FoundShell = { path: string; kind: ShellKind; reason?: undefined } | { path: null; reason: string };
+
+/**
+ * The shell on this server, or null with the reason: bash, or Windows PowerShell on Windows.
+ * setting: "auto", "off", "bash" (Git's bash on Windows, for development), or a full path.
+ */
+export async function findShell(setting: string): Promise<FoundShell> {
   if (setting === "off") return { path: null, reason: "turned off (OUTPOST_SHELL=off)" };
   const exists = (p: string) => fs.stat(p).then((s) => s.isFile(), () => false);
-  if (setting !== "auto") return (await exists(setting)) ? { path: setting } : { path: null, reason: `${setting} (OUTPOST_SHELL) was not found` };
+  if (setting !== "auto" && setting !== "bash") return (await exists(setting)) ? { path: setting, kind: /(powershell|pwsh)(\.exe)?$/i.test(setting) ? "powershell" : "bash" } : { path: null, reason: `${setting} (OUTPOST_SHELL) was not found` };
   if (process.platform !== "win32") {
-    for (const p of ["/bin/bash", "/usr/bin/bash"]) if (await exists(p)) return { path: p };
+    for (const p of ["/bin/bash", "/usr/bin/bash"]) if (await exists(p)) return { path: p, kind: "bash" };
     return { path: null, reason: "bash was not found on this server" };
+  }
+  if (setting === "auto") {
+    // Part of every Windows since 10 / Server 2016.
+    const p = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    return (await exists(p)) ? { path: p, kind: "powershell" } : { path: null, reason: "Windows PowerShell was not found" };
   }
   // Windows (development): Git's bash. Not System32\bash.exe, which starts WSL.
   const candidates = [
     "C:\\Program Files\\Git\\bin\\bash.exe",
     ...(process.env.PATH ?? "").split(";").filter((d) => d && !/system32/i.test(d)).map((d) => `${d.replace(/\\$/, "")}\\bash.exe`),
   ];
-  for (const p of candidates) if (await exists(p)) return { path: p };
+  for (const p of candidates) if (await exists(p)) return { path: p, kind: "bash" };
   return { path: null, reason: "bash was not found (install Git for Windows, or set OUTPOST_SHELL)" };
 }

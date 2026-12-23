@@ -97,12 +97,14 @@ function pathRegex(pattern: string): RegExp {
     else if (c === "?") out += "[^/]";
     else out += escape(c);
   }
-  return new RegExp(`^${out}$`, process.platform === "win32" ? "i" : "");
+  return new RegExp(`^${out}$`, process.platform === "win32" || process.platform === "darwin" ? "i" : "");
 }
 
 function wordMatch(pattern: string, word: string): boolean {
-  if (!pattern.includes("*")) return pattern === word;
-  return new RegExp(`^${pattern.split("*").map(escape).join(".*")}$`).test(word);
+  // PowerShell and Windows programs ignore case: "restart-service" is Restart-Service.
+  const i = process.platform === "win32";
+  if (!pattern.includes("*")) return pattern === word || (i && pattern.toLowerCase() === word.toLowerCase());
+  return new RegExp(`^${pattern.split("*").map(escape).join(".*")}$`, i ? "i" : "").test(word);
 }
 
 function commandMatch(pattern: string, words: string[]): boolean {

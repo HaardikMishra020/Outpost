@@ -303,6 +303,7 @@ const CRITICAL_PROGRAMS: Record<string, string> = Object.fromEntries(
     ["booting", "grub-install update-grub grub-mkconfig efibootmgr update-initramfs dracut"],
     ["the kernel", "modprobe rmmod insmod kexec sysctl"],
     ["networking", "netplan nmcli ifdown ifup ifconfig route dhclient resolvectl"],
+    ["macOS' users, disks, network or protection", "dscl dseditgroup sysadminctl createhomedir diskutil hdiutil nvram bless csrutil spctl pfctl networksetup systemsetup scutil kextload kextunload kmutil fdesetup profiles security tccutil softwareupdate"],
     ["another root shell", "su pkexec doas chroot nsenter unshare machinectl"],
   ].flatMap(([what, names]) => names!.split(" ").map((n) => [n, what!])),
 );
@@ -506,6 +507,7 @@ class Judge {
       return { blocked: "it would stop Outpost's own agent, which it never does" };
     }
     if (name === "systemctl" || name === "service") return this.systemctl(name, args);
+    if (name === "launchctl") return this.launchctl(verb, args);
 
     // Shells and interpreters: what they run must be visible.
     if (SHELL_PROGRAMS.has(name)) {
@@ -676,6 +678,14 @@ class Judge {
       return { risk: "critical", reason: `${verb} ${units.join(" ")} can cut off access to the server` };
     }
     return { risk: "risky", reason: `${name} ${verb} changes running services` };
+  }
+
+  /** macOS' services. */
+  private launchctl(verb: string, args: string[]): Judged {
+    if (["list", "print", "print-disabled", "blame", "dumpstate", "help", "version", "hostinfo"].includes(verb)) return { risk: "safe", reason: "launchctl only reports" };
+    if (args.some((a) => /outpost/i.test(a))) return { blocked: "that is Outpost's own service, which it never stops or changes" };
+    if (["reboot", "bootout", "config", "setenv", "unsetenv", "bsexec", "asuser", "submit"].includes(verb) || args.some((a) => /com\.apple|com\.openssh/.test(a))) return { risk: "critical", reason: `launchctl ${verb} can stop macOS' own services` };
+    return { risk: "risky", reason: `launchctl ${verb} changes running services` };
   }
 
   private apt(name: string, verb: string, args: string[]): Judged {

@@ -18,5 +18,8 @@ mcp/*/.venv/
 # Prebuilt agent bundles (deploy/build-agent-bundles.sh)
 dist-bundles/
 
+# Two-factor recovery codes someone saved here
+*recovery-codes*
+
 # Docker settings for the gateway container (deploy/docker.env.example)
 outpost.env

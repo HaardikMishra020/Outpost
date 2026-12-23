@@ -838,7 +838,7 @@ describe("link sessions (numbered messages)", () => {
 describe("the one-line agent install", () => {
   const make = (origin = "https://outpost.example.com") => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outpost-bundles-"));
-    const cfg = { publicOrigin: origin, bundleDir: dir, installScript: path.resolve("..", "..", "deploy", "install-agent.sh") } as ServerConfig;
+    const cfg = { publicOrigin: origin, bundleDir: dir, installScript: path.resolve("..", "..", "deploy", "install-agent.sh"), installScriptWindows: path.resolve("..", "..", "deploy", "install-agent.ps1") } as ServerConfig;
     return { dir, bundles: new BundlesService(cfg) };
   };
   const sha = "a".repeat(64);
@@ -849,13 +849,30 @@ describe("the one-line agent install", () => {
     expect(bundles.script()).toBeNull();
     fs.writeFileSync(
       path.join(dir, "manifest.json"),
-      JSON.stringify({ version: "0.5.0", node: "26.13.1", bundles: { x64: { file: "outpost-agent-0.5.0-linux-x64.tar.gz", sha256: sha, size: 10 } } }),
+      JSON.stringify({
+        version: "0.5.0",
+        node: "26.13.1",
+        bundles: {
+          x64: { file: "outpost-agent-0.5.0-linux-x64.tar.gz", sha256: sha, size: 10 },
+          "darwin-arm64": { file: "outpost-agent-0.5.0-darwin-arm64.tar.gz", sha256: sha, size: 10 },
+          "win-x64": { file: "outpost-agent-0.5.0-win-x64.zip", sha256: sha, size: 10 },
+        },
+      }),
     );
     const text = bundles.script()!;
     expect(text).toContain('GATEWAY="https://outpost.example.com"');
     expect(text).toContain(`SHA_X64="${sha}"`);
     expect(text).toContain('SHA_ARM64=""');
     expect(text).not.toMatch(/@(GATEWAY|VERSION|FILE_X64|SHA_X64|FILE_ARM64|SHA_ARM64)@/);
+    expect(text).toContain(`SHA_MAC_ARM64="${sha}"`);
+    const windows = bundles.script("windows")!;
+    expect(windows).toContain("$Gateway = 'https://outpost.example.com'");
+    expect(windows).toContain(`File = 'outpost-agent-0.5.0-win-x64.zip'; Sha = '${sha}'`);
+    expect(windows).not.toMatch(/@[A-Z0-9_]+@/);
+    expect(windows.trimEnd().endsWith("\nInstall-OutpostAgent")).toBe(true);
+    // Windows PowerShell reads a script without a BOM as the local code page: plain ASCII only.
+    expect(/^[\x00-\x7f]*$/.test(windows)).toBe(true);
+    expect(bundles.commandWindows("outpost1.abc_-")).toBe("[Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((Invoke-RestMethod https://outpost.example.com/install-agent.ps1))) -Code outpost1.abc_-");
     // The whole script runs only once it has all arrived.
     expect(text.trimEnd().endsWith('main "$@"')).toBe(true);
     expect(bundles.command("outpost1.abc_-")).toBe('sudo bash -c "$(curl -fsSL https://outpost.example.com/install-agent.sh)" install-agent --code outpost1.abc_-');

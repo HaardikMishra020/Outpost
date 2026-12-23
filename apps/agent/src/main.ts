@@ -8,16 +8,18 @@
  *   node dist/main.js passkeys [remove <id>]    the passkeys this server trusts
  */
 import "reflect-metadata";
+import path from "node:path";
 import { Logger } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { AgentModule } from "./agent.module.js";
 import { loadConfig } from "./config.js";
 import { AuditService } from "./audit.service.js";
 import { AgentStore } from "./db/store.js";
+import { logToFile } from "./log-file.js";
 import { certExpiry, enrol, loadIdentity, saveIdentity } from "./identity.js";
 
 /** How people run these commands here: "pnpm" in a checkout, the outpost-agent helper on a server. */
-const CLI = process.env.OUTPOST_CLI === "outpost-agent" ? "sudo outpost-agent" : "pnpm";
+const CLI = process.env.OUTPOST_CLI === "outpost-agent" ? (process.platform === "win32" ? "outpost-agent" : "sudo outpost-agent") : "pnpm";
 
 async function enrolCommand(args: string[]) {
   const cfg = loadConfig();
@@ -71,6 +73,8 @@ function passkeysCommand(args: string[]) {
 }
 
 async function bootstrap() {
+  // Where no service manager keeps the output (Windows, macOS).
+  if (process.env.OUTPOST_LOG_FILE) logToFile(process.env.OUTPOST_LOG_FILE);
   const cfg = loadConfig();
   // Servers hold no AI key: the Outpost gateway calls the AI. One left over from an older install is never used,
   // and no program the agent starts (MCP servers, commands) inherits it.
@@ -81,6 +85,9 @@ async function bootstrap() {
   if (cfg.staleAiKey) logger.warn("AI_GATEWAY_KEY is set here but not used: the Outpost gateway calls the AI with its own key. Remove it from this server's settings.");
   logger.log("Started.");
 }
+
+// The git that came with the bundle (Windows), for undo and for commands. One installed on the server goes first.
+if (process.env.OUTPOST_GIT_DIR) process.env.PATH = `${process.env.PATH ?? ""}${path.delimiter}${process.env.OUTPOST_GIT_DIR}`;
 
 const [cmd, ...rest] = process.argv.slice(2);
 const commands: Record<string, (args: string[]) => unknown> = { enrol: enrolCommand, "passkey-code": passkeyCode, passkeys: passkeysCommand };

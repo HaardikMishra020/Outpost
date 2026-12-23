@@ -38,7 +38,7 @@ import { Sandbox } from "./commands/sandbox.js";
 import { CONFIG, type ServerConfig } from "./config.js";
 import { loadMcpConfig, type McpServerDef } from "./mcp-config.js";
 import { RulesService } from "./rules.service.js";
-import { findShell, shellTool } from "./commands/shell-tool.js";
+import { findShell, shellTool, type FoundShell } from "./commands/shell-tool.js";
 
 export type Workspace = WorkspaceDef;
 
@@ -80,7 +80,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
   private mcpDefs: McpServerDef[] = [];
   private idleTimer?: NodeJS.Timeout;
   private sandbox: Sandbox | null = null;
-  private shell: { path: string; reason?: undefined } | { path: null; reason: string } = { path: null, reason: "starting" };
+  private shell: FoundShell = { path: null, reason: "starting" };
   private scope: AccessScope = { roots: [], floor: [], secretsAllowed: [] };
 
   constructor(
@@ -269,6 +269,11 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /** The shell tool's language here, for what the AI is told. */
+  get shellKind() {
+    return this.shell.path ? this.shell.kind : null;
+  }
+
   /** What the admin page shows about access: the scope, the floor, allowed secrets and system folders with undo. */
   get access() {
     return {
@@ -429,6 +434,7 @@ export class WorkspacesService implements OnModuleInit, OnModuleDestroy {
         ...tools,
         shellTool({
           shell: this.shell.path,
+          kind: this.shell.kind,
           guard,
           scope: this.scope,
           rules: () => this.rules.set,

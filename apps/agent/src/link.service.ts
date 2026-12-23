@@ -42,7 +42,7 @@ import { ProcessSet, processTools } from "./commands/process-tools.js";
 import { buildCatalog, type CatalogSource } from "./tool-catalog.js";
 import { WorkspaceError, WorkspacesService } from "./workspaces.service.js";
 
-export const AGENT_VERSION = "0.7.0";
+export const AGENT_VERSION = "0.8.0";
 
 const PARTWAY = "The undo failed partway, so some files may already be back. Check the files before trying again.";
 

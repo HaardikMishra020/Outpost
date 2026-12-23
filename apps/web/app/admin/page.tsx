@@ -204,7 +204,8 @@ const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefin
 
 /** The server whose agent may connect, its certificate, and the one-time codes that enrol a server. */
 function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: Pending["run"]) => void }) {
-  const [created, setCode] = useState<{ agentId: string; name: string; code: string; minutes: number; command: string | null } | null>(null);
+  const [created, setCode] = useState<{ agentId: string; name: string; code: string; minutes: number; command: string | null; commandWindows: string | null } | null>(null);
+  const [system, setSystem] = useState<"unix" | "windows">("unix");
   // Shown while its code still waits: gone once used, cancelled or expired.
   const code = created && data.items.some((a) => a.id === created.agentId && a.status === "pending") ? created : null;
   const [copied, setCopied] = useState(false);
@@ -216,13 +217,14 @@ function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: 
     const form = e.currentTarget;
     const name = String(new FormData(form).get("name") ?? "").trim();
     confirm(`New enrolment code for ${name}`, async (c) => {
-      const r = (await api("POST", "/api/admin/agents", { name, ...c })) as { agentId: string; code: string; minutes: number; command: string | null };
+      const r = (await api("POST", "/api/admin/agents", { name, ...c })) as { agentId: string; code: string; minutes: number; command: string | null; commandWindows: string | null };
       setCode({ name, ...r });
       setCopied(false);
       form.reset();
     });
   };
 
+  const command = system === "windows" && code?.commandWindows ? code.commandWindows : code?.command;
   return (
     <section className="card">
       <h2>Server</h2>
@@ -284,13 +286,34 @@ function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: 
           <h3>Add {code.name}</h3>
           <p className="small">
             Shown only now. The code in it works once, within {code.minutes} minutes{hasActive ? ", and using it replaces the current server" : ""}.{" "}
-            {code.command ? "On the server (Linux with systemd, x86_64 or arm64), run:" : "On the server, run:"}
+            {!code.command
+              ? "On the server, run:"
+              : system === "windows"
+                ? "On the server (Windows 10 / Server 2016 or newer), open PowerShell with “Run as administrator” and paste:"
+                : "In the server’s terminal (Linux with systemd, or macOS), run:"}
           </p>
-          <pre className="mono">{code.command ?? `pnpm enrol ${code.code}`}</pre>
-          {code.command ? (
+          {code.command && code.commandWindows && (
+            <div className="row-actions start" role="group" aria-label="The server's system">
+              <button type="button" aria-pressed={system === "unix"} onClick={() => (setSystem("unix"), setCopied(false))}>
+                Linux or macOS
+              </button>
+              <button type="button" aria-pressed={system === "windows"} onClick={() => (setSystem("windows"), setCopied(false))}>
+                Windows
+              </button>
+            </div>
+          )}
+          <pre className="mono">{command ?? `pnpm enrol ${code.code}`}</pre>
+          {code.command && system === "windows" ? (
             <p className="muted small">
-              It installs git, python3-venv and bubblewrap, downloads agent {data.install?.version} with its own Node.js from this gateway, checks its
-              SHA-256, starts the agent as a service and enrols it. Nothing to type: the server gets no AI key, because this gateway calls the AI
+              It downloads agent {data.install?.version} with its own Node.js and git from this gateway, checks its SHA-256, enrols it and starts it. It
+              starts with Windows, before anyone signs in, and is started again if it stops. The server gets no AI key. To require your passkey for
+              approvals, add <code>-PasskeyUser &lt;your username&gt;</code>. To read it first: download <code>{data.install?.origin}/install-agent.ps1</code>.
+              The same command updates the agent later; with <code>-Uninstall</code> in place of <code>-Code …</code> it removes it.
+            </p>
+          ) : code.command ? (
+            <p className="muted small">
+              It installs git, python3-venv and bubblewrap (Linux), downloads agent {data.install?.version} with its own Node.js from this gateway, checks its
+              SHA-256, enrols it and starts it as a service that comes back after every restart. Nothing to type: the server gets no AI key, because this gateway calls the AI
               for it. Approving a change there is a click in the browser; to require your passkey as well, add <code>--passkey-user &lt;your username&gt;</code>. To read it first: download <code>{data.install?.origin}/install-agent.sh</code>, read it, then run{" "}
               <code>sudo bash install-agent.sh --code …</code>. The same command updates the agent later; with <code>--uninstall</code> in place of <code>--code …</code> it removes it.
             </p>
@@ -307,7 +330,7 @@ function ServersCard({ data, confirm }: { data: Agents; confirm: (l: string, r: 
           <div className="row-actions start">
             <button
               onClick={async () => {
-                await navigator.clipboard.writeText(code.command ?? code.code);
+                await navigator.clipboard.writeText(command ?? code.code);
                 setCopied(true);
               }}
             >

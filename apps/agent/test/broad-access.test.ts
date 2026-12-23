@@ -10,6 +10,7 @@ import { PathGuard, RuleSet, type AccessScope } from "@outpost/agent";
 import { describe, expect, it } from "vitest";
 import { AuditService } from "../src/audit.service.js";
 import { findShell, missingSources, removingParts, shellTool } from "../src/commands/shell-tool.js";
+import { rotatingWriter } from "../src/log-file.js";
 import { loadConfig, type AgentConfig } from "../src/config.js";
 import { Database } from "../src/db/database.js";
 import { AgentStore } from "../src/db/store.js";
@@ -138,7 +139,7 @@ describe("system folders in undo snapshots", () => {
 });
 
 describe("the shell tool", async () => {
-  const shell = await findShell("auto");
+  const shell = await findShell("bash");
 
   it.skipIf(!shell.path)("runs a checked line in the working folder, refuses the floor, and asks for what it can't check", async () => {
     const base = tmp();
@@ -175,7 +176,7 @@ describe("the shell tool", async () => {
 });
 
 describe("paths that aren't there, and lines that remove things", async () => {
-  const shell = await findShell("auto");
+  const shell = await findShell("bash");
   const slash = (p: string) => p.split(path.sep).join("/");
 
   it("finds a copy's missing sources, and whether an earlier part could make them", () => {
@@ -234,5 +235,71 @@ describe("paths that aren't there, and lines that remove things", async () => {
     expect(failed.ok).toBe(false);
     expect(failed.stopTask).toMatch(/deletes or moves things \(rm -f old.txt\).*stopped here/);
     expect((await tool.run({ command: "ls nothing-here", cwd: "." })).stopTask).toBeUndefined();
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("the shell tool on Windows", async () => {
+  const shell = await findShell("auto");
+
+  const setup = async () => {
+    const base = fs.realpathSync.native(tmp());
+    const work = path.join(base, "work");
+    fs.mkdirSync(work);
+    fs.mkdirSync(path.join(base, "outpost"));
+    const scope: AccessScope = { roots: [base], floor: [path.join(base, "outpost")], secretsAllowed: [] };
+    const guard = await PathGuard.create(work, scope, null);
+    if (!shell.path) throw new Error(shell.reason);
+    return { base, work, tool: shellTool({ shell: shell.path, kind: shell.kind, guard, scope, rules: () => new RuleSet([]), home: base, maxSeconds: 60, user: "test" }) };
+  };
+
+  it("runs PowerShell, keeps UTF-8, and gives the right exit code", async () => {
+    const { work, tool } = await setup();
+    expect(shell).toMatchObject({ kind: "powershell" });
+    const command = `Set-Content -Path a.txt -Value 'it''s "héllo"' -Encoding UTF8; Get-Content a.txt -Encoding UTF8`;
+    expect(await tool.preview!({ command, cwd: "." })).toMatchObject({ ok: true, risk: "normal" });
+    const r = await tool.run({ command, cwd: "." });
+    expect(r.text).toContain(`it's "héllo"`);
+    expect(r).toMatchObject({ ok: true, command: { exitCode: 0 } });
+    expect(fs.existsSync(path.join(work, "a.txt"))).toBe(true);
+    // A program's own exit code comes back.
+    expect((await tool.run({ command: "node -e 'process.exit(7)'", cwd: "." })).command?.exitCode).toBe(7);
+  });
+
+  it("stops at the first cmdlet that fails, and ends the task when the line deletes things", async () => {
+    const { work, tool } = await setup();
+    fs.writeFileSync(path.join(work, "keep.txt"), "x");
+    const r = await tool.run({ command: "Get-Item nope.txt; Remove-Item keep.txt", cwd: "." });
+    expect(r.ok).toBe(false);
+    expect(r.text).toMatch(/nope\.txt/);
+    expect(r.text).not.toMatch(/CLIXML/);
+    expect(r.stopTask).toMatch(/deletes or moves things/);
+    expect(fs.existsSync(path.join(work, "keep.txt"))).toBe(true);
+    // A copy from a made-up path never starts.
+    expect(await tool.preview!({ command: "Remove-Item keep.txt; Copy-Item C:\\made\\up x", cwd: "." })).toMatchObject({ ok: false, reason: expect.stringMatching(/does not exist/) });
+  });
+
+  it("refuses Outpost's own files and keeps the AI key out", async () => {
+    const { base, tool } = await setup();
+    expect(await tool.preview!({ command: `Get-Content '${path.join(base, "outpost", "x")}'`, cwd: "." })).toMatchObject({ ok: false, reason: expect.stringMatching(/Outpost's own/) });
+    process.env.AI_GATEWAY_KEY = "air_must_not_leak_123456";
+    try {
+      const env = await tool.run({ command: "Get-ChildItem env: | Format-List", cwd: "." });
+      expect(env.text).toMatch(/SystemRoot/i);
+      expect(env.text).not.toContain("air_must_not_leak");
+    } finally {
+      delete process.env.AI_GATEWAY_KEY;
+    }
+  });
+});
+
+describe("the agent's own log file", () => {
+  it("starts a new file at the limit and keeps one older one", () => {
+    const file = path.join(tmp(), "logs", "agent.log");
+    const write = rotatingWriter(file, 100);
+    for (let i = 0; i < 30; i++) write(`\x1b[32mline ${i}\x1b[39m\n`);
+    expect(fs.statSync(file).size).toBeLessThanOrEqual(100);
+    expect(fs.readFileSync(file, "utf8")).toMatch(/line 29\n$/);
+    expect(fs.readFileSync(`${file}.1`, "utf8")).not.toContain("\x1b");
+    expect(fs.readdirSync(path.dirname(file))).toHaveLength(2);
   });
 });

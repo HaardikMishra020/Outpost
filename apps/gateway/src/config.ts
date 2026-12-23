@@ -158,6 +158,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     bundleDir: path.resolve(env.OUTPOST_BUNDLE_DIR?.trim() || path.join(REPO_ROOT, "dist-bundles")),
     /** The one-line installer's template. */
     installScript: path.join(REPO_ROOT, "deploy", "install-agent.sh"),
+    installScriptWindows: path.join(REPO_ROOT, "deploy", "install-agent.ps1"),
   };
 }
 

@@ -13,3 +13,4 @@ export * from "./long-tasks.js";
 export * from "./access.js";
 export * from "./rules.js";
 export * from "./shell.js";
+export * from "./powershell.js";

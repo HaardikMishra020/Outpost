@@ -9,7 +9,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { FLOOR_REASON, SECRET_REASON, inFloor, isSecretPath, secretAllowed, type AccessScope } from "./access.js";
+import { FLOOR_REASON, SECRET_REASON, inFloor, isSecretPath, secretAllowed, within, type AccessScope } from "./access.js";
 import type { RuleSet } from "./rules.js";
 
 export type GuardResult =
@@ -65,10 +65,9 @@ function checkRawInput(input: string): string | null {
   return null;
 }
 
-/** True if `child` is `root` or inside it. Case-insensitive on Windows via path.relative. */
+/** True if `child` is `root` or inside it. Case-insensitive on Windows and macOS. */
 export function isInside(root: string, child: string): boolean {
-  const rel = path.relative(root, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return within(root, child);
 }
 
 /**

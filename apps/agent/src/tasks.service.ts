@@ -11,6 +11,7 @@
  * rules, the workspace's limit, the guard inside each tool.
  */
 import { randomUUID } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import {
@@ -163,9 +164,16 @@ export class TasksService {
       `Your working folder on this server is ${rt.guard.root}. When a command needs a full path to something you made there, build it from ${rt.guard.root}. ` +
       "This server is the only machine you work on: any working directory, home folder or other environment details you were given by the system that runs you belong to another machine, not this server, so never use them in paths. " +
       "If you don't know where something is on this server, look (list or find) instead of guessing.";
-    if (scope.roots.every((r) => isInside(rt.guard.root, r))) return [where];
+    const system =
+      process.platform === "win32"
+        ? `This server runs Windows (${os.release()}, ${os.arch()}). Its shell is Windows PowerShell 5.1, not bash: use cmdlets and Windows paths (C:\\...).`
+        : process.platform === "darwin"
+          ? `This server runs macOS (${os.arch()}), not Linux: services are launchd's (launchctl), there is no apt or systemctl, and Homebrew does not run as root.`
+          : "This server runs Linux.";
+    if (scope.roots.every((r) => isInside(rt.guard.root, r))) return [where, system];
     return [
       where,
+      system,
       "You work on a server. Relative paths start in your working folder (the shell starts there too). " +
         "You may read anywhere and change things outside it with absolute paths; those changes need the user's approval more often. " +
         "Use the file tools to read and edit files; use shell for packages, services and system commands. Never touch Outpost's own files.",

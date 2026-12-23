@@ -16,7 +16,7 @@ ARG NODE_VERSION=26.13.1
 FROM node:${NODE_VERSION}-bookworm-slim AS build
 ARG PNPM_VERSION=11.29.0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils zip unzip \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g --no-fund --no-audit "pnpm@${PNPM_VERSION}"
 WORKDIR /src
@@ -30,8 +30,10 @@ COPY packages/shared/package.json packages/shared/
 COPY spikes spikes
 RUN pnpm install --frozen-lockfile
 COPY . .
-RUN pnpm -r build \
- && bash deploy/build-agent-bundles.sh /src/dist-bundles \
+# The Node.js and git downloads (about 300 MB) are kept for the next build, and checked every time.
+RUN --mount=type=cache,target=/var/cache/outpost-downloads \
+    pnpm -r build \
+ && OUTPOST_DOWNLOADS=/var/cache/outpost-downloads bash deploy/build-agent-bundles.sh /src/dist-bundles \
  && pnpm --filter @outpost/gateway deploy --prod --legacy /out/apps/gateway
 
 # ---------- run: only what the gateway needs ----------
@@ -53,7 +55,7 @@ WORKDIR /app
 COPY --from=build /out/apps/gateway apps/gateway
 COPY --from=build /src/apps/web/out apps/web/out
 COPY --from=build /src/dist-bundles dist-bundles
-COPY --from=build /src/deploy/install-agent.sh deploy/install-agent.sh
+COPY --from=build /src/deploy/install-agent.sh /src/deploy/install-agent.ps1 deploy/
 RUN mkdir -p /data/logs && chown -R node:node /data
 USER node
 VOLUME /data
